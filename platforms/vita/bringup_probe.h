@@ -78,6 +78,7 @@ struct melee_vita_bringup_info {
     uint8_t mesh_matrix_indices[MELEE_VITA_MESH_VERTEX_CAPACITY];
     uint8_t mesh_cull_modes[MELEE_VITA_MESH_VERTEX_CAPACITY];
     uint8_t mesh_scene_groups[MELEE_VITA_MESH_VERTEX_CAPACITY];
+    uint8_t mesh_texture_bake_modes[MELEE_VITA_MESH_VERTEX_CAPACITY];
     float mesh_positions[MELEE_VITA_MESH_VERTEX_CAPACITY * 3u];
     float mesh_texture_coordinates[MELEE_VITA_MESH_VERTEX_CAPACITY * 2u];
     uint32_t mesh_image_offsets[MELEE_VITA_MESH_VERTEX_CAPACITY];

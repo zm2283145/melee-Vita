@@ -18,6 +18,7 @@ struct atlas_entry {
     uint32_t image_offset;
     uint32_t width, height, format;
     uint32_t x, y;
+    uint8_t bake_mode;
 };
 
 static uint32_t be32(const unsigned char* p)
@@ -70,11 +71,40 @@ static int compare_height(const void* left, const void* right)
 }
 
 static struct atlas_entry* find_entry(struct atlas_entry* entries,
-                                      uint32_t count, uint32_t offset)
+                                      uint32_t count, uint32_t offset,
+                                      uint8_t bake_mode)
 {
     for (uint32_t i = 0; i < count; ++i)
-        if (entries[i].image_offset == offset) return &entries[i];
+        if (entries[i].image_offset == offset &&
+            entries[i].bake_mode == bake_mode)
+            return &entries[i];
     return NULL;
+}
+
+static float mirror_coordinate(float value)
+{
+    value = fmodf(value, 2.0f);
+    if (value < 0.0f) value += 2.0f;
+    return value <= 1.0f ? value : 2.0f - value;
+}
+
+static void bake_mirrored_repeat(const uint32_t* source, uint32_t width,
+                                 uint32_t height, uint32_t* destination)
+{
+    for (uint32_t y = 0u; y < height; ++y) {
+        const float v = height <= 1u ? 0.0f : (float) y / (height - 1u);
+        const float source_v = mirror_coordinate(2.0f * v - 1.0f);
+        const uint32_t source_y =
+            (uint32_t) (source_v * (height - 1u) + 0.5f);
+        for (uint32_t x = 0u; x < width; ++x) {
+            const float u = width <= 1u ? 0.0f : (float) x / (width - 1u);
+            const float source_u = mirror_coordinate(2.0f * u);
+            const uint32_t source_x =
+                (uint32_t) (source_u * (width - 1u) + 0.5f);
+            destination[y * width + x] =
+                source[source_y * width + source_x];
+        }
+    }
 }
 
 static float wrap_coordinate(float value)
@@ -113,7 +143,9 @@ int melee_vita_build_texture_atlas(
     uint32_t entry_count = 0u;
     for (uint32_t vertex = 0; vertex < mesh->mesh_vertex_count; ++vertex) {
         const uint32_t offset = mesh->mesh_image_offsets[vertex];
-        if (offset == NO_IMAGE || find_entry(entries, entry_count, offset))
+        const uint8_t bake_mode = mesh->mesh_texture_bake_modes[vertex];
+        if (offset == NO_IMAGE ||
+            find_entry(entries, entry_count, offset, bake_mode))
             continue;
         if (entry_count == MAX_ATLAS_IMAGES || offset > data_size - 0x18u) {
             free(archive);
@@ -123,6 +155,7 @@ int melee_vita_build_texture_atlas(
         struct atlas_entry* entry = &entries[entry_count++];
         memset(entry, 0, sizeof(*entry));
         entry->image_offset = offset;
+        entry->bake_mode = bake_mode;
         entry->width = be16(image + 4u);
         entry->height = be16(image + 6u);
         entry->format = be32(image + 8u);
@@ -166,7 +199,10 @@ int melee_vita_build_texture_atlas(
         if (count > max_pixels) max_pixels = count;
     }
     uint32_t* decoded = malloc((size_t) max_pixels * sizeof(*decoded));
-    if (decoded == NULL) {
+    uint32_t* baked = malloc((size_t) max_pixels * sizeof(*baked));
+    if (decoded == NULL || baked == NULL) {
+        free(baked);
+        free(decoded);
         melee_vita_free_texture_atlas(atlas);
         free(archive);
         return -9;
@@ -184,22 +220,30 @@ int melee_vita_build_texture_atlas(
                 result, entry->image_offset, entry->width, entry->height,
                 entry->format, width, height, format);
             free(decoded);
+            free(baked);
             melee_vita_free_texture_atlas(atlas);
             free(archive);
             return -10;
         }
+        const uint32_t* pixels = decoded;
+        if (entry->bake_mode == 1u) {
+            bake_mirrored_repeat(decoded, width, height, baked);
+            pixels = baked;
+        }
         for (uint32_t y = 0; y < height; ++y)
             memcpy(atlas->pixels +
                        (size_t) (entry->y + y) * ATLAS_WIDTH + entry->x,
-                   decoded + (size_t) y * width,
+                   pixels + (size_t) y * width,
                    (size_t) width * sizeof(*decoded));
     }
+    free(baked);
     free(decoded);
     free(archive);
 
     for (uint32_t vertex = 0; vertex < mesh->mesh_vertex_count; ++vertex) {
         struct atlas_entry* entry = find_entry(
-            entries, entry_count, mesh->mesh_image_offsets[vertex]);
+            entries, entry_count, mesh->mesh_image_offsets[vertex],
+            mesh->mesh_texture_bake_modes[vertex]);
         if (entry == NULL) {
             mesh->mesh_texture_coordinates[vertex * 2u] =
                 0.5f / ATLAS_WIDTH;

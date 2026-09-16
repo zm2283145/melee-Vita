@@ -13,6 +13,7 @@
 #include <string.h>
 
 #define DEG_TO_RAD 0.01745329251994329577f
+#define MELEE_PRESENTATION_ASPECT (73.0f / 60.0f)
 
 struct scene_layer {
     struct melee_vita_bringup_info* mesh;
@@ -170,13 +171,25 @@ static bool project_vertex(const struct melee_vita_bringup_info* mesh,
                                            mesh->scene_camera_viewport[0]);
     const float viewport_height = (float) (mesh->scene_camera_viewport[3] -
                                             mesh->scene_camera_viewport[2]);
+    if (viewport_width <= 0.0f || viewport_height <= 0.0f) return false;
     const float game_x = mesh->scene_camera_viewport[0] +
                          (ndc_x + 1.0f) * viewport_width * 0.5f;
     const float game_y = mesh->scene_camera_viewport[2] +
                          (1.0f - ndc_y) * viewport_height * 0.5f;
-    const float scale = 544.0f / 480.0f;
-    *screen_x = (960.0f - 640.0f * scale) * 0.5f + game_x * scale;
-    *screen_y = game_y * scale;
+    /* Melee's 640x480 framebuffer is presented with the GameCube's
+     * non-square 73:80 pixels.  Dolphin and the PC port therefore expose a
+     * 73:60 display image, not a square-pixel 4:3 image.  Preserve that final
+     * presentation transform here; otherwise the camera's 1.18 projection
+     * makes every model and SIS glyph about 10 percent too wide on Vita. */
+    const float display_height = 544.0f;
+    const float display_width = display_height * MELEE_PRESENTATION_ASPECT;
+    /* A camera viewport is a rectangle inside the 640x480 EFB, not a new
+     * logical framebuffer.  Map its resulting EFB coordinates globally so a
+     * future partial viewport retains its position and size. */
+    const float scale_x = display_width / 640.0f;
+    const float scale_y = display_height / 480.0f;
+    *screen_x = (960.0f - display_width) * 0.5f + game_x * scale_x;
+    *screen_y = game_y * scale_y;
     return true;
 }
 

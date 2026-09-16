@@ -19,13 +19,6 @@ static const uint32_t COLOR_WHITE = RGBA8(255, 255, 255, 255);
 static const uint32_t COLOR_DIM = RGBA8(102, 102, 102, 255);
 static const uint32_t COLOR_GOLD = RGBA8(255, 204, 51, 255);
 
-static void draw_centered(vita2d_pgf* font, int y, float scale,
-                          uint32_t color, const char* text)
-{
-    const int width = vita2d_pgf_text_width(font, scale, text);
-    vita2d_pgf_draw_text(font, (960 - width) / 2, y, color, scale, text);
-}
-
 static void draw_choice_label(vita2d_pgf* font, float center_x, int baseline_y,
                               float scale, uint32_t color, const char* text)
 {
@@ -158,13 +151,15 @@ void melee_vita_memory_card_scene_draw(
     vita2d_draw_rectangle(0.0f, 0.0f, 960.0f, 544.0f,
                           RGBA8(0, 0, 0, 255));
 
-    if (scene->state == MEMORY_CARD_STATE_CHECKING) {
-        draw_centered(font, 265, 1.0f, COLOR_WHITE,
-                      "Checking save data...");
-        return;
-    }
+    /* The original scene remains black while the asynchronous card check is
+     * pending.  Do not expose a port-specific diagnostic in the game flow. */
+    if (scene->state == MEMORY_CARD_STATE_CHECKING) return;
 
-    if (melee_vita_game_scene_assets_ready(scene->game_assets)) {
+    const bool scene_assets_ready =
+        melee_vita_game_scene_assets_ready(scene->game_assets);
+    const bool native_text_ready = scene_assets_ready &&
+        melee_vita_game_text_ready(scene->game_text);
+    if (scene_assets_ready) {
         const bool show_choices =
             scene->state == MEMORY_CARD_STATE_CREATE_PROMPT ||
             scene->state == MEMORY_CARD_STATE_CONTINUE_PROMPT;
@@ -179,7 +174,7 @@ void melee_vita_memory_card_scene_draw(
         draw_message_window();
 
     if (scene->state == MEMORY_CARD_STATE_CREATE_PROMPT) {
-        if (melee_vita_game_text_ready(scene->game_text)) {
+        if (native_text_ready) {
             melee_vita_game_text_draw_message(
                 scene->game_text, scene->game_assets, 10u, -14.0f, -9.0f,
                 30.8f, 0.079f, 0.079f, 0u, COLOR_WHITE);
@@ -210,7 +205,7 @@ void melee_vita_memory_card_scene_draw(
     }
 
     if (scene->state == MEMORY_CARD_STATE_CREATING) {
-        if (melee_vita_game_text_ready(scene->game_text)) {
+        if (native_text_ready) {
             melee_vita_game_text_draw_message(
                 scene->game_text, scene->game_assets, 11u, -14.0f, -9.0f,
                 30.8f, 0.079f, 0.079f, 0u, COLOR_WHITE);
@@ -226,7 +221,7 @@ void melee_vita_memory_card_scene_draw(
     }
 
     if (scene->state == MEMORY_CARD_STATE_CREATED) {
-        if (melee_vita_game_text_ready(scene->game_text)) {
+        if (native_text_ready) {
             melee_vita_game_text_draw_message(
                 scene->game_text, scene->game_assets, 12u, -14.0f, -9.0f,
                 30.8f, 0.079f, 0.079f, 0u, COLOR_WHITE);
@@ -245,7 +240,7 @@ void melee_vita_memory_card_scene_draw(
         return;
     }
 
-    if (melee_vita_game_text_ready(scene->game_text)) {
+    if (native_text_ready) {
         melee_vita_game_text_draw_message(
             scene->game_text, scene->game_assets, 24u, -14.0f, -9.0f,
             30.8f, 0.079f, 0.079f, 0u, COLOR_WHITE);

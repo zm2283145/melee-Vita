@@ -969,14 +969,33 @@ int melee_vita_load_scene_model(const char* disc_path,
             info->mesh_cull_modes[first + i] =
                 (uint8_t) (be16(polygons[p].pobj + 0x0cu) >> 14u);
             float* uv = info->mesh_texture_coordinates + (first + i) * 2u;
-            uv[0] = wrap_texture_coordinate(
-                uv[0] * polygons[p].texture_scale[0] +
-                    polygons[p].texture_translate[0],
-                polygons[p].texture_wrap[0]);
-            uv[1] = wrap_texture_coordinate(
-                uv[1] * polygons[p].texture_scale[1] +
-                    polygons[p].texture_translate[1],
-                polygons[p].texture_wrap[1]);
+            const uint8_t bake_mirrored_repeat =
+                polygons[p].texture_wrap[0] == 2u &&
+                polygons[p].texture_wrap[1] == 2u &&
+                fabsf(polygons[p].texture_scale[0] - 2.0f) < 0.000001f &&
+                fabsf(polygons[p].texture_scale[1] - 2.0f) < 0.000001f &&
+                fabsf(polygons[p].texture_translate[0]) < 0.000001f &&
+                fabsf(polygons[p].texture_translate[1] + 1.0f) < 0.000001f;
+            info->mesh_texture_bake_modes[first + i] =
+                bake_mirrored_repeat;
+            if (bake_mirrored_repeat) {
+                /* Mirror wrap is non-linear at each repeat boundary. Folding
+                 * only the triangle vertices makes a triangle spanning the
+                 * boundary interpolate through the wrong part of the image.
+                 * Keep the authored UVs and let the atlas bake this common
+                 * 2x2 mirrored layout into the texture itself. */
+                uv[0] = wrap_texture_coordinate(uv[0], 0u);
+                uv[1] = wrap_texture_coordinate(uv[1], 0u);
+            } else {
+                uv[0] = wrap_texture_coordinate(
+                    uv[0] * polygons[p].texture_scale[0] +
+                        polygons[p].texture_translate[0],
+                    polygons[p].texture_wrap[0]);
+                uv[1] = wrap_texture_coordinate(
+                    uv[1] * polygons[p].texture_scale[1] +
+                        polygons[p].texture_translate[1],
+                    polygons[p].texture_wrap[1]);
+            }
         }
         const uint16_t pobj_flags = be16(polygons[p].pobj + 0x0cu);
         const uint16_t pobj_type = pobj_flags & UINT16_C(0x3000);

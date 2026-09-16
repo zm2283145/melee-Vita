@@ -1,4 +1,5 @@
 #include "memory_card_scene.h"
+#include "opening_movie.h"
 
 #include "../vita_log.h"
 
@@ -13,6 +14,7 @@
 enum frontend_scene {
     FRONTEND_SCENE_MEMORY_CARD = 0,
     FRONTEND_SCENE_OPENING_MOVIE,
+    FRONTEND_SCENE_OPENING_HANDOFF,
 };
 
 static void draw_opening_handoff(vita2d_pgf* font)
@@ -54,6 +56,9 @@ int main(void)
     enum frontend_scene current = FRONTEND_SCENE_MEMORY_CARD;
     struct melee_vita_memory_card_scene memory_card;
     melee_vita_memory_card_scene_init(&memory_card, true);
+    bool memory_card_live = true;
+    struct melee_vita_opening_movie* opening_movie =
+        melee_vita_opening_movie_load();
 
     bool running = true;
     while (running) {
@@ -65,9 +70,25 @@ int main(void)
             const enum melee_vita_memory_card_result result =
                 melee_vita_memory_card_scene_update(&memory_card, &pad);
             if (result == MELEE_VITA_MEMCARD_CONTINUE_WITHOUT_SAVE) {
-                current = FRONTEND_SCENE_OPENING_MOVIE;
+                current = melee_vita_opening_movie_ready(opening_movie)
+                    ? FRONTEND_SCENE_OPENING_MOVIE
+                    : FRONTEND_SCENE_OPENING_HANDOFF;
+                if (current == FRONTEND_SCENE_OPENING_MOVIE)
+                    melee_vita_opening_movie_start(opening_movie, pad.buttons);
+                vita2d_wait_rendering_done();
+                melee_vita_memory_card_scene_fini(&memory_card);
+                memory_card_live = false;
                 if (logging)
                     melee_vita_log_info("FRONTEND scene=opening_movie");
+            }
+        } else if (current == FRONTEND_SCENE_OPENING_MOVIE) {
+            const enum melee_vita_opening_movie_result result =
+                melee_vita_opening_movie_update(opening_movie, &pad);
+            if (result != MELEE_VITA_OPENING_MOVIE_PLAYING) {
+                current = FRONTEND_SCENE_OPENING_HANDOFF;
+                if (logging)
+                    melee_vita_log_info("FRONTEND scene=opening_handoff result=%d",
+                                        result);
             }
         } else if ((pad.buttons & SCE_CTRL_START) != 0u) {
             running = false;
@@ -77,6 +98,8 @@ int main(void)
         vita2d_clear_screen();
         if (current == FRONTEND_SCENE_MEMORY_CARD)
             melee_vita_memory_card_scene_draw(&memory_card, font);
+        else if (current == FRONTEND_SCENE_OPENING_MOVIE)
+            melee_vita_opening_movie_draw(opening_movie);
         else
             draw_opening_handoff(font);
         vita2d_end_drawing();
@@ -85,7 +108,8 @@ int main(void)
     }
 
     vita2d_wait_rendering_done();
-    melee_vita_memory_card_scene_fini(&memory_card);
+    melee_vita_opening_movie_free(opening_movie);
+    if (memory_card_live) melee_vita_memory_card_scene_fini(&memory_card);
     vita2d_free_pgf(font);
     vita2d_fini();
     if (logging) melee_vita_log_info("MELEE_VITA native frontend exit");

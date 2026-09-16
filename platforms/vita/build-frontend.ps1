@@ -1,6 +1,9 @@
 param(
     [string]$VitaSdk = $env:VITASDK,
-    [string]$BuildDirectory = "$PSScriptRoot/../../build-vita/frontend"
+    [string]$BuildDirectory = "$PSScriptRoot/../../build-vita/frontend",
+    # Extra preprocessor defines for test builds, e.g.
+    # -Defines MELEE_VITA_FRONTEND_AUTOSTART_MOVIE
+    [string[]]$Defines = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -30,6 +33,7 @@ $mainObject = Join-Path $build 'frontend_main.o'
 $cardObject = Join-Path $build 'memory_card_scene.o'
 $movieObject = Join-Path $build 'opening_movie.o'
 $openingAudioObject = Join-Path $build 'opening_audio.o'
+$openingJpegHwObject = Join-Path $build 'opening_jpeg_hw.o'
 $menuSfxObject = Join-Path $build 'menu_sfx.o'
 $assetsObject = Join-Path $build 'game_scene_assets.o'
 $gameTextObject = Join-Path $build 'game_text.o'
@@ -47,7 +51,7 @@ $vpk = Join-Path $build 'melee-vita.vpk'
 $commonCompile = @(
     '-std=c11', '-O2', '-g3', '-Wall', '-Wextra', '-Werror',
     '-I', $PSScriptRoot, '-I', $frontend, '-I', $debugger
-)
+) + @($Defines | ForEach-Object { "-D$_" })
 Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
     '-c', (Join-Path $frontend 'frontend_main.c'), '-o', $mainObject
 ))
@@ -59,6 +63,9 @@ Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
 ))
 Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
     '-c', (Join-Path $frontend 'opening_audio.c'), '-o', $openingAudioObject
+))
+Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
+    '-c', (Join-Path $frontend 'opening_jpeg_hw.c'), '-o', $openingJpegHwObject
 ))
 Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
     '-c', (Join-Path $frontend 'menu_sfx.c'), '-o', $menuSfxObject
@@ -87,14 +94,15 @@ Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
 
 Invoke-Tool 'arm-vita-eabi-gcc' @(
     '-Wl,-q', '-Wl,-z,nocopyreloc', '-Wl,--defsym=__sce_headroom=0x1000',
-    $mainObject, $cardObject, $movieObject, $openingAudioObject, $menuSfxObject,
+    $mainObject, $cardObject, $movieObject, $openingAudioObject,
+    $openingJpegHwObject, $menuSfxObject,
     $assetsObject, $gameTextObject,
     $sceneObject, $gxObject,
     $atlasObject, $textureObject, $logObject, "$debugger/libuvdb.a",
     $kubridgeStub,
     '-lvita2d', '-lSceGxm_stub', '-lSceDisplay_stub', '-lSceCtrl_stub',
     '-lScePgf_stub', '-lSceAppMgr_stub', '-lSceCommonDialog_stub',
-    '-lSceAudio_stub', '-lturbojpeg',
+    '-lSceAudio_stub', '-lSceJpeg_stub', '-lturbojpeg',
     '-lSceKernelThreadMgr_stub', '-lSceProcessmgr_stub', '-lSceSysmem_stub',
     '-lSceLibKernel_stub', '-lSceNet_stub', '-lSceNetCtl_stub',
     '-lSceNetPs_stub', '-lSceSysmodule_stub', '-pthread', '-lm',

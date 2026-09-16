@@ -160,7 +160,7 @@ static void fill_info(const struct melee_vita_opening_jpeg_hw* decoder,
 
 struct melee_vita_opening_jpeg_hw* melee_vita_opening_jpeg_hw_create(
     const void* probe_jpeg, size_t probe_jpeg_size,
-    size_t maximum_jpeg_size,
+    size_t maximum_jpeg_size, bool half_scale,
     struct melee_vita_opening_jpeg_hw_info* info_out,
     struct melee_vita_opening_jpeg_hw_error* error_out)
 {
@@ -279,11 +279,14 @@ struct melee_vita_opening_jpeg_hw* melee_vita_opening_jpeg_hw_create(
     decoder->coefficient_capacity = (uint32_t) coefficient_capacity;
     decoder->source_width = output.image_width;
     decoder->source_height = output.image_height;
-    decoder->decoded_width = (output.image_width + 1u) / 2u;
-    decoder->decoded_height = (output.image_height + 1u) / 2u;
+    decoder->decoded_width = half_scale
+        ? (output.image_width + 1u) / 2u : output.image_width;
+    decoder->decoded_height = half_scale
+        ? (output.image_height + 1u) / 2u : output.image_height;
     decoder->color_space = color_space;
-    decoder->decode_mode =
-        JPEG_DECODE_WITH_DHT | JPEG_DOWNSCALE_ONE_HALF;
+    decoder->decode_mode = half_scale
+        ? JPEG_DECODE_WITH_DHT | JPEG_DOWNSCALE_ONE_HALF
+        : JPEG_DECODE_WITH_DHT;
     memcpy(decoder->stream, probe_jpeg, probe_jpeg_size);
 
     fill_info(decoder, info_out);

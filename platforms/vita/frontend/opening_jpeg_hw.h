@@ -3,6 +3,7 @@
 
 #include <vita2d.h>
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -62,11 +63,12 @@ struct melee_vita_opening_jpeg_hw_timing {
  * passed to decode; the backend copies those frames into physically
  * contiguous CDRAM before invoking the codec engine.
  *
- * The backend is fixed to the opening movie's 1/2-scale YCbCr 4:2:0 path.
+ * The backend supports the opening movie's YCbCr 4:2:0 frames at full size or,
+ * when half_scale is set, at 1/2 scale.
  */
 struct melee_vita_opening_jpeg_hw* melee_vita_opening_jpeg_hw_create(
     const void* probe_jpeg, size_t probe_jpeg_size,
-    size_t maximum_jpeg_size,
+    size_t maximum_jpeg_size, bool half_scale,
     struct melee_vita_opening_jpeg_hw_info* info_out,
     struct melee_vita_opening_jpeg_hw_error* error_out);
 

@@ -59,6 +59,17 @@ int main(void)
     bool memory_card_live = true;
     struct melee_vita_opening_movie* opening_movie =
         melee_vita_opening_movie_load();
+#ifdef MELEE_VITA_FRONTEND_AUTOSTART_MOVIE
+    /* Test hook: jump straight to the opening movie so playback can be
+     * profiled over DebugNet without pressing through the memory-card flow. */
+    if (melee_vita_opening_movie_ready(opening_movie)) {
+        melee_vita_memory_card_scene_fini(&memory_card);
+        memory_card_live = false;
+        melee_vita_opening_movie_start(opening_movie, 0u);
+        current = FRONTEND_SCENE_OPENING_MOVIE;
+        if (logging) melee_vita_log_info("FRONTEND autostart scene=opening_movie");
+    }
+#endif
 
     bool running = true;
     while (running) {

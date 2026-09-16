@@ -28,6 +28,7 @@ function Invoke-Tool([string]$Name, [string[]]$Arguments) {
 
 $mainObject = Join-Path $build 'frontend_main.o'
 $cardObject = Join-Path $build 'memory_card_scene.o'
+$menuSfxObject = Join-Path $build 'menu_sfx.o'
 $assetsObject = Join-Path $build 'game_scene_assets.o'
 $sceneObject = Join-Path $build 'scene_asset.o'
 $gxObject = Join-Path $build 'gx_decoder.o'
@@ -51,6 +52,9 @@ Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
     '-c', (Join-Path $frontend 'memory_card_scene.c'), '-o', $cardObject
 ))
 Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
+    '-c', (Join-Path $frontend 'menu_sfx.c'), '-o', $menuSfxObject
+))
+Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
     '-c', (Join-Path $frontend 'game_scene_assets.c'), '-o', $assetsObject
 ))
 Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
@@ -71,11 +75,12 @@ Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
 
 Invoke-Tool 'arm-vita-eabi-gcc' @(
     '-Wl,-q', '-Wl,-z,nocopyreloc', '-Wl,--defsym=__sce_headroom=0x1000',
-    $mainObject, $cardObject, $assetsObject, $sceneObject, $gxObject,
+    $mainObject, $cardObject, $menuSfxObject, $assetsObject, $sceneObject, $gxObject,
     $atlasObject, $textureObject, $logObject, "$debugger/libuvdb.a",
     $kubridgeStub,
     '-lvita2d', '-lSceGxm_stub', '-lSceDisplay_stub', '-lSceCtrl_stub',
     '-lScePgf_stub', '-lSceAppMgr_stub', '-lSceCommonDialog_stub',
+    '-lSceAudio_stub',
     '-lSceKernelThreadMgr_stub', '-lSceProcessmgr_stub', '-lSceSysmem_stub',
     '-lSceLibKernel_stub', '-lSceNet_stub', '-lSceNetCtl_stub',
     '-lSceNetPs_stub', '-lSceSysmodule_stub', '-pthread', '-lm',

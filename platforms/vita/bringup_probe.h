@@ -67,8 +67,17 @@ struct melee_vita_bringup_info {
     uint32_t animation_joint_count;
     uint32_t animation_track_count;
     float animation_frame;
+    uint8_t scene_camera_valid;
+    uint8_t scene_camera_projection;
+    int16_t scene_camera_viewport[4];
+    float scene_camera_eye[3];
+    float scene_camera_interest[3];
+    float scene_camera_up[3];
+    float scene_camera_fov;
+    float scene_camera_aspect;
     uint8_t mesh_matrix_indices[MELEE_VITA_MESH_VERTEX_CAPACITY];
     uint8_t mesh_cull_modes[MELEE_VITA_MESH_VERTEX_CAPACITY];
+    uint8_t mesh_scene_groups[MELEE_VITA_MESH_VERTEX_CAPACITY];
     float mesh_positions[MELEE_VITA_MESH_VERTEX_CAPACITY * 3u];
     float mesh_texture_coordinates[MELEE_VITA_MESH_VERTEX_CAPACITY * 2u];
     uint32_t mesh_image_offsets[MELEE_VITA_MESH_VERTEX_CAPACITY];

@@ -1,6 +1,7 @@
 #include "memory_card_scene.h"
 
 #include "game_scene_assets.h"
+#include "menu_sfx.h"
 #include "../vita_log.h"
 
 #include <stddef.h>
@@ -49,6 +50,7 @@ void melee_vita_memory_card_scene_init(
     scene->previous_buttons = 0u;
     scene->force_no_save = force_no_save;
     scene->game_assets = melee_vita_game_scene_assets_load();
+    scene->menu_sfx = melee_vita_menu_sfx_load();
     melee_vita_log_info("FRONTEND memcard enter force_no_save=%u",
                         force_no_save ? 1u : 0u);
 }
@@ -77,11 +79,28 @@ enum melee_vita_memory_card_result melee_vita_memory_card_scene_update(
 
     if (scene->state == MEMORY_CARD_STATE_CREATE_PROMPT ||
         scene->state == MEMORY_CARD_STATE_CONTINUE_PROMPT) {
+        const unsigned int previous_selection = scene->selection;
         if ((pressed & (SCE_CTRL_LEFT | SCE_CTRL_UP)) != 0u)
             scene->selection = 0u;
         if ((pressed & (SCE_CTRL_RIGHT | SCE_CTRL_DOWN)) != 0u)
             scene->selection = 1u;
+        if (scene->selection != previous_selection)
+            melee_vita_menu_sfx_play(scene->menu_sfx,
+                                      MELEE_VITA_MENU_SOUND_MOVE);
+        if ((pressed & SCE_CTRL_CIRCLE) != 0u) {
+            melee_vita_menu_sfx_play(scene->menu_sfx,
+                                      MELEE_VITA_MENU_SOUND_CANCEL);
+            if (scene->state == MEMORY_CARD_STATE_CREATE_PROMPT)
+                scene->state = MEMORY_CARD_STATE_CONTINUE_PROMPT;
+            else
+                scene->state = MEMORY_CARD_STATE_CREATE_PROMPT;
+            scene->frame = 0u;
+            scene->selection = 0u;
+            return MELEE_VITA_MEMCARD_RUNNING;
+        }
         if ((pressed & (SCE_CTRL_CROSS | SCE_CTRL_START)) != 0u) {
+            melee_vita_menu_sfx_play(scene->menu_sfx,
+                                      MELEE_VITA_MENU_SOUND_ACCEPT);
             melee_vita_log_info("FRONTEND memcard choice=%s",
                                 scene->selection == 0u ? "left" : "right");
             if (scene->state == MEMORY_CARD_STATE_CREATE_PROMPT) {
@@ -112,6 +131,8 @@ enum melee_vita_memory_card_result melee_vita_memory_card_scene_update(
 
     if (scene->state == MEMORY_CARD_STATE_CREATED &&
         (pressed & (SCE_CTRL_CROSS | SCE_CTRL_START)) != 0u) {
+        melee_vita_menu_sfx_play(scene->menu_sfx,
+                                  MELEE_VITA_MENU_SOUND_ACCEPT);
         melee_vita_log_info("FRONTEND memcard leave result=simulated_save");
         return MELEE_VITA_MEMCARD_CONTINUE_WITHOUT_SAVE;
     }
@@ -137,8 +158,12 @@ void melee_vita_memory_card_scene_draw(
         const bool show_choices =
             scene->state == MEMORY_CARD_STATE_CREATE_PROMPT ||
             scene->state == MEMORY_CARD_STATE_CONTINUE_PROMPT;
+        unsigned int line_count = 3u;
+        if (scene->state == MEMORY_CARD_STATE_CREATED) line_count = 5u;
+        else if (scene->state == MEMORY_CARD_STATE_CONTINUE_PROMPT)
+            line_count = 2u;
         melee_vita_game_scene_assets_draw_window(
-            scene->game_assets, show_choices, scene->selection);
+            scene->game_assets, show_choices, scene->selection, line_count);
     }
     else
         draw_message_window();
@@ -204,4 +229,6 @@ void melee_vita_memory_card_scene_fini(
     if (scene == NULL) return;
     melee_vita_game_scene_assets_free(scene->game_assets);
     scene->game_assets = NULL;
+    melee_vita_menu_sfx_free(scene->menu_sfx);
+    scene->menu_sfx = NULL;
 }

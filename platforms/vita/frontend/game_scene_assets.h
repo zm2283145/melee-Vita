@@ -12,6 +12,6 @@ bool melee_vita_game_scene_assets_ready(
     const struct melee_vita_game_scene_assets* assets);
 void melee_vita_game_scene_assets_draw_window(
     const struct melee_vita_game_scene_assets* assets, bool show_choices,
-    unsigned int selected_choice);
+    unsigned int selected_choice, unsigned int line_count);
 
 #endif

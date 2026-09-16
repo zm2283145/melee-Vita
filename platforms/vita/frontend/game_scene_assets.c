@@ -8,15 +8,16 @@
 #include <psp2/gxm.h>
 #include <vita2d.h>
 
-#include <float.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define DEG_TO_RAD 0.01745329251994329577f
 
 struct scene_layer {
     struct melee_vita_bringup_info* mesh;
     vita2d_texture* texture;
     bool textured;
-    float min_x, max_x, min_y, max_y;
 };
 
 struct melee_vita_game_scene_assets {
@@ -69,16 +70,6 @@ static int prepare_layer(struct scene_layer* layer, const char* archive,
     if (result == 0) melee_vita_free_texture_atlas(&atlas);
     if (result != 0 && result != -6) return result;
 
-    layer->min_x = layer->min_y = FLT_MAX;
-    layer->max_x = layer->max_y = -FLT_MAX;
-    for (uint32_t i = 0u; i < layer->mesh->mesh_vertex_count; ++i) {
-        const float x = layer->mesh->mesh_positions[i * 3u];
-        const float y = layer->mesh->mesh_positions[i * 3u + 1u];
-        if (x < layer->min_x) layer->min_x = x;
-        if (x > layer->max_x) layer->max_x = x;
-        if (y < layer->min_y) layer->min_y = y;
-        if (y > layer->max_y) layer->max_y = y;
-    }
     return 0;
 }
 
@@ -114,27 +105,102 @@ bool melee_vita_game_scene_assets_ready(
     return assets != NULL && assets->ready;
 }
 
-static void draw_layer(const struct scene_layer* layer, float x, float y,
-                       float width, float height, bool override_rgb,
-                       uint32_t rgb)
+static float vector_length(const float v[3])
+{
+    return sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+}
+
+static void normalize(float v[3])
+{
+    const float length = vector_length(v);
+    if (length > 0.00001f) {
+        v[0] /= length;
+        v[1] /= length;
+        v[2] /= length;
+    }
+}
+
+static void cross(const float a[3], const float b[3], float out[3])
+{
+    out[0] = a[1] * b[2] - a[2] * b[1];
+    out[1] = a[2] * b[0] - a[0] * b[2];
+    out[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+static float dot(const float a[3], const float b[3])
+{
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+static bool project_vertex(const struct melee_vita_bringup_info* mesh,
+                           const float position[3], float instance_x,
+                           float instance_y, float* screen_x, float* screen_y)
+{
+    if (mesh->scene_camera_valid == 0u) return false;
+    float forward[3], right[3], up[3];
+    for (uint32_t axis = 0u; axis < 3u; ++axis) {
+        forward[axis] = mesh->scene_camera_interest[axis] -
+                        mesh->scene_camera_eye[axis];
+        up[axis] = mesh->scene_camera_up[axis];
+    }
+    normalize(forward);
+    normalize(up);
+    cross(forward, up, right);
+    normalize(right);
+    cross(right, forward, up);
+    normalize(up);
+
+    const float world[3] = {
+        position[0] + instance_x,
+        position[1] + instance_y,
+        position[2],
+    };
+    float relative[3];
+    for (uint32_t axis = 0u; axis < 3u; ++axis)
+        relative[axis] = world[axis] - mesh->scene_camera_eye[axis];
+    const float depth = dot(relative, forward);
+    if (depth <= 0.001f) return false;
+    const float half_height = depth *
+        tanf(mesh->scene_camera_fov * DEG_TO_RAD * 0.5f);
+    if (half_height <= 0.0001f) return false;
+    const float ndc_x = dot(relative, right) /
+        (half_height * mesh->scene_camera_aspect);
+    const float ndc_y = dot(relative, up) / half_height;
+    const float viewport_width = (float) (mesh->scene_camera_viewport[1] -
+                                           mesh->scene_camera_viewport[0]);
+    const float viewport_height = (float) (mesh->scene_camera_viewport[3] -
+                                            mesh->scene_camera_viewport[2]);
+    const float game_x = mesh->scene_camera_viewport[0] +
+                         (ndc_x + 1.0f) * viewport_width * 0.5f;
+    const float game_y = mesh->scene_camera_viewport[2] +
+                         (1.0f - ndc_y) * viewport_height * 0.5f;
+    const float scale = 544.0f / 480.0f;
+    *screen_x = (960.0f - 640.0f * scale) * 0.5f + game_x * scale;
+    *screen_y = game_y * scale;
+    return true;
+}
+
+static void draw_layer(const struct scene_layer* layer, float instance_x,
+                       float instance_y, float line_shift,
+                       float no_choice_shift, bool override_rgb, uint32_t rgb)
 {
     if (layer == NULL || layer->mesh == NULL ||
         layer->mesh->mesh_vertex_count == 0u)
         return;
-    const float source_width = layer->max_x - layer->min_x;
-    const float source_height = layer->max_y - layer->min_y;
-    if (source_width <= 0.0001f || source_height <= 0.0001f) return;
     const uint32_t count = layer->mesh->mesh_vertex_count;
     if (layer->textured) {
         vita2d_texture_vertex* vertices =
             vita2d_pool_memalign(sizeof(*vertices) * count, 16u);
         if (vertices == NULL) return;
         for (uint32_t i = 0u; i < count; ++i) {
-            vertices[i].x = x + (layer->mesh->mesh_positions[i * 3u] -
-                                 layer->min_x) * width / source_width;
-            vertices[i].y = y + (layer->max_y -
-                                 layer->mesh->mesh_positions[i * 3u + 1u]) *
-                                 height / source_height;
+            const float* position = layer->mesh->mesh_positions + i * 3u;
+            const uint8_t group = layer->mesh->mesh_scene_groups[i];
+            const float vertex_y = instance_y +
+                ((group & 1u) != 0u ? line_shift : 0.0f) +
+                ((group & 2u) != 0u ? no_choice_shift : 0.0f);
+            if (!project_vertex(layer->mesh, position, instance_x, vertex_y,
+                                &vertices[i].x, &vertices[i].y))
+                return;
             vertices[i].z = 0.5f;
             vertices[i].u = layer->mesh->mesh_texture_coordinates[i * 2u];
             vertices[i].v =
@@ -164,11 +230,14 @@ static void draw_layer(const struct scene_layer* layer, float x, float y,
             vita2d_pool_memalign(sizeof(*vertices) * count, 16u);
         if (vertices == NULL) return;
         for (uint32_t i = 0u; i < count; ++i) {
-            vertices[i].x = x + (layer->mesh->mesh_positions[i * 3u] -
-                                 layer->min_x) * width / source_width;
-            vertices[i].y = y + (layer->max_y -
-                                 layer->mesh->mesh_positions[i * 3u + 1u]) *
-                                 height / source_height;
+            const float* position = layer->mesh->mesh_positions + i * 3u;
+            const uint8_t group = layer->mesh->mesh_scene_groups[i];
+            const float vertex_y = instance_y +
+                ((group & 1u) != 0u ? line_shift : 0.0f) +
+                ((group & 2u) != 0u ? no_choice_shift : 0.0f);
+            if (!project_vertex(layer->mesh, position, instance_x, vertex_y,
+                                &vertices[i].x, &vertices[i].y))
+                return;
             vertices[i].z = 0.5f;
             vertices[i].color = layer->mesh->mesh_colors[i];
         }
@@ -178,20 +247,22 @@ static void draw_layer(const struct scene_layer* layer, float x, float y,
 
 void melee_vita_game_scene_assets_draw_window(
     const struct melee_vita_game_scene_assets* assets, bool show_choices,
-    unsigned int selected_choice)
+    unsigned int selected_choice, unsigned int line_count)
 {
     if (!melee_vita_game_scene_assets_ready(assets)) return;
-    /* Map the original 800x600 GameCube coordinates into a centered 4:3
-     * 726x544 Vita viewport. Model zero is one option plate; the game creates
-     * two separate instances rather than stretching it across the tray. */
-    draw_layer(&assets->window, 232.0f, 134.0f, 472.0f, 242.0f,
+    /* Use the scene's own perspective camera. The original code places two
+     * instances of model zero at +/-3.5 world units and shifts them down by
+     * 1.12 units for this three-line message. */
+    const float line_shift = -1.12f * ((float) line_count - 2.0f);
+    const float no_choice_shift = show_choices ? 0.0f : 2.0f;
+    draw_layer(&assets->window, 0.0f, 0.0f, line_shift, no_choice_shift,
                false, 0u);
     if (!show_choices) return;
 
     const uint32_t selected = RGBA8(255, 204, 51, 255);
     const uint32_t unselected = RGBA8(102, 102, 102, 255);
-    draw_layer(&assets->choice, 313.0f, 303.0f, 150.0f, 55.0f,
-               true, selected_choice == 0u ? selected : unselected);
-    draw_layer(&assets->choice, 493.0f, 303.0f, 150.0f, 55.0f,
-               true, selected_choice == 1u ? selected : unselected);
+    draw_layer(&assets->choice, -3.5f, line_shift, 0.0f, 0.0f, true,
+               selected_choice == 0u ? selected : unselected);
+    draw_layer(&assets->choice, 3.5f, line_shift, 0.0f, 0.0f, true,
+               selected_choice == 1u ? selected : unselected);
 }

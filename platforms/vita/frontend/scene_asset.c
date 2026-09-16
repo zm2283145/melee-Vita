@@ -13,8 +13,10 @@
 
 struct joint_entry {
     unsigned char* joint;
+    unsigned char* animation;
     float parent_world[12];
     uint8_t parent_hidden;
+    uint8_t parent_group;
 };
 
 struct joint_record {
@@ -29,7 +31,283 @@ struct polygon_entry {
     float texture_scale[2];
     float texture_translate[2];
     uint32_t color;
+    uint8_t group;
 };
+
+struct fobj_eval {
+    const unsigned char* cursor;
+    const unsigned char* end;
+    uint8_t flags;
+    uint8_t op;
+    uint8_t interpolation;
+    uint8_t frac_value;
+    uint8_t frac_slope;
+    uint16_t packed;
+    uint16_t wait;
+    uint32_t state;
+    float time;
+    float p0, p1, d0, d1;
+};
+
+static int range_valid(const void* pointer, size_t size,
+                       const unsigned char* data, uint32_t data_size);
+static uint32_t be32(const unsigned char* p);
+static float be_float(const unsigned char* p);
+
+static int parse_packed_float(struct fobj_eval* eval, uint8_t fraction,
+                              float* value)
+{
+    const uint8_t storage = fraction & 0xe0u;
+    const uint32_t denominator = UINT32_C(1) << (fraction & 0x1fu);
+    if (storage == 0u) {
+        if ((size_t) (eval->end - eval->cursor) < 4u) return 0;
+        const uint32_t bits = (uint32_t) eval->cursor[0] |
+            (uint32_t) eval->cursor[1] << 8u |
+            (uint32_t) eval->cursor[2] << 16u |
+            (uint32_t) eval->cursor[3] << 24u;
+        memcpy(value, &bits, sizeof(*value));
+        eval->cursor += 4u;
+        return 1;
+    }
+    int32_t numerator;
+    if (storage == 0x60u || storage == 0x80u) {
+        if (eval->cursor == eval->end) return 0;
+        numerator = storage == 0x60u
+            ? (int8_t) *eval->cursor : *eval->cursor;
+        ++eval->cursor;
+    } else if (storage == 0x20u || storage == 0x40u) {
+        if ((size_t) (eval->end - eval->cursor) < 2u) return 0;
+        const uint16_t packed = (uint16_t) eval->cursor[0] |
+                                (uint16_t) eval->cursor[1] << 8u;
+        numerator = storage == 0x20u ? (int16_t) packed : packed;
+        eval->cursor += 2u;
+    } else {
+        return 0;
+    }
+    *value = (float) numerator / (float) denominator;
+    return 1;
+}
+
+static int parse_pack_info(struct fobj_eval* eval, uint32_t* count)
+{
+    if (eval->cursor == eval->end) return 0;
+    uint8_t byte = *eval->cursor++;
+    uint32_t result = ((byte >> 4u) & 7u) + 1u;
+    uint32_t shift = 3u;
+    while ((byte & 0x80u) != 0u) {
+        if (eval->cursor == eval->end || shift >= 32u) return 0;
+        byte = *eval->cursor++;
+        result += (uint32_t) (byte & 0x7fu) << shift;
+        shift += 7u;
+    }
+    *count = result;
+    return 1;
+}
+
+static int parse_wait(struct fobj_eval* eval, uint16_t* wait)
+{
+    uint32_t result = 0u, shift = 0u;
+    uint8_t byte;
+    do {
+        if (eval->cursor == eval->end || shift >= 28u) return 0;
+        byte = *eval->cursor++;
+        result |= (uint32_t) (byte & 0x7fu) << shift;
+        shift += 7u;
+    } while ((byte & 0x80u) != 0u);
+    *wait = (uint16_t) result;
+    return 1;
+}
+
+static float hermite(float inverse_term, float time, float p0, float p1,
+                     float d0, float d1)
+{
+    const float time2 = time * time;
+    const float inverse2 = inverse_term * inverse_term;
+    const float t2_over_t = time2 * inverse_term;
+    const float t3_over_t2 = inverse2 * (time2 * time);
+    const float two_t3 = 2.0f * t3_over_t2 * inverse_term;
+    const float three_t2 = 3.0f * time2 * inverse2;
+    return d1 * (t3_over_t2 - t2_over_t) +
+        d0 * (time + (t3_over_t2 - t2_over_t - t2_over_t)) +
+        p0 * (1.0f + two_t3 - three_t2) + p1 * (-two_t3 + three_t2);
+}
+
+static int fobj_load_data(struct fobj_eval* eval)
+{
+    if (eval->cursor >= eval->end) {
+        eval->state = 6u;
+        return 1;
+    }
+    eval->interpolation = eval->op;
+    if (eval->packed == 0u) {
+        eval->op = *eval->cursor & 0x0fu;
+        uint32_t count;
+        if (!parse_pack_info(eval, &count) || count > UINT16_MAX) return 0;
+        eval->packed = (uint16_t) count;
+    }
+    --eval->packed;
+    const uint32_t initial = eval->state;
+    float value;
+    switch (eval->op) {
+    case 1u:
+    case 2u:
+        eval->p0 = eval->p1;
+        if (!parse_packed_float(eval, eval->frac_value, &eval->p1)) return 0;
+        if (eval->interpolation != 5u) {
+            eval->d0 = eval->d1;
+            eval->d1 = 0.0f;
+        }
+        break;
+    case 3u:
+        eval->p0 = eval->p1;
+        eval->d0 = eval->d1;
+        if (!parse_packed_float(eval, eval->frac_value, &eval->p1)) return 0;
+        eval->d1 = 0.0f;
+        break;
+    case 4u:
+        eval->p0 = eval->p1;
+        if (!parse_packed_float(eval, eval->frac_value, &eval->p1))
+            return 0;
+        eval->d0 = eval->d1;
+        if (!parse_packed_float(eval, eval->frac_slope, &eval->d1))
+            return 0;
+        break;
+    case 5u:
+        eval->d0 = eval->d1;
+        if (!parse_packed_float(eval, eval->frac_slope, &eval->d1)) return 0;
+        break;
+    case 6u:
+        if ((eval->flags & 0x40u) != 0u) {
+            eval->interpolation = eval->op;
+            eval->flags = (uint8_t) ((eval->flags & ~0x40u) | 0x80u);
+            eval->p0 = eval->p1;
+        }
+        if (!parse_packed_float(eval, eval->frac_value, &value)) return 0;
+        eval->p1 = value;
+        eval->flags |= 0x40u;
+        break;
+    default:
+        return 0;
+    }
+    eval->state = initial == 1u ? 3u : 4u;
+    return 1;
+}
+
+static int fobj_value_at_zero(const unsigned char* descriptor,
+                              const unsigned char* data, uint32_t data_size,
+                              float* value)
+{
+    if (!range_valid(descriptor, 0x14u, data, data_size)) return 0;
+    void* stream = NULL;
+    memcpy(&stream, descriptor + 0x10u, sizeof(stream));
+    const uint32_t length = be32(descriptor + 4u);
+    if (!range_valid(stream, length, data, data_size)) return 0;
+    struct fobj_eval eval;
+    memset(&eval, 0, sizeof(eval));
+    eval.cursor = stream;
+    eval.end = eval.cursor + length;
+    eval.frac_value = descriptor[0x0du];
+    eval.frac_slope = descriptor[0x0eu];
+    eval.time = be_float(descriptor + 8u);
+    eval.state = 1u;
+    for (uint32_t guard = 0u; guard < 4096u; ++guard) {
+        if (eval.state == 1u || eval.state == 2u) {
+            if (!fobj_load_data(&eval)) return 0;
+            continue;
+        }
+        if (eval.state == 3u) {
+            if ((eval.flags & 0x80u) != 0u) {
+                *value = eval.p0;
+                eval.flags &= (uint8_t) ~0x80u;
+            }
+            if (!parse_wait(&eval, &eval.wait)) {
+                eval.state = 6u;
+            } else {
+                eval.flags |= 0x20u;
+                eval.state = 2u;
+            }
+            continue;
+        }
+        if (eval.state == 4u) {
+            if ((float) eval.wait <= eval.time) {
+                eval.time -= eval.wait;
+                eval.state = 3u;
+                continue;
+            }
+            switch (eval.interpolation) {
+            case 1u:
+                *value = eval.time >= eval.wait ? eval.p1 : eval.p0;
+                break;
+            case 2u:
+                if ((eval.flags & 0x20u) != 0u) {
+                    eval.flags &= (uint8_t) ~0x20u;
+                    if (eval.wait != 0u)
+                        eval.d0 = (eval.p1 - eval.p0) / eval.wait;
+                    else {
+                        eval.d0 = 0.0f;
+                        eval.p0 = eval.p1;
+                    }
+                }
+                *value = eval.d0 * eval.time + eval.p0;
+                break;
+            case 3u:
+            case 4u:
+            case 5u:
+                *value = eval.wait != 0u
+                    ? hermite(1.0f / eval.wait, eval.time, eval.p0, eval.p1,
+                              eval.d0, eval.d1)
+                    : eval.p1;
+                break;
+            case 6u:
+                if ((eval.flags & 0x80u) == 0u) return 1;
+                *value = eval.p0;
+                eval.flags &= (uint8_t) ~0x80u;
+                break;
+            default:
+                return 0;
+            }
+            return 1;
+        }
+        if (eval.state == 6u) {
+            if ((eval.flags & 0x40u) != 0u) {
+                eval.interpolation = eval.op;
+                eval.flags = (uint8_t) ((eval.flags & ~0x40u) | 0x80u);
+                eval.p0 = eval.p1;
+            }
+            if ((eval.flags & 0x80u) != 0u) *value = eval.p0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int apply_joint_animation(unsigned char* animation,
+                                 const unsigned char* data, uint32_t data_size,
+                                 float rotation[3], float scale[3],
+                                 float translation[3])
+{
+    if (animation == NULL) return 1;
+    if (!range_valid(animation, 0x14u, data, data_size)) return 0;
+    void* aobj = NULL;
+    memcpy(&aobj, animation + 8u, sizeof(aobj));
+    if (aobj == NULL) return 1;
+    if (!range_valid(aobj, 0x10u, data, data_size)) return 0;
+    void* fobj = NULL;
+    memcpy(&fobj, (unsigned char*) aobj + 8u, sizeof(fobj));
+    for (uint32_t guard = 0u; fobj != NULL && guard < 128u; ++guard) {
+        if (!range_valid(fobj, 0x14u, data, data_size)) return 0;
+        float value = 0.0f;
+        if (!fobj_value_at_zero(fobj, data, data_size, &value)) return 0;
+        const uint8_t type = ((unsigned char*) fobj)[0x0cu];
+        if (type >= 1u && type <= 3u) rotation[type - 1u] = value;
+        else if (type >= 5u && type <= 7u) translation[type - 5u] = value;
+        else if (type >= 8u && type <= 10u) scale[type - 8u] = value;
+        void* next = NULL;
+        memcpy(&next, fobj, sizeof(next));
+        fobj = next;
+    }
+    return 1;
+}
 
 static uint32_t be32(const unsigned char* p)
 {
@@ -48,6 +326,59 @@ static float be_float(const unsigned char* p)
     float value;
     memcpy(&value, &bits, sizeof(value));
     return value;
+}
+
+static int load_scene_camera(const unsigned char* public_object,
+                             const unsigned char* data, uint32_t data_size,
+                             struct melee_vita_bringup_info* info)
+{
+    void* cameras = NULL;
+    if (!range_valid(public_object, 8u, data, data_size)) return 0;
+    memcpy(&cameras, public_object + 4u, sizeof(cameras));
+    if (!range_valid(cameras, sizeof(void*), data, data_size)) return 0;
+
+    void* camera = NULL;
+    memcpy(&camera, cameras, sizeof(camera));
+    if (!range_valid(camera, 0x38u, data, data_size)) return 0;
+    const unsigned char* desc = camera;
+    const uint16_t projection = be16(desc + 6u);
+    if (projection != 1u) return 0;
+
+    void* eye_object = NULL;
+    void* interest_object = NULL;
+    void* up_vector = NULL;
+    memcpy(&eye_object, desc + 0x18u, sizeof(eye_object));
+    memcpy(&interest_object, desc + 0x1cu, sizeof(interest_object));
+    memcpy(&up_vector, desc + 0x24u, sizeof(up_vector));
+    if (!range_valid(eye_object, 0x10u, data, data_size) ||
+        !range_valid(interest_object, 0x10u, data, data_size))
+        return 0;
+
+    for (uint32_t axis = 0u; axis < 3u; ++axis) {
+        info->scene_camera_eye[axis] =
+            be_float((const unsigned char*) eye_object + 4u + axis * 4u);
+        info->scene_camera_interest[axis] =
+            be_float((const unsigned char*) interest_object + 4u + axis * 4u);
+    }
+    if (range_valid(up_vector, 12u, data, data_size)) {
+        for (uint32_t axis = 0u; axis < 3u; ++axis)
+            info->scene_camera_up[axis] =
+                be_float((const unsigned char*) up_vector + axis * 4u);
+    } else {
+        const float roll = be_float(desc + 0x20u);
+        info->scene_camera_up[0] = -sinf(roll);
+        info->scene_camera_up[1] = cosf(roll);
+        info->scene_camera_up[2] = 0.0f;
+    }
+    for (uint32_t i = 0u; i < 4u; ++i)
+        info->scene_camera_viewport[i] =
+            (int16_t) be16(desc + 8u + i * 2u);
+    info->scene_camera_fov = be_float(desc + 0x30u);
+    info->scene_camera_aspect = be_float(desc + 0x34u);
+    info->scene_camera_projection = (uint8_t) projection;
+    info->scene_camera_valid =
+        info->scene_camera_fov > 0.0f && info->scene_camera_aspect > 0.0f;
+    return info->scene_camera_valid != 0u;
 }
 
 static int read_at(FILE* file, uint32_t offset, void* destination, size_t size)
@@ -255,6 +586,7 @@ int melee_vita_load_scene_model(const char* disc_path,
     }
     strncpy(info->archive_name, archive_name, sizeof(info->archive_name) - 1u);
     strncpy(info->public_name, public_name, sizeof(info->public_name) - 1u);
+    load_scene_camera(public_object, data, info->archive_data_size, info);
 
     void* models_pointer = NULL;
     memcpy(&models_pointer, public_object, sizeof(models_pointer));
@@ -276,20 +608,41 @@ int melee_vita_load_scene_model(const char* disc_path,
         free(archive);
         return -9;
     }
+    void* animation_array = NULL;
+    void* root_animation = NULL;
+    memcpy(&animation_array, (unsigned char*) model + 4u,
+           sizeof(animation_array));
+    if (animation_array != NULL) {
+        if (!range_valid(animation_array, sizeof(void*), data,
+                         info->archive_data_size)) {
+            free(archive);
+            return -9;
+        }
+        memcpy(&root_animation, animation_array, sizeof(root_animation));
+        if (!range_valid(root_animation, root_animation == NULL ? 0u : 0x14u,
+                         data, info->archive_data_size)) {
+            free(archive);
+            return -9;
+        }
+    }
 
     struct joint_entry stack[MAX_JOINTS];
     struct joint_record joint_records[MAX_JOINTS];
     struct polygon_entry polygons[MAX_POLYGONS];
     uint32_t stack_count = 1u, joint_record_count = 0u, polygon_count = 0u;
     stack[0].joint = root_pointer;
+    stack[0].animation = root_animation;
     matrix_identity(stack[0].parent_world);
     stack[0].parent_hidden = 0u;
+    stack[0].parent_group = 0u;
 
     /* gm_801AECC4 hides these two model-1 branches after loading NtMsgWin.
      * They are alternate dialog decorations, not part of the normal window.
      * Including them also pollutes the bounds used by the Vita 2D mapper. */
     unsigned char* hidden_branch_a = NULL;
     unsigned char* hidden_branch_b = NULL;
+    unsigned char* line_adjust_joint = NULL;
+    unsigned char* no_choice_adjust_joint = NULL;
     if (model_index == 1u) {
         unsigned char* root_child = joint_link(
             root_pointer, 8u, data, info->archive_data_size);
@@ -303,6 +656,15 @@ int melee_vita_load_scene_model(const char* disc_path,
             message_child, 0x0cu, data, info->archive_data_size);
         hidden_branch_b = joint_link(
             message_branch, 0x0cu, data, info->archive_data_size);
+        unsigned char* line_parent = joint_link(
+            joint_link(joint_link(root_pointer, 8u, data,
+                                  info->archive_data_size),
+                       8u, data, info->archive_data_size),
+            8u, data, info->archive_data_size);
+        line_adjust_joint = joint_link(
+            line_parent, 0x0cu, data, info->archive_data_size);
+        no_choice_adjust_joint = joint_link(
+            line_adjust_joint, 8u, data, info->archive_data_size);
     }
     while (stack_count != 0u) {
         const struct joint_entry entry = stack[--stack_count];
@@ -314,15 +676,37 @@ int melee_vita_load_scene_model(const char* disc_path,
         ++info->joint_count;
         void* child = NULL;
         void* next = NULL;
+        void* animation_child = NULL;
+        void* animation_next = NULL;
         void* dobj_pointer = NULL;
         memcpy(&child, joint + 8u, sizeof(child));
         memcpy(&next, joint + 0x0cu, sizeof(next));
         memcpy(&dobj_pointer, joint + 0x10u, sizeof(dobj_pointer));
+        if (entry.animation != NULL) {
+            memcpy(&animation_child, entry.animation, sizeof(animation_child));
+            memcpy(&animation_next, entry.animation + 4u,
+                   sizeof(animation_next));
+            if (!range_valid(animation_child,
+                             animation_child == NULL ? 0u : 0x14u,
+                             data, info->archive_data_size) ||
+                !range_valid(animation_next,
+                             animation_next == NULL ? 0u : 0x14u,
+                             data, info->archive_data_size)) {
+                free(archive);
+                return -10;
+            }
+        }
         float rotation[3], scale[3], translation[3];
         for (uint32_t axis = 0u; axis < 3u; ++axis) {
             rotation[axis] = be_float(joint + 0x14u + axis * 4u);
             scale[axis] = be_float(joint + 0x20u + axis * 4u);
             translation[axis] = be_float(joint + 0x2cu + axis * 4u);
+        }
+        if (!apply_joint_animation(entry.animation, data,
+                                   info->archive_data_size, rotation, scale,
+                                   translation)) {
+            free(archive);
+            return -33;
         }
         float local[12], world[12];
         matrix_srt(local, scale, rotation, translation);
@@ -337,7 +721,9 @@ int melee_vita_load_scene_model(const char* disc_path,
 
         const uint8_t hidden = entry.parent_hidden ||
             joint == hidden_branch_a || joint == hidden_branch_b;
-
+        uint8_t group = entry.parent_group;
+        if (joint == line_adjust_joint) group |= 1u;
+        if (joint == no_choice_adjust_joint) group |= 2u;
         /* Model 1's first child is a full-screen translucent black shade.
          * The native frontend already clears to black; including this quad in
          * the layer bounds makes the actual message window appear tiny. */
@@ -414,6 +800,7 @@ int melee_vita_load_scene_model(const char* disc_path,
                 memcpy(out->world, world, sizeof(world));
                 out->image_offset = image_offset;
                 out->color = material_color;
+                out->group = group;
                 memcpy(out->texture_scale, texture_scale, sizeof(texture_scale));
                 memcpy(out->texture_translate, texture_translate,
                        sizeof(texture_translate));
@@ -431,9 +818,11 @@ int melee_vita_load_scene_model(const char* disc_path,
                 return -13;
             }
             stack[stack_count].joint = next;
+            stack[stack_count].animation = animation_next;
             memcpy(stack[stack_count].parent_world, entry.parent_world,
                    sizeof(entry.parent_world));
             stack[stack_count].parent_hidden = entry.parent_hidden;
+            stack[stack_count].parent_group = entry.parent_group;
             ++stack_count;
         }
         if (child != NULL) {
@@ -442,8 +831,10 @@ int melee_vita_load_scene_model(const char* disc_path,
                 return -13;
             }
             stack[stack_count].joint = child;
+            stack[stack_count].animation = animation_child;
             memcpy(stack[stack_count].parent_world, world, sizeof(world));
             stack[stack_count].parent_hidden = hidden;
+            stack[stack_count].parent_group = group;
             ++stack_count;
         }
     }
@@ -464,6 +855,7 @@ int melee_vita_load_scene_model(const char* disc_path,
         for (uint32_t i = 0u; i < extracted; ++i) {
             info->mesh_image_offsets[first + i] = polygons[p].image_offset;
             info->mesh_colors[first + i] = polygons[p].color;
+            info->mesh_scene_groups[first + i] = polygons[p].group;
             info->mesh_cull_modes[first + i] =
                 (uint8_t) (be16(polygons[p].pobj + 0x0cu) >> 14u);
             float* uv = info->mesh_texture_coordinates + (first + i) * 2u;

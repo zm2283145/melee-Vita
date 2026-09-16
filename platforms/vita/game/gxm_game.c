@@ -2,8 +2,10 @@
 /* GXM-backed frame sink used by the original game's GX compatibility layer. */
 #include "gxm_game.h"
 #include "../texture_decoder.h"
+#include "../vita_log.h"
 
 #include <psp2/gxm.h>
+#include <psp2/kernel/processmgr.h>
 #include <vita2d.h>
 
 #include <string.h>
@@ -119,33 +121,90 @@ static u32 yuv_pixel(u8 luma, u8 chroma_u, u8 chroma_v)
     return (u32) r | (u32) g << 8 | (u32) b << 16 | 0xff000000u;
 }
 
+static void convert_yuv_pair(u32* output, const u8* luma,
+                             u8 chroma_u, u8 chroma_v)
+{
+    output[0] = yuv_pixel(luma[0], chroma_u, chroma_v);
+    output[1] = yuv_pixel(luma[1], chroma_u, chroma_v);
+}
+
 static int decode_yuv420(const MeleeVitaTextureSource* source,
                          u8* destination, u32 stride)
 {
     const u8* y_plane = source->data;
     const u8* u_plane = source->chroma_u;
     const u8* v_plane = source->chroma_v;
+    const u32 y_tiles_per_row = (source->width + 7u) >> 3;
+    const u32 c_tiles_per_row = (source->chroma_width + 7u) >> 3;
+    const uint64_t started = sceKernelGetProcessTimeWide();
+    static u32 conversion_count;
+    static uint64_t conversion_total;
     u32 y;
     if (y_plane == NULL || u_plane == NULL || v_plane == NULL ||
         source->chroma_width == 0 || source->chroma_height == 0) return -1;
     initialize_yuv_tables();
-    for (y = 0; y < source->height; ++y) {
-        u32 x;
-        u32* output = (u32*) (destination + (size_t) y * stride);
-        for (x = 0; x < source->width; x += 2u) {
+    for (y = 0; y + 1u < source->height; y += 2u) {
+        const u32 y_tile_row = (y >> 2) * y_tiles_per_row * 32u;
+        const u32 c_y = y >> 1;
+        const u32 c_tile_row = (c_y >> 2) * c_tiles_per_row * 32u;
+        const u32 y_row_offset = (y & 3u) * 8u;
+        const u32 c_row_offset = (c_y & 3u) * 8u;
+        u32* output0 = (u32*) (destination + (size_t) y * stride);
+        u32* output1 = (u32*) (destination + (size_t) (y + 1u) * stride);
+        u32 x = 0;
+
+        for (; x + 8u <= source->width; x += 8u) {
+            const u8* luma0 = y_plane + y_tile_row + (x >> 3) * 32u +
+                              y_row_offset;
+            const u8* luma1 = luma0 + 8u;
+            const u32 c_x = x >> 1;
+            const u8* chroma_u = u_plane + c_tile_row +
+                (c_x >> 3) * 32u + c_row_offset + (c_x & 7u);
+            const u8* chroma_v = v_plane + c_tile_row +
+                (c_x >> 3) * 32u + c_row_offset + (c_x & 7u);
+            u32 pair_index;
+            for (pair_index = 0; pair_index < 4u; ++pair_index) {
+                convert_yuv_pair(output0 + x + pair_index * 2u,
+                                 luma0 + pair_index * 2u,
+                                 chroma_u[pair_index],
+                                 chroma_v[pair_index]);
+                convert_yuv_pair(output1 + x + pair_index * 2u,
+                                 luma1 + pair_index * 2u,
+                                 chroma_u[pair_index],
+                                 chroma_v[pair_index]);
+            }
+        }
+        for (; x < source->width; x += 2u) {
             const u8 chroma_u = tiled_i8_sample(
                 u_plane, source->chroma_width, x >> 1, y >> 1);
             const u8 chroma_v = tiled_i8_sample(
                 v_plane, source->chroma_width, x >> 1, y >> 1);
+            u8 luma[4] = {
+                tiled_i8_sample(y_plane, source->width, x, y),
+                tiled_i8_sample(y_plane, source->width, x + 1u, y),
+                tiled_i8_sample(y_plane, source->width, x, y + 1u),
+                tiled_i8_sample(y_plane, source->width, x + 1u, y + 1u),
+            };
+            convert_yuv_pair(output0 + x, luma, chroma_u, chroma_v);
+            convert_yuv_pair(output1 + x, luma + 2, chroma_u, chroma_v);
+        }
+    }
+    if (y < source->height) {
+        u32 x;
+        u32* output = (u32*) (destination + (size_t) y * stride);
+        for (x = 0; x < source->width; ++x) {
             output[x] = yuv_pixel(
                 tiled_i8_sample(y_plane, source->width, x, y),
-                chroma_u, chroma_v);
-            if (x + 1u < source->width) {
-                output[x + 1u] = yuv_pixel(
-                    tiled_i8_sample(y_plane, source->width, x + 1u, y),
-                    chroma_u, chroma_v);
-            }
+                tiled_i8_sample(u_plane, source->chroma_width,
+                                x >> 1, y >> 1),
+                tiled_i8_sample(v_plane, source->chroma_width,
+                                x >> 1, y >> 1));
         }
+    }
+    conversion_total += sceKernelGetProcessTimeWide() - started;
+    if (++conversion_count == 1u || conversion_count % 120u == 0u) {
+        melee_vita_log_info("[THP] YUV conversion average: %llu us",
+            (unsigned long long) (conversion_total / conversion_count));
     }
     return 0;
 }

@@ -34,6 +34,7 @@ static DVDDiskID s_disk_id;
 static VitaDvdCompletion s_completions[DVD_COMPLETION_CAPACITY];
 static u32 s_completion_head;
 static u32 s_completion_count;
+static BOOL s_completion_polling;
 
 static u32 read_be32(const void* address)
 {
@@ -136,6 +137,13 @@ static void queue_completion(DVDCommandBlock* block, DVDFileInfo* file,
 
 void melee_vita_dvd_poll(void)
 {
+    /* Completion callbacks can briefly restore emulated interrupts, which
+     * runs the alarm pump and reaches this function again. Do not dispatch
+     * the same queue recursively while its current callback still owns the
+     * active HSD_DevCom request. Newly queued completions remain in the ring
+     * and are consumed by this outer loop. */
+    if (s_completion_polling) return;
+    s_completion_polling = TRUE;
     while (s_completion_count != 0) {
         VitaDvdCompletion completion = s_completions[s_completion_head];
         s_completion_head = (s_completion_head + 1u) % DVD_COMPLETION_CAPACITY;
@@ -151,6 +159,7 @@ void melee_vita_dvd_poll(void)
         if (completion.block_callback != NULL)
             completion.block_callback(completion.result, completion.block);
     }
+    s_completion_polling = FALSE;
 }
 
 void DVDInit(void)

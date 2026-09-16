@@ -10,6 +10,7 @@
 #include <dolphin/axfx.h>
 
 #include <psp2/audioout.h>
+#include <psp2/kernel/threadmgr.h>
 
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,7 @@
 #define VITA_AX_FRAME 160
 #define VITA_AUDIO_GRAIN 512
 #define VITA_AX_FALLBACK_FRAMES 3
+#define VITA_AUDIO_RING_GRAINS 4
 
 #define AX_FORMAT_ADPCM 0
 #define AX_FORMAT_PCM16 10
@@ -65,6 +67,12 @@ static void* s_aux_b_context;
 static void* (*s_fx_alloc)(size_t);
 static void (*s_fx_free)(void*);
 static int s_audio_port = -1;
+static SceUID s_audio_thread = -1;
+static volatile int s_audio_running;
+static s16 s_audio_ring[VITA_AUDIO_RING_GRAINS][VITA_AUDIO_GRAIN * 2]
+    __attribute__((aligned(64)));
+static volatile u32 s_audio_ring_read;
+static volatile u32 s_audio_ring_write;
 
 static u16 from_be16(u16 value) { return __builtin_bswap16(value); }
 static u32 pair(u16 high, u16 low) { return (u32) high << 16 | low; }
@@ -202,6 +210,50 @@ static void render_audio_frame(s16* output)
     }
 }
 
+static void render_audio_grain(s16* output, s16* ax_frame,
+                               u32* ax_frame_offset)
+{
+    u32 sample;
+    for (sample = 0; sample < VITA_AUDIO_GRAIN; ++sample) {
+        if (*ax_frame_offset == VITA_AX_FRAME) {
+            render_audio_frame(ax_frame);
+            *ax_frame_offset = 0;
+        }
+        output[sample * 2u] = ax_frame[*ax_frame_offset * 2u];
+        output[sample * 2u + 1u] = ax_frame[*ax_frame_offset * 2u + 1u];
+        ++*ax_frame_offset;
+    }
+}
+
+static int audio_thread_main(SceSize argument_size, void* arguments)
+{
+    static const s16 silence[VITA_AUDIO_GRAIN * 2]
+        __attribute__((aligned(64)));
+    (void) argument_size;
+    (void) arguments;
+
+    while (__atomic_load_n(&s_audio_running, __ATOMIC_ACQUIRE)) {
+        const u32 read = __atomic_load_n(&s_audio_ring_read,
+                                         __ATOMIC_RELAXED);
+        const u32 write = __atomic_load_n(&s_audio_ring_write,
+                                          __ATOMIC_ACQUIRE);
+        if (s_audio_port < 0) {
+            sceKernelDelayThread(1000);
+        } else if (read != write) {
+            sceAudioOutOutput(
+                s_audio_port, s_audio_ring[read % VITA_AUDIO_RING_GRAINS]);
+            __atomic_store_n(&s_audio_ring_read, read + 1u,
+                             __ATOMIC_RELEASE);
+        } else {
+            /* Keep the hardware clock running without invoking Melee's AX
+             * callback from this worker. AX state and resource callbacks must
+             * remain serialized on the game thread. */
+            sceAudioOutOutput(s_audio_port, silence);
+        }
+    }
+    return 0;
+}
+
 u8* aurora_aram_base(void) { return s_aram; }
 void* ARGetStorageAddress(void) { return s_aram; }
 u32 ARGetSize(void) { return MELEE_VITA_ARAM_SIZE; }
@@ -297,10 +349,31 @@ void AXInit(void)
         melee_vita_log_info("[AUDIO] SceAudioOut port result: %d",
                             s_audio_port);
     }
+    if (s_audio_port >= 0 && s_audio_thread < 0) {
+        __atomic_store_n(&s_audio_ring_read, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&s_audio_ring_write, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&s_audio_running, 1, __ATOMIC_RELEASE);
+        s_audio_thread = sceKernelCreateThread(
+            "melee audio", audio_thread_main, 0x10000100, 64 * 1024,
+            0, 0, NULL);
+        if (s_audio_thread >= 0 &&
+            sceKernelStartThread(s_audio_thread, 0, NULL) < 0) {
+            sceKernelDeleteThread(s_audio_thread);
+            s_audio_thread = -1;
+        }
+        melee_vita_log_info("[AUDIO] output thread result: %d",
+                            s_audio_thread);
+    }
 }
 
 void AXQuit(void)
 {
+    if (s_audio_thread >= 0) {
+        __atomic_store_n(&s_audio_running, 0, __ATOMIC_RELEASE);
+        sceKernelWaitThreadEnd(s_audio_thread, NULL, NULL);
+        sceKernelDeleteThread(s_audio_thread);
+        s_audio_thread = -1;
+    }
     if (s_audio_port >= 0) {
         sceAudioOutReleasePort(s_audio_port);
         s_audio_port = -1;
@@ -421,27 +494,24 @@ void AXSetVoiceCurrentAddr(AXVPB* p, u32 value)
 
 void melee_vita_audio_poll(void)
 {
-    static s16 output[VITA_AUDIO_GRAIN * 2] __attribute__((aligned(64)));
     static s16 ax_frame[VITA_AX_FRAME * 2] __attribute__((aligned(64)));
     static u32 ax_frame_offset = VITA_AX_FRAME;
-    u32 sample;
     poll_arq();
-    if (s_audio_port >= 0) {
-        /* SceAudioOut requires a multiple-of-64 grain, whereas AX produces
-         * 160 samples per callback. Preserve AX's clock with a small carry
-         * buffer instead of padding or dropping samples. */
-        for (sample = 0; sample < VITA_AUDIO_GRAIN; ++sample) {
-            if (ax_frame_offset == VITA_AX_FRAME) {
-                render_audio_frame(ax_frame);
-                ax_frame_offset = 0;
-            }
-            output[sample * 2u] = ax_frame[ax_frame_offset * 2u];
-            output[sample * 2u + 1u] = ax_frame[ax_frame_offset * 2u + 1u];
-            ++ax_frame_offset;
+    if (s_audio_thread >= 0) {
+        const u32 read = __atomic_load_n(&s_audio_ring_read,
+                                         __ATOMIC_ACQUIRE);
+        const u32 write = __atomic_load_n(&s_audio_ring_write,
+                                          __ATOMIC_RELAXED);
+        if (write - read < VITA_AUDIO_RING_GRAINS) {
+            render_audio_grain(
+                s_audio_ring[write % VITA_AUDIO_RING_GRAINS],
+                ax_frame, &ax_frame_offset);
+            __atomic_store_n(&s_audio_ring_write, write + 1u,
+                             __ATOMIC_RELEASE);
         }
-        sceAudioOutOutput(s_audio_port, output);
     } else {
-        for (sample = 0; sample < VITA_AX_FALLBACK_FRAMES; ++sample)
+        u32 frame;
+        for (frame = 0; frame < VITA_AX_FALLBACK_FRAMES; ++frame)
             if (s_ax_callback != NULL) s_ax_callback();
     }
 }

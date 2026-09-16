@@ -22,6 +22,7 @@ struct joint_entry {
 struct joint_record {
     unsigned char* joint;
     float world[12];
+    uint8_t group;
 };
 
 struct polygon_entry {
@@ -462,6 +463,76 @@ static void transform(float* positions, uint32_t count, const float m[12])
     }
 }
 
+static const struct joint_record* find_joint_record(
+    const struct joint_record* records, uint32_t count,
+    const unsigned char* joint)
+{
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (records[i].joint == joint) return &records[i];
+    }
+    return NULL;
+}
+
+/* Reproduce SetupEnvelopeModelMtx for the memory-card scene's skeleton-root
+ * PObjs. GX matrix indices are PNMTX0, PNMTX1, ... encoded as 0, 3, ...;
+ * each corresponding envelope list contains one or more joint/weight pairs. */
+static int envelope_matrix(const unsigned char* lists, uint32_t matrix_slot,
+                           const struct joint_record* records,
+                           uint32_t record_count,
+                           const unsigned char* data, uint32_t data_size,
+                           float out[12], uint8_t* group_out)
+{
+    if (matrix_slot >= 10u ||
+        !range_valid(lists + matrix_slot * sizeof(void*), sizeof(void*),
+                     data, data_size))
+        return 0;
+
+    void* envelope_pointer = NULL;
+    memcpy(&envelope_pointer, lists + matrix_slot * sizeof(void*),
+           sizeof(envelope_pointer));
+    unsigned char* envelope = envelope_pointer;
+    if (!range_valid(envelope, 8u, data, data_size)) return 0;
+
+    void* first_joint_pointer = NULL;
+    memcpy(&first_joint_pointer, envelope, sizeof(first_joint_pointer));
+    const struct joint_record* first = find_joint_record(
+        records, record_count, first_joint_pointer);
+    if (first == NULL) return 0;
+
+    *group_out = first->group;
+    const float first_weight = be_float(envelope + 4u);
+    if (first_weight >= 1.0f - 1.1920929e-7f) {
+        memcpy(out, first->world, sizeof(float) * 12u);
+        return 1;
+    }
+
+    memset(out, 0, sizeof(float) * 12u);
+    for (uint32_t guard = 0u; guard < 64u; ++guard, envelope += 8u) {
+        if (!range_valid(envelope, 8u, data, data_size)) return 0;
+        void* joint_pointer = NULL;
+        memcpy(&joint_pointer, envelope, sizeof(joint_pointer));
+        if (joint_pointer == NULL) return guard != 0u;
+        const struct joint_record* record = find_joint_record(
+            records, record_count, joint_pointer);
+        if (record == NULL) return 0;
+        *group_out |= record->group;
+
+        void* bind_pointer = NULL;
+        memcpy(&bind_pointer, (unsigned char*) joint_pointer + 0x38u,
+               sizeof(bind_pointer));
+        const unsigned char* bind = bind_pointer;
+        if (!range_valid(bind, sizeof(float) * 12u, data, data_size)) return 0;
+        float bind_matrix[12], weighted[12];
+        for (uint32_t i = 0u; i < 12u; ++i)
+            bind_matrix[i] = be_float(bind + i * 4u);
+        matrix_concat(record->world, bind_matrix, weighted);
+        const float weight = be_float(envelope + 4u);
+        for (uint32_t i = 0u; i < 12u; ++i)
+            out[i] += weighted[i] * weight;
+    }
+    return 0;
+}
+
 static int find_disc_file(FILE* file, const char* wanted,
                           uint32_t* offset_out, uint32_t* size_out,
                           uint32_t* fst_offset_out, uint32_t* fst_size_out,
@@ -708,6 +779,12 @@ int melee_vita_load_scene_model(const char* disc_path,
             free(archive);
             return -33;
         }
+        const uint8_t hidden = entry.parent_hidden ||
+            joint == hidden_branch_a || joint == hidden_branch_b;
+        uint8_t group = entry.parent_group;
+        if (joint == line_adjust_joint) group |= 1u;
+        if (joint == no_choice_adjust_joint) group |= 2u;
+
         float local[12], world[12];
         matrix_srt(local, scale, rotation, translation);
         matrix_concat(entry.parent_world, local, world);
@@ -717,13 +794,8 @@ int melee_vita_load_scene_model(const char* disc_path,
         }
         joint_records[joint_record_count].joint = joint;
         memcpy(joint_records[joint_record_count].world, world, sizeof(world));
+        joint_records[joint_record_count].group = group;
         ++joint_record_count;
-
-        const uint8_t hidden = entry.parent_hidden ||
-            joint == hidden_branch_a || joint == hidden_branch_b;
-        uint8_t group = entry.parent_group;
-        if (joint == line_adjust_joint) group |= 1u;
-        if (joint == no_choice_adjust_joint) group |= 2u;
         /* Model 1's first child is a full-screen translucent black shade.
          * The native frontend already clears to black; including this quad in
          * the layer bounds makes the actual message window appear tiny. */
@@ -892,6 +964,30 @@ int melee_vita_load_scene_model(const char* disc_path,
                                              : shared_world);
             }
             ++info->mesh_shared_pobjs;
+            info->mesh_skinned_vertices += extracted;
+        } else if (pobj_type == UINT16_C(0x2000) && binding != NULL) {
+            const unsigned char* envelope_lists = binding;
+            for (uint32_t i = 0u; i < extracted; ++i) {
+                const uint8_t matrix_index =
+                    info->mesh_matrix_indices[first + i];
+                if (matrix_index % 3u != 0u) {
+                    free(archive);
+                    return -34;
+                }
+                float envelope_world[12];
+                uint8_t envelope_group = 0u;
+                if (!envelope_matrix(envelope_lists, matrix_index / 3u,
+                                     joint_records, joint_record_count,
+                                     data, info->archive_data_size,
+                                     envelope_world, &envelope_group)) {
+                    free(archive);
+                    return -35;
+                }
+                transform(info->mesh_positions + (first + i) * 3u, 1u,
+                          envelope_world);
+                info->mesh_scene_groups[first + i] |= envelope_group;
+            }
+            ++info->mesh_envelope_pobjs;
             info->mesh_skinned_vertices += extracted;
         } else {
             transform(info->mesh_positions + first * 3u, extracted,

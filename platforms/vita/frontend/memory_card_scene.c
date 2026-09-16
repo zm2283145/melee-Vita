@@ -15,8 +15,8 @@ enum memory_card_state {
     MEMORY_CARD_STATE_CONTINUE_PROMPT,
 };
 
-static const uint32_t COLOR_WHITE = RGBA8(245, 247, 255, 255);
-static const uint32_t COLOR_DIM = RGBA8(139, 148, 167, 255);
+static const uint32_t COLOR_WHITE = RGBA8(255, 255, 255, 255);
+static const uint32_t COLOR_DIM = RGBA8(102, 102, 102, 255);
 static const uint32_t COLOR_GOLD = RGBA8(255, 204, 51, 255);
 
 static void draw_centered(vita2d_pgf* font, int y, float scale,

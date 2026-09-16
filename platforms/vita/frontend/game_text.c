@@ -388,13 +388,15 @@ void melee_vita_game_text_draw_message(
                 melee_vita_game_scene_assets_project_text(
                     assets, x + glyph_x + glyph_width,
                     y + current_y + glyph_height, &right, &bottom)) {
-                vita2d_draw_texture_part_tint_scale_rotate(
+                /* SIS positions the first vertex at the glyph's top-left.
+                 * Vita2D's rotate helper instead treats x/y as its center. */
+                vita2d_draw_texture_tint_part_scale(
                     text->atlas, left, top,
                     (float) (index % FONT_COLUMNS * GLYPH_SIZE),
                     (float) (index / FONT_COLUMNS * GLYPH_SIZE),
                     (float) GLYPH_SIZE, (float) GLYPH_SIZE,
                     (right - left) / GLYPH_SIZE,
-                    (bottom - top) / GLYPH_SIZE, 0.0f, state.color);
+                    (bottom - top) / GLYPH_SIZE, state.color);
             }
             current_x += horizontal_fit * glyph_advance(text, &state, code);
             continue;

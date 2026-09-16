@@ -3,6 +3,7 @@
 #include "game_scene_assets.h"
 #include "game_text.h"
 #include "menu_sfx.h"
+#include "native_save.h"
 #include "../vita_log.h"
 
 #include <stddef.h>
@@ -51,6 +52,7 @@ void melee_vita_memory_card_scene_init(
     scene->frame = 0u;
     scene->previous_buttons = 0u;
     scene->force_no_save = force_no_save;
+    scene->create_failed = false;
     scene->game_assets = melee_vita_game_scene_assets_load();
     scene->game_text = melee_vita_game_text_load();
     scene->menu_sfx = melee_vita_menu_sfx_load();
@@ -69,13 +71,17 @@ enum melee_vita_memory_card_result melee_vita_memory_card_scene_update(
     ++scene->frame;
 
     if (scene->state == MEMORY_CARD_STATE_CHECKING) {
-        /* Development override: deliberately do not inspect the Vita save.
-         * This corresponds to the original game's no-file result from
-         * lb_8001C87C(), while leaving real save data untouched. */
-        if (scene->force_no_save && scene->frame >= 45u) {
+        /* Mirrors lb_8001C87C(): a valid game-data file skips the prompt.
+         * force_no_save is a development override that ignores the file. */
+        if (scene->frame >= 45u) {
+            if (!scene->force_no_save && melee_vita_save_exists()) {
+                melee_vita_log_info("FRONTEND memcard result=save_found");
+                return MELEE_VITA_MEMCARD_SAVE_LOADED;
+            }
             scene->state = MEMORY_CARD_STATE_CREATE_PROMPT;
             scene->selection = 0u;
-            melee_vita_log_info("FRONTEND memcard forced result=no_save");
+            melee_vita_log_info("FRONTEND memcard result=no_save forced=%u",
+                                scene->force_no_save ? 1u : 0u);
         }
         return MELEE_VITA_MEMCARD_RUNNING;
     }
@@ -124,10 +130,20 @@ enum melee_vita_memory_card_result melee_vita_memory_card_scene_update(
     }
 
     if (scene->state == MEMORY_CARD_STATE_CREATING) {
+        /* Let the "Creating new Game Data" message draw for a frame before
+         * the (brief) blocking write, then hold it like the original. */
+        if (scene->frame == 2u)
+            scene->create_failed = melee_vita_save_create() != 0;
         if (scene->frame >= 120u) {
-            scene->state = MEMORY_CARD_STATE_CREATED;
             scene->frame = 0u;
-            melee_vita_log_info("FRONTEND memcard simulated_create_complete");
+            scene->selection = 0u;
+            if (scene->create_failed) {
+                scene->state = MEMORY_CARD_STATE_CONTINUE_PROMPT;
+                melee_vita_log_info("FRONTEND memcard create failed");
+            } else {
+                scene->state = MEMORY_CARD_STATE_CREATED;
+                melee_vita_log_info("FRONTEND memcard create complete");
+            }
         }
         return MELEE_VITA_MEMCARD_RUNNING;
     }
@@ -136,8 +152,8 @@ enum melee_vita_memory_card_result melee_vita_memory_card_scene_update(
         (pressed & (SCE_CTRL_CROSS | SCE_CTRL_START)) != 0u) {
         melee_vita_menu_sfx_play(scene->menu_sfx,
                                   MELEE_VITA_MENU_SOUND_ACCEPT);
-        melee_vita_log_info("FRONTEND memcard leave result=simulated_save");
-        return MELEE_VITA_MEMCARD_CONTINUE_WITHOUT_SAVE;
+        melee_vita_log_info("FRONTEND memcard leave result=save_created");
+        return MELEE_VITA_MEMCARD_SAVE_CREATED;
     }
     return MELEE_VITA_MEMCARD_RUNNING;
 }

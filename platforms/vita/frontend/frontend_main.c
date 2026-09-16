@@ -55,7 +55,11 @@ int main(void)
 
     enum frontend_scene current = FRONTEND_SCENE_MEMORY_CARD;
     struct melee_vita_memory_card_scene memory_card;
+#ifdef MELEE_VITA_FRONTEND_FORCE_NO_SAVE
     melee_vita_memory_card_scene_init(&memory_card, true);
+#else
+    melee_vita_memory_card_scene_init(&memory_card, false);
+#endif
     bool memory_card_live = true;
     struct melee_vita_opening_movie* opening_movie =
         melee_vita_opening_movie_load();
@@ -80,7 +84,7 @@ int main(void)
         if (current == FRONTEND_SCENE_MEMORY_CARD) {
             const enum melee_vita_memory_card_result result =
                 melee_vita_memory_card_scene_update(&memory_card, &pad);
-            if (result == MELEE_VITA_MEMCARD_CONTINUE_WITHOUT_SAVE) {
+            if (result != MELEE_VITA_MEMCARD_RUNNING) {
                 current = melee_vita_opening_movie_ready(opening_movie)
                     ? FRONTEND_SCENE_OPENING_MOVIE
                     : FRONTEND_SCENE_OPENING_HANDOFF;

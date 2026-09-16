@@ -34,6 +34,7 @@ $cardObject = Join-Path $build 'memory_card_scene.o'
 $movieObject = Join-Path $build 'opening_movie.o'
 $openingAudioObject = Join-Path $build 'opening_audio.o'
 $openingJpegHwObject = Join-Path $build 'opening_jpeg_hw.o'
+$nativeSaveObject = Join-Path $build 'native_save.o'
 $menuSfxObject = Join-Path $build 'menu_sfx.o'
 $assetsObject = Join-Path $build 'game_scene_assets.o'
 $gameTextObject = Join-Path $build 'game_text.o'
@@ -68,6 +69,9 @@ Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
     '-c', (Join-Path $frontend 'opening_jpeg_hw.c'), '-o', $openingJpegHwObject
 ))
 Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
+    '-c', (Join-Path $frontend 'native_save.c'), '-o', $nativeSaveObject
+))
+Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
     '-c', (Join-Path $frontend 'menu_sfx.c'), '-o', $menuSfxObject
 ))
 Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
@@ -95,7 +99,7 @@ Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
 Invoke-Tool 'arm-vita-eabi-gcc' @(
     '-Wl,-q', '-Wl,-z,nocopyreloc', '-Wl,--defsym=__sce_headroom=0x1000',
     $mainObject, $cardObject, $movieObject, $openingAudioObject,
-    $openingJpegHwObject, $menuSfxObject,
+    $openingJpegHwObject, $nativeSaveObject, $menuSfxObject,
     $assetsObject, $gameTextObject,
     $sceneObject, $gxObject,
     $atlasObject, $textureObject, $logObject, "$debugger/libuvdb.a",

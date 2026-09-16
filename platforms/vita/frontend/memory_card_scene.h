@@ -14,6 +14,8 @@ struct melee_vita_menu_sfx;
 enum melee_vita_memory_card_result {
     MELEE_VITA_MEMCARD_RUNNING = 0,
     MELEE_VITA_MEMCARD_CONTINUE_WITHOUT_SAVE,
+    MELEE_VITA_MEMCARD_SAVE_LOADED,
+    MELEE_VITA_MEMCARD_SAVE_CREATED,
 };
 
 struct melee_vita_memory_card_scene {
@@ -22,6 +24,7 @@ struct melee_vita_memory_card_scene {
     unsigned int frame;
     unsigned int previous_buttons;
     bool force_no_save;
+    bool create_failed;
     struct melee_vita_game_scene_assets* game_assets;
     struct melee_vita_game_text* game_text;
     struct melee_vita_menu_sfx* menu_sfx;

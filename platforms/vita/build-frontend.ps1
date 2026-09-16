@@ -70,7 +70,7 @@ Invoke-Tool 'vita-pack-vpk' @(
     '-s', $sfo, '-b', $eboot,
     '-a', "$(Join-Path $livearea 'icon0.png')=sce_sys/icon0.png",
     '-a', "$(Join-Path $livearea 'pic0.png')=sce_sys/pic0.png",
-    '-a', "$(Join-Path $livearea 'bg0.png')=sce_sys/livearea/contents/bg0.png",
+    '-a', "$(Join-Path $livearea 'bg.png')=sce_sys/livearea/contents/bg.png",
     '-a', "$(Join-Path $livearea 'startup.png')=sce_sys/livearea/contents/startup.png",
     '-a', "$(Join-Path $livearea 'template.xml')=sce_sys/livearea/contents/template.xml",
     $vpk

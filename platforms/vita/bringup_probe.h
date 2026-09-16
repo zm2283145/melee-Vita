@@ -72,6 +72,7 @@ struct melee_vita_bringup_info {
     float mesh_positions[MELEE_VITA_MESH_VERTEX_CAPACITY * 3u];
     float mesh_texture_coordinates[MELEE_VITA_MESH_VERTEX_CAPACITY * 2u];
     uint32_t mesh_image_offsets[MELEE_VITA_MESH_VERTEX_CAPACITY];
+    uint32_t mesh_colors[MELEE_VITA_MESH_VERTEX_CAPACITY];
 };
 
 enum melee_vita_character {

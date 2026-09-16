@@ -28,6 +28,11 @@ function Invoke-Tool([string]$Name, [string[]]$Arguments) {
 
 $mainObject = Join-Path $build 'frontend_main.o'
 $cardObject = Join-Path $build 'memory_card_scene.o'
+$assetsObject = Join-Path $build 'game_scene_assets.o'
+$sceneObject = Join-Path $build 'scene_asset.o'
+$gxObject = Join-Path $build 'gx_decoder.o'
+$atlasObject = Join-Path $build 'texture_atlas.o'
+$textureObject = Join-Path $build 'texture_decoder.o'
 $logObject = Join-Path $build 'vita_log.o'
 $elf = Join-Path $build 'melee_vita.elf'
 $velf = Join-Path $build 'melee_vita.velf'
@@ -46,12 +51,28 @@ Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
     '-c', (Join-Path $frontend 'memory_card_scene.c'), '-o', $cardObject
 ))
 Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
+    '-c', (Join-Path $frontend 'game_scene_assets.c'), '-o', $assetsObject
+))
+Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
+    '-c', (Join-Path $frontend 'scene_asset.c'), '-o', $sceneObject
+))
+Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
+    '-c', (Join-Path $PSScriptRoot 'gx_decoder.c'), '-o', $gxObject
+))
+Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
+    '-c', (Join-Path $PSScriptRoot 'texture_atlas.c'), '-o', $atlasObject
+))
+Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
+    '-c', (Join-Path $PSScriptRoot 'texture_decoder.c'), '-o', $textureObject
+))
+Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
     '-c', (Join-Path $PSScriptRoot 'vita_log.c'), '-o', $logObject
 ))
 
 Invoke-Tool 'arm-vita-eabi-gcc' @(
     '-Wl,-q', '-Wl,-z,nocopyreloc', '-Wl,--defsym=__sce_headroom=0x1000',
-    $mainObject, $cardObject, $logObject, "$debugger/libuvdb.a",
+    $mainObject, $cardObject, $assetsObject, $sceneObject, $gxObject,
+    $atlasObject, $textureObject, $logObject, "$debugger/libuvdb.a",
     $kubridgeStub,
     '-lvita2d', '-lSceGxm_stub', '-lSceDisplay_stub', '-lSceCtrl_stub',
     '-lScePgf_stub', '-lSceAppMgr_stub', '-lSceCommonDialog_stub',

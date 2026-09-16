@@ -1,5 +1,6 @@
 #include "memory_card_scene.h"
 
+#include "game_scene_assets.h"
 #include "../vita_log.h"
 
 #include <stddef.h>
@@ -7,7 +8,9 @@
 enum memory_card_state {
     MEMORY_CARD_STATE_CHECKING = 0,
     MEMORY_CARD_STATE_CREATE_PROMPT,
-    MEMORY_CARD_STATE_NO_SAVE_NOTICE,
+    MEMORY_CARD_STATE_CREATING,
+    MEMORY_CARD_STATE_CREATED,
+    MEMORY_CARD_STATE_CONTINUE_PROMPT,
 };
 
 static const uint32_t COLOR_WHITE = RGBA8(245, 247, 255, 255);
@@ -45,6 +48,7 @@ void melee_vita_memory_card_scene_init(
     scene->frame = 0u;
     scene->previous_buttons = 0u;
     scene->force_no_save = force_no_save;
+    scene->game_assets = melee_vita_game_scene_assets_load();
     melee_vita_log_info("FRONTEND memcard enter force_no_save=%u",
                         force_no_save ? 1u : 0u);
 }
@@ -71,22 +75,44 @@ enum melee_vita_memory_card_result melee_vita_memory_card_scene_update(
         return MELEE_VITA_MEMCARD_RUNNING;
     }
 
-    if (scene->state == MEMORY_CARD_STATE_CREATE_PROMPT) {
+    if (scene->state == MEMORY_CARD_STATE_CREATE_PROMPT ||
+        scene->state == MEMORY_CARD_STATE_CONTINUE_PROMPT) {
         if ((pressed & (SCE_CTRL_LEFT | SCE_CTRL_UP)) != 0u)
             scene->selection = 0u;
         if ((pressed & (SCE_CTRL_RIGHT | SCE_CTRL_DOWN)) != 0u)
             scene->selection = 1u;
         if ((pressed & (SCE_CTRL_CROSS | SCE_CTRL_START)) != 0u) {
             melee_vita_log_info("FRONTEND memcard choice=%s",
-                                scene->selection == 0u ? "create" : "skip");
-            scene->state = MEMORY_CARD_STATE_NO_SAVE_NOTICE;
+                                scene->selection == 0u ? "left" : "right");
+            if (scene->state == MEMORY_CARD_STATE_CREATE_PROMPT) {
+                scene->state = scene->selection == 0u
+                    ? MEMORY_CARD_STATE_CREATING
+                    : MEMORY_CARD_STATE_CONTINUE_PROMPT;
+            } else if (scene->selection == 0u) {
+                melee_vita_log_info(
+                    "FRONTEND memcard leave result=without_save");
+                return MELEE_VITA_MEMCARD_CONTINUE_WITHOUT_SAVE;
+            } else {
+                scene->state = MEMORY_CARD_STATE_CREATE_PROMPT;
+            }
             scene->frame = 0u;
+            scene->selection = 0u;
         }
         return MELEE_VITA_MEMCARD_RUNNING;
     }
 
-    if ((pressed & (SCE_CTRL_CROSS | SCE_CTRL_START)) != 0u) {
-        melee_vita_log_info("FRONTEND memcard leave result=without_save");
+    if (scene->state == MEMORY_CARD_STATE_CREATING) {
+        if (scene->frame >= 120u) {
+            scene->state = MEMORY_CARD_STATE_CREATED;
+            scene->frame = 0u;
+            melee_vita_log_info("FRONTEND memcard simulated_create_complete");
+        }
+        return MELEE_VITA_MEMCARD_RUNNING;
+    }
+
+    if (scene->state == MEMORY_CARD_STATE_CREATED &&
+        (pressed & (SCE_CTRL_CROSS | SCE_CTRL_START)) != 0u) {
+        melee_vita_log_info("FRONTEND memcard leave result=simulated_save");
         return MELEE_VITA_MEMCARD_CONTINUE_WITHOUT_SAVE;
     }
     return MELEE_VITA_MEMCARD_RUNNING;
@@ -100,16 +126,6 @@ void melee_vita_memory_card_scene_draw(
     /* Keep the original 4:3 presentation centered on the Vita display. */
     vita2d_draw_rectangle(0.0f, 0.0f, 960.0f, 544.0f,
                           RGBA8(0, 0, 0, 255));
-    vita2d_draw_rectangle(117.0f, 0.0f, 726.0f, 544.0f,
-                          RGBA8(15, 29, 52, 255));
-    for (int y = 0; y < 544; y += 32) {
-        const uint8_t shade = (uint8_t) (25 + y / 32);
-        vita2d_draw_rectangle(117.0f, (float) y, 726.0f, 16.0f,
-                              RGBA8(18, shade, 58, 255));
-    }
-
-    draw_message_window();
-    draw_centered(font, 172, 1.05f, COLOR_GOLD, "MEMORY CARD");
 
     if (scene->state == MEMORY_CARD_STATE_CHECKING) {
         draw_centered(font, 265, 1.0f, COLOR_WHITE,
@@ -117,30 +133,76 @@ void melee_vita_memory_card_scene_draw(
         return;
     }
 
+    if (melee_vita_game_scene_assets_ready(scene->game_assets))
+        melee_vita_game_scene_assets_draw_window(scene->game_assets);
+    else
+        draw_message_window();
+
+    vita2d_draw_rectangle(130.0f, 190.0f, 82.0f, 82.0f,
+                          RGBA8(255, 204, 0, 255));
+    vita2d_draw_rectangle(136.0f, 196.0f, 70.0f, 70.0f,
+                          RGBA8(5, 7, 12, 255));
+    vita2d_pgf_draw_text(font, 156, 257, COLOR_GOLD, 2.0f, "!");
+
     if (scene->state == MEMORY_CARD_STATE_CREATE_PROMPT) {
-        draw_centered(font, 226, 0.92f, COLOR_WHITE,
-                      "No Super Smash Bros. Melee save data was found.");
-        draw_centered(font, 265, 0.92f, COLOR_WHITE,
-                      "Create new save data?");
+        vita2d_pgf_draw_text(font, 222, 220, COLOR_WHITE, 0.95f,
+                             "The Memory Card in Slot A");
+        vita2d_pgf_draw_text(font, 222, 253, COLOR_WHITE, 0.95f,
+                             "has no saved Game Data.");
+        vita2d_pgf_draw_text(font, 222, 286, COLOR_WHITE, 0.95f,
+                             "Create Game Data?");
 
         const uint32_t yes_color =
             scene->selection == 0u ? COLOR_GOLD : COLOR_DIM;
         const uint32_t no_color =
             scene->selection == 1u ? COLOR_GOLD : COLOR_DIM;
-        vita2d_pgf_draw_text(font, 344, 333, yes_color, 1.0f,
+        vita2d_pgf_draw_text(font, 286, 376, yes_color, 1.15f,
                              scene->selection == 0u ? ">  YES" : "   YES");
-        vita2d_pgf_draw_text(font, 526, 333, no_color, 1.0f,
+        vita2d_pgf_draw_text(font, 530, 376, no_color, 1.15f,
                              scene->selection == 1u ? ">  NO" : "   NO");
-        draw_centered(font, 388, 0.72f, COLOR_DIM,
-                      "D-Pad: Select       X / START: Confirm");
         return;
     }
 
-    draw_centered(font, 236, 0.94f, COLOR_WHITE,
-                  "Save writing is disabled in this test build.");
-    draw_centered(font, 276, 0.94f, COLOR_WHITE,
-                  "The game will continue without saving.");
-    if (((scene->frame / 30u) & 1u) == 0u)
-        draw_centered(font, 352, 0.82f, COLOR_GOLD,
-                      "Press X or START to continue");
+    if (scene->state == MEMORY_CARD_STATE_CREATING) {
+        vita2d_pgf_draw_text(font, 222, 235, COLOR_WHITE, 0.95f,
+                             "Creating new Game Data.");
+        vita2d_pgf_draw_text(font, 222, 268, COLOR_WHITE, 0.95f,
+                             "Do not touch the Memory Card");
+        vita2d_pgf_draw_text(font, 222, 301, COLOR_WHITE, 0.95f,
+                             "or POWER Button!");
+        return;
+    }
+
+    if (scene->state == MEMORY_CARD_STATE_CREATED) {
+        vita2d_pgf_draw_text(font, 222, 218, COLOR_WHITE, 0.82f,
+                             "Game Data has been created.");
+        vita2d_pgf_draw_text(font, 222, 247, COLOR_WHITE, 0.82f,
+                             "This game saves data automatically");
+        vita2d_pgf_draw_text(font, 222, 276, COLOR_WHITE, 0.82f,
+                             "while you play. Please do not");
+        vita2d_pgf_draw_text(font, 222, 305, COLOR_WHITE, 0.82f,
+                             "touch the Memory Card or POWER");
+        vita2d_pgf_draw_text(font, 222, 334, COLOR_WHITE, 0.82f,
+                             "Button while saving or copying.");
+        return;
+    }
+
+    vita2d_pgf_draw_text(font, 226, 242, COLOR_WHITE, 0.92f,
+                         "Continue without saving");
+    vita2d_pgf_draw_text(font, 226, 276, COLOR_WHITE, 0.92f,
+                         "or loading Game Data?");
+    const uint32_t ok_color = scene->selection == 0u ? COLOR_GOLD : COLOR_DIM;
+    const uint32_t retry_color = scene->selection == 1u ? COLOR_GOLD : COLOR_DIM;
+    vita2d_pgf_draw_text(font, 290, 376, ok_color, 1.08f,
+                         scene->selection == 0u ? ">  OK" : "   OK");
+    vita2d_pgf_draw_text(font, 493, 376, retry_color, 0.92f,
+                         scene->selection == 1u ? ">  Try Again" : "   Try Again");
+}
+
+void melee_vita_memory_card_scene_fini(
+    struct melee_vita_memory_card_scene* scene)
+{
+    if (scene == NULL) return;
+    melee_vita_game_scene_assets_free(scene->game_assets);
+    scene->game_assets = NULL;
 }

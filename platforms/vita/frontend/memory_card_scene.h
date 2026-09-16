@@ -7,6 +7,8 @@
 #include <psp2/ctrl.h>
 #include <vita2d.h>
 
+struct melee_vita_game_scene_assets;
+
 enum melee_vita_memory_card_result {
     MELEE_VITA_MEMCARD_RUNNING = 0,
     MELEE_VITA_MEMCARD_CONTINUE_WITHOUT_SAVE,
@@ -18,6 +20,7 @@ struct melee_vita_memory_card_scene {
     unsigned int frame;
     unsigned int previous_buttons;
     bool force_no_save;
+    struct melee_vita_game_scene_assets* game_assets;
 };
 
 void melee_vita_memory_card_scene_init(
@@ -28,5 +31,7 @@ enum melee_vita_memory_card_result melee_vita_memory_card_scene_update(
 
 void melee_vita_memory_card_scene_draw(
     const struct melee_vita_memory_card_scene* scene, vita2d_pgf* font);
+void melee_vita_memory_card_scene_fini(
+    struct melee_vita_memory_card_scene* scene);
 
 #endif

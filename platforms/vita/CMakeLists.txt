@@ -106,7 +106,12 @@ target_link_libraries(melee_vita_platform PUBLIC vitadebugger_logging)
 
 add_executable(melee_vita
     frontend/frontend_main.c
+    frontend/game_scene_assets.c
     frontend/memory_card_scene.c
+    frontend/scene_asset.c
+    gx_decoder.c
+    texture_atlas.c
+    texture_decoder.c
     vita_log.c
 )
 

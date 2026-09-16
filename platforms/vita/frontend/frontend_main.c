@@ -85,6 +85,7 @@ int main(void)
     }
 
     vita2d_wait_rendering_done();
+    melee_vita_memory_card_scene_fini(&memory_card);
     vita2d_free_pgf(font);
     vita2d_fini();
     if (logging) melee_vita_log_info("MELEE_VITA native frontend exit");

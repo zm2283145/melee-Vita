@@ -338,7 +338,14 @@ int melee_vita_load_scene_model(const char* disc_path,
         const uint8_t hidden = entry.parent_hidden ||
             joint == hidden_branch_a || joint == hidden_branch_b;
 
-        unsigned char* dobj = hidden ? NULL : dobj_pointer;
+        /* Model 1's first child is a full-screen translucent black shade.
+         * The native frontend already clears to black; including this quad in
+         * the layer bounds makes the actual message window appear tiny. */
+        const uint8_t fullscreen_shade =
+            model_index == 1u && joint == joint_link(
+                root_pointer, 8u, data, info->archive_data_size);
+        unsigned char* dobj = hidden || fullscreen_shade
+            ? NULL : dobj_pointer;
         for (uint32_t guard = 0u; dobj != NULL && guard < 256u; ++guard) {
             if (!range_valid(dobj, 0x10u, data, info->archive_data_size)) {
                 free(archive);

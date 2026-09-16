@@ -143,12 +143,6 @@ void melee_vita_memory_card_scene_draw(
     else
         draw_message_window();
 
-    vita2d_draw_rectangle(232.0f, 177.0f, 74.0f, 74.0f,
-                          RGBA8(255, 204, 0, 255));
-    vita2d_draw_rectangle(237.0f, 182.0f, 64.0f, 64.0f,
-                          RGBA8(5, 7, 12, 255));
-    vita2d_pgf_draw_text(font, 255, 244, COLOR_GOLD, 1.75f, "!");
-
     if (scene->state == MEMORY_CARD_STATE_CREATE_PROMPT) {
         vita2d_pgf_draw_text(font, 315, 199, COLOR_WHITE, 0.84f,
                              "The Memory Card in Slot A");

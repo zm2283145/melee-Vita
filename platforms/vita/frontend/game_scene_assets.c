@@ -184,7 +184,7 @@ void melee_vita_game_scene_assets_draw_window(
     /* Map the original 800x600 GameCube coordinates into a centered 4:3
      * 726x544 Vita viewport. Model zero is one option plate; the game creates
      * two separate instances rather than stretching it across the tray. */
-    draw_layer(&assets->window, 256.0f, 134.0f, 448.0f, 242.0f,
+    draw_layer(&assets->window, 232.0f, 134.0f, 472.0f, 242.0f,
                false, 0u);
     if (!show_choices) return;
 

@@ -115,7 +115,8 @@ bool melee_vita_game_scene_assets_ready(
 }
 
 static void draw_layer(const struct scene_layer* layer, float x, float y,
-                       float width, float height)
+                       float width, float height, bool override_rgb,
+                       uint32_t rgb)
 {
     if (layer == NULL || layer->mesh == NULL ||
         layer->mesh->mesh_vertex_count == 0u)
@@ -144,7 +145,10 @@ static void draw_layer(const struct scene_layer* layer, float x, float y,
          * adjacent triangles that share the same material. Without this the
          * untextured portions of NtMsgWin become a solid white rectangle. */
         for (uint32_t first = 0u; first < count;) {
-            const uint32_t color = layer->mesh->mesh_colors[first];
+            uint32_t color = layer->mesh->mesh_colors[first];
+            if (override_rgb)
+                color = (color & UINT32_C(0xff000000)) |
+                        (rgb & UINT32_C(0x00ffffff));
             uint32_t end = first + 3u;
             if (end > count) end = count;
             while (end + 3u <= count &&
@@ -173,13 +177,21 @@ static void draw_layer(const struct scene_layer* layer, float x, float y,
 }
 
 void melee_vita_game_scene_assets_draw_window(
-    const struct melee_vita_game_scene_assets* assets)
+    const struct melee_vita_game_scene_assets* assets, bool show_choices,
+    unsigned int selected_choice)
 {
     if (!melee_vita_game_scene_assets_ready(assets)) return;
     /* Map the original 800x600 GameCube coordinates into a centered 4:3
      * 726x544 Vita viewport. Model zero is one option plate; the game creates
      * two separate instances rather than stretching it across the tray. */
-    draw_layer(&assets->window, 256.0f, 134.0f, 448.0f, 242.0f);
-    draw_layer(&assets->choice, 313.0f, 303.0f, 150.0f, 55.0f);
-    draw_layer(&assets->choice, 493.0f, 303.0f, 150.0f, 55.0f);
+    draw_layer(&assets->window, 256.0f, 134.0f, 448.0f, 242.0f,
+               false, 0u);
+    if (!show_choices) return;
+
+    const uint32_t selected = RGBA8(255, 204, 51, 255);
+    const uint32_t unselected = RGBA8(102, 102, 102, 255);
+    draw_layer(&assets->choice, 313.0f, 303.0f, 150.0f, 55.0f,
+               true, selected_choice == 0u ? selected : unselected);
+    draw_layer(&assets->choice, 493.0f, 303.0f, 150.0f, 55.0f,
+               true, selected_choice == 1u ? selected : unselected);
 }

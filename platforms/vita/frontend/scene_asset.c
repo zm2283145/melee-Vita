@@ -14,6 +14,7 @@
 struct joint_entry {
     unsigned char* joint;
     float parent_world[12];
+    uint8_t parent_hidden;
 };
 
 struct joint_record {
@@ -62,6 +63,17 @@ static int range_valid(const void* pointer, size_t size,
     const unsigned char* bytes = pointer;
     return bytes >= data && size <= data_size &&
            bytes <= data + data_size - size;
+}
+
+static unsigned char* joint_link(unsigned char* joint, uint32_t offset,
+                                 const unsigned char* data,
+                                 uint32_t data_size)
+{
+    if (!range_valid(joint, 0x40u, data, data_size)) return NULL;
+    void* result = NULL;
+    memcpy(&result, joint + offset, sizeof(result));
+    return range_valid(result, result == NULL ? 0u : 0x40u, data, data_size)
+        ? result : NULL;
 }
 
 static void matrix_identity(float m[12])
@@ -271,6 +283,27 @@ int melee_vita_load_scene_model(const char* disc_path,
     uint32_t stack_count = 1u, joint_record_count = 0u, polygon_count = 0u;
     stack[0].joint = root_pointer;
     matrix_identity(stack[0].parent_world);
+    stack[0].parent_hidden = 0u;
+
+    /* gm_801AECC4 hides these two model-1 branches after loading NtMsgWin.
+     * They are alternate dialog decorations, not part of the normal window.
+     * Including them also pollutes the bounds used by the Vita 2D mapper. */
+    unsigned char* hidden_branch_a = NULL;
+    unsigned char* hidden_branch_b = NULL;
+    if (model_index == 1u) {
+        unsigned char* root_child = joint_link(
+            root_pointer, 8u, data, info->archive_data_size);
+        unsigned char* root_grandchild = joint_link(
+            root_child, 8u, data, info->archive_data_size);
+        unsigned char* message_branch = joint_link(
+            root_grandchild, 0x0cu, data, info->archive_data_size);
+        unsigned char* message_child = joint_link(
+            message_branch, 8u, data, info->archive_data_size);
+        hidden_branch_a = joint_link(
+            message_child, 0x0cu, data, info->archive_data_size);
+        hidden_branch_b = joint_link(
+            message_branch, 0x0cu, data, info->archive_data_size);
+    }
     while (stack_count != 0u) {
         const struct joint_entry entry = stack[--stack_count];
         unsigned char* joint = entry.joint;
@@ -302,7 +335,10 @@ int melee_vita_load_scene_model(const char* disc_path,
         memcpy(joint_records[joint_record_count].world, world, sizeof(world));
         ++joint_record_count;
 
-        unsigned char* dobj = dobj_pointer;
+        const uint8_t hidden = entry.parent_hidden ||
+            joint == hidden_branch_a || joint == hidden_branch_b;
+
+        unsigned char* dobj = hidden ? NULL : dobj_pointer;
         for (uint32_t guard = 0u; dobj != NULL && guard < 256u; ++guard) {
             if (!range_valid(dobj, 0x10u, data, info->archive_data_size)) {
                 free(archive);
@@ -390,6 +426,7 @@ int melee_vita_load_scene_model(const char* disc_path,
             stack[stack_count].joint = next;
             memcpy(stack[stack_count].parent_world, entry.parent_world,
                    sizeof(entry.parent_world));
+            stack[stack_count].parent_hidden = entry.parent_hidden;
             ++stack_count;
         }
         if (child != NULL) {
@@ -399,6 +436,7 @@ int melee_vita_load_scene_model(const char* disc_path,
             }
             stack[stack_count].joint = child;
             memcpy(stack[stack_count].parent_world, world, sizeof(world));
+            stack[stack_count].parent_hidden = hidden;
             ++stack_count;
         }
     }

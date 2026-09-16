@@ -133,8 +133,13 @@ void melee_vita_memory_card_scene_draw(
         return;
     }
 
-    if (melee_vita_game_scene_assets_ready(scene->game_assets))
-        melee_vita_game_scene_assets_draw_window(scene->game_assets);
+    if (melee_vita_game_scene_assets_ready(scene->game_assets)) {
+        const bool show_choices =
+            scene->state == MEMORY_CARD_STATE_CREATE_PROMPT ||
+            scene->state == MEMORY_CARD_STATE_CONTINUE_PROMPT;
+        melee_vita_game_scene_assets_draw_window(
+            scene->game_assets, show_choices, scene->selection);
+    }
     else
         draw_message_window();
 

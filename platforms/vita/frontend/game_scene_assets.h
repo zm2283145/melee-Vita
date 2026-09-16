@@ -13,5 +13,8 @@ bool melee_vita_game_scene_assets_ready(
 void melee_vita_game_scene_assets_draw_window(
     const struct melee_vita_game_scene_assets* assets, bool show_choices,
     unsigned int selected_choice, unsigned int line_count);
+bool melee_vita_game_scene_assets_project_text(
+    const struct melee_vita_game_scene_assets* assets, float x, float y,
+    float* screen_x, float* screen_y);
 
 #endif

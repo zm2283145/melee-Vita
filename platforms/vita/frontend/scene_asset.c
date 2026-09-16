@@ -31,6 +31,7 @@ struct polygon_entry {
     uint32_t image_offset;
     float texture_scale[2];
     float texture_translate[2];
+    uint8_t texture_wrap[2];
     uint32_t color;
     uint8_t group;
 };
@@ -54,6 +55,22 @@ static int range_valid(const void* pointer, size_t size,
                        const unsigned char* data, uint32_t data_size);
 static uint32_t be32(const unsigned char* p);
 static float be_float(const unsigned char* p);
+
+static float wrap_texture_coordinate(float value, uint8_t wrap)
+{
+    if (wrap == 1u) {
+        value -= floorf(value);
+        return value;
+    }
+    if (wrap == 2u) {
+        value = fmodf(value, 2.0f);
+        if (value < 0.0f) value += 2.0f;
+        return value <= 1.0f ? value : 2.0f - value;
+    }
+    if (value < 0.0f) return 0.0f;
+    if (value > 1.0f) return 1.0f;
+    return value;
+}
 
 static int parse_packed_float(struct fobj_eval* eval, uint8_t fraction,
                               float* value)
@@ -820,6 +837,7 @@ int melee_vita_load_scene_model(const char* disc_path,
             uint32_t material_color = UINT32_C(0xffffffff);
             float texture_scale[2] = { 1.0f, 1.0f };
             float texture_translate[2] = { 0.0f, 0.0f };
+            uint8_t texture_wrap[2] = { 0u, 0u };
             if (material != NULL &&
                 range_valid(material, 0x18u, data, info->archive_data_size)) {
                 ++info->material_count;
@@ -846,10 +864,29 @@ int melee_vita_load_scene_model(const char* disc_path,
                                 info->archive_data_size)) {
                     unsigned char* tobj = tobj_pointer;
                     ++info->texture_count;
-                    texture_scale[0] = be_float(tobj + 0x1cu);
-                    texture_scale[1] = be_float(tobj + 0x20u);
-                    texture_translate[0] = be_float(tobj + 0x28u);
-                    texture_translate[1] = be_float(tobj + 0x2cu);
+                    const float source_scale[2] = {
+                        be_float(tobj + 0x1cu), be_float(tobj + 0x20u),
+                    };
+                    const float source_translate[2] = {
+                        be_float(tobj + 0x28u), be_float(tobj + 0x2cu),
+                    };
+                    texture_wrap[0] = (uint8_t) be32(tobj + 0x34u);
+                    texture_wrap[1] = (uint8_t) be32(tobj + 0x38u);
+                    const uint8_t repeat[2] = {
+                        tobj[0x3cu] == 0u ? 1u : tobj[0x3cu],
+                        tobj[0x3du] == 0u ? 1u : tobj[0x3du],
+                    };
+                    for (uint32_t axis = 0u; axis < 2u; ++axis) {
+                        texture_scale[axis] = fabsf(source_scale[axis]) <
+                                0.000001f
+                            ? 0.0f
+                            : (float) repeat[axis] / source_scale[axis];
+                        texture_translate[axis] =
+                            -source_translate[axis] * texture_scale[axis];
+                    }
+                    if (texture_wrap[1] == 2u &&
+                        fabsf(texture_scale[1]) >= 0.000001f)
+                        texture_translate[1] -= 1.0f;
                     void* image = NULL;
                     memcpy(&image, tobj + 0x4cu, sizeof(image));
                     if (image != NULL &&
@@ -876,6 +913,7 @@ int melee_vita_load_scene_model(const char* disc_path,
                 memcpy(out->texture_scale, texture_scale, sizeof(texture_scale));
                 memcpy(out->texture_translate, texture_translate,
                        sizeof(texture_translate));
+                memcpy(out->texture_wrap, texture_wrap, sizeof(texture_wrap));
                 ++info->polygon_object_count;
                 void* next_polygon = NULL;
                 memcpy(&next_polygon, (unsigned char*) polygon + 4u,
@@ -931,10 +969,14 @@ int melee_vita_load_scene_model(const char* disc_path,
             info->mesh_cull_modes[first + i] =
                 (uint8_t) (be16(polygons[p].pobj + 0x0cu) >> 14u);
             float* uv = info->mesh_texture_coordinates + (first + i) * 2u;
-            uv[0] = uv[0] * polygons[p].texture_scale[0] +
-                    polygons[p].texture_translate[0];
-            uv[1] = uv[1] * polygons[p].texture_scale[1] +
-                    polygons[p].texture_translate[1];
+            uv[0] = wrap_texture_coordinate(
+                uv[0] * polygons[p].texture_scale[0] +
+                    polygons[p].texture_translate[0],
+                polygons[p].texture_wrap[0]);
+            uv[1] = wrap_texture_coordinate(
+                uv[1] * polygons[p].texture_scale[1] +
+                    polygons[p].texture_translate[1],
+                polygons[p].texture_wrap[1]);
         }
         const uint16_t pobj_flags = be16(polygons[p].pobj + 0x0cu);
         const uint16_t pobj_type = pobj_flags & UINT16_C(0x3000);

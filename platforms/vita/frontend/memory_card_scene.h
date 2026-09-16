@@ -8,6 +8,7 @@
 #include <vita2d.h>
 
 struct melee_vita_game_scene_assets;
+struct melee_vita_game_text;
 struct melee_vita_menu_sfx;
 
 enum melee_vita_memory_card_result {
@@ -22,6 +23,7 @@ struct melee_vita_memory_card_scene {
     unsigned int previous_buttons;
     bool force_no_save;
     struct melee_vita_game_scene_assets* game_assets;
+    struct melee_vita_game_text* game_text;
     struct melee_vita_menu_sfx* menu_sfx;
 };
 

@@ -180,6 +180,16 @@ static bool project_vertex(const struct melee_vita_bringup_info* mesh,
     return true;
 }
 
+bool melee_vita_game_scene_assets_project_text(
+    const struct melee_vita_game_scene_assets* assets, float x, float y,
+    float* screen_x, float* screen_y)
+{
+    if (!melee_vita_game_scene_assets_ready(assets)) return false;
+    const float position[3] = { x, -y, 0.0f };
+    return project_vertex(assets->window.mesh, position, 0.0f, 0.0f,
+                          screen_x, screen_y);
+}
+
 static void draw_layer(const struct scene_layer* layer, float instance_x,
                        float instance_y, float line_shift,
                        float no_choice_shift, bool override_rgb, uint32_t rgb)

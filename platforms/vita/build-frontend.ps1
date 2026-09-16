@@ -30,6 +30,7 @@ $mainObject = Join-Path $build 'frontend_main.o'
 $cardObject = Join-Path $build 'memory_card_scene.o'
 $menuSfxObject = Join-Path $build 'menu_sfx.o'
 $assetsObject = Join-Path $build 'game_scene_assets.o'
+$gameTextObject = Join-Path $build 'game_text.o'
 $sceneObject = Join-Path $build 'scene_asset.o'
 $gxObject = Join-Path $build 'gx_decoder.o'
 $atlasObject = Join-Path $build 'texture_atlas.o'
@@ -58,6 +59,9 @@ Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
     '-c', (Join-Path $frontend 'game_scene_assets.c'), '-o', $assetsObject
 ))
 Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
+    '-c', (Join-Path $frontend 'game_text.c'), '-o', $gameTextObject
+))
+Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
     '-c', (Join-Path $frontend 'scene_asset.c'), '-o', $sceneObject
 ))
 Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
@@ -75,7 +79,8 @@ Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
 
 Invoke-Tool 'arm-vita-eabi-gcc' @(
     '-Wl,-q', '-Wl,-z,nocopyreloc', '-Wl,--defsym=__sce_headroom=0x1000',
-    $mainObject, $cardObject, $menuSfxObject, $assetsObject, $sceneObject, $gxObject,
+    $mainObject, $cardObject, $menuSfxObject, $assetsObject, $gameTextObject,
+    $sceneObject, $gxObject,
     $atlasObject, $textureObject, $logObject, "$debugger/libuvdb.a",
     $kubridgeStub,
     '-lvita2d', '-lSceGxm_stub', '-lSceDisplay_stub', '-lSceCtrl_stub',

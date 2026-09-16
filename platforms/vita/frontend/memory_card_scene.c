@@ -1,6 +1,7 @@
 #include "memory_card_scene.h"
 
 #include "game_scene_assets.h"
+#include "game_text.h"
 #include "menu_sfx.h"
 #include "../vita_log.h"
 
@@ -23,6 +24,14 @@ static void draw_centered(vita2d_pgf* font, int y, float scale,
 {
     const int width = vita2d_pgf_text_width(font, scale, text);
     vita2d_pgf_draw_text(font, (960 - width) / 2, y, color, scale, text);
+}
+
+static void draw_choice_label(vita2d_pgf* font, float center_x, int baseline_y,
+                              float scale, uint32_t color, const char* text)
+{
+    const int width = vita2d_pgf_text_width(font, scale, text);
+    vita2d_pgf_draw_text(font, (int) (center_x - width * 0.5f), baseline_y,
+                         color, scale, text);
 }
 
 static void draw_message_window(void)
@@ -50,6 +59,7 @@ void melee_vita_memory_card_scene_init(
     scene->previous_buttons = 0u;
     scene->force_no_save = force_no_save;
     scene->game_assets = melee_vita_game_scene_assets_load();
+    scene->game_text = melee_vita_game_text_load();
     scene->menu_sfx = melee_vita_menu_sfx_load();
     melee_vita_log_info("FRONTEND memcard enter force_no_save=%u",
                         force_no_save ? 1u : 0u);
@@ -169,6 +179,20 @@ void melee_vita_memory_card_scene_draw(
         draw_message_window();
 
     if (scene->state == MEMORY_CARD_STATE_CREATE_PROMPT) {
+        if (melee_vita_game_text_ready(scene->game_text)) {
+            melee_vita_game_text_draw_message(
+                scene->game_text, scene->game_assets, 10u, -14.0f, -9.0f,
+                30.8f, 0.079f, 0.079f, 0u, COLOR_WHITE);
+            melee_vita_game_text_draw_message(
+                scene->game_text, scene->game_assets, 3u, -8.7f, 1.2f,
+                2.0f, 0.1f, 0.1f, 1u,
+                scene->selection == 0u ? COLOR_GOLD : COLOR_DIM);
+            melee_vita_game_text_draw_message(
+                scene->game_text, scene->game_assets, 4u, 6.7f, 1.2f,
+                2.0f, 0.1f, 0.1f, 1u,
+                scene->selection == 1u ? COLOR_GOLD : COLOR_DIM);
+            return;
+        }
         vita2d_pgf_draw_text(font, 315, 199, COLOR_WHITE, 0.84f,
                              "The Memory Card in Slot A");
         vita2d_pgf_draw_text(font, 315, 228, COLOR_WHITE, 0.84f,
@@ -180,14 +204,18 @@ void melee_vita_memory_card_scene_draw(
             scene->selection == 0u ? COLOR_GOLD : COLOR_DIM;
         const uint32_t no_color =
             scene->selection == 1u ? COLOR_GOLD : COLOR_DIM;
-        vita2d_pgf_draw_text(font, 337, 347, yes_color, 1.0f,
-                             scene->selection == 0u ? ">  YES" : "   YES");
-        vita2d_pgf_draw_text(font, 517, 347, no_color, 1.0f,
-                             scene->selection == 1u ? ">  NO" : "   NO");
+        draw_choice_label(font, 381.0f, 317, 1.0f, yes_color, "Yes");
+        draw_choice_label(font, 579.0f, 317, 1.0f, no_color, "No");
         return;
     }
 
     if (scene->state == MEMORY_CARD_STATE_CREATING) {
+        if (melee_vita_game_text_ready(scene->game_text)) {
+            melee_vita_game_text_draw_message(
+                scene->game_text, scene->game_assets, 11u, -14.0f, -9.0f,
+                30.8f, 0.079f, 0.079f, 0u, COLOR_WHITE);
+            return;
+        }
         vita2d_pgf_draw_text(font, 315, 212, COLOR_WHITE, 0.84f,
                              "Creating new Game Data.");
         vita2d_pgf_draw_text(font, 315, 241, COLOR_WHITE, 0.84f,
@@ -198,6 +226,12 @@ void melee_vita_memory_card_scene_draw(
     }
 
     if (scene->state == MEMORY_CARD_STATE_CREATED) {
+        if (melee_vita_game_text_ready(scene->game_text)) {
+            melee_vita_game_text_draw_message(
+                scene->game_text, scene->game_assets, 12u, -14.0f, -9.0f,
+                30.8f, 0.079f, 0.079f, 0u, COLOR_WHITE);
+            return;
+        }
         vita2d_pgf_draw_text(font, 315, 198, COLOR_WHITE, 0.72f,
                              "Game Data has been created.");
         vita2d_pgf_draw_text(font, 315, 224, COLOR_WHITE, 0.72f,
@@ -211,16 +245,28 @@ void melee_vita_memory_card_scene_draw(
         return;
     }
 
+    if (melee_vita_game_text_ready(scene->game_text)) {
+        melee_vita_game_text_draw_message(
+            scene->game_text, scene->game_assets, 24u, -14.0f, -9.0f,
+            30.8f, 0.079f, 0.079f, 0u, COLOR_WHITE);
+        melee_vita_game_text_draw_message(
+            scene->game_text, scene->game_assets, 2u, -8.7f, -1.3f,
+            2.0f, 0.1f, 0.1f, 1u,
+            scene->selection == 0u ? COLOR_GOLD : COLOR_DIM);
+        melee_vita_game_text_draw_message(
+            scene->game_text, scene->game_assets, 5u, 6.7f, -1.3f,
+            2.0f, 0.1f, 0.1f, 1u,
+            scene->selection == 1u ? COLOR_GOLD : COLOR_DIM);
+        return;
+    }
     vita2d_pgf_draw_text(font, 315, 219, COLOR_WHITE, 0.82f,
                          "Continue without saving");
     vita2d_pgf_draw_text(font, 315, 249, COLOR_WHITE, 0.82f,
                          "or loading Game Data?");
     const uint32_t ok_color = scene->selection == 0u ? COLOR_GOLD : COLOR_DIM;
     const uint32_t retry_color = scene->selection == 1u ? COLOR_GOLD : COLOR_DIM;
-    vita2d_pgf_draw_text(font, 344, 347, ok_color, 0.96f,
-                         scene->selection == 0u ? ">  OK" : "   OK");
-    vita2d_pgf_draw_text(font, 505, 347, retry_color, 0.80f,
-                         scene->selection == 1u ? ">  Try Again" : "   Try Again");
+    draw_choice_label(font, 381.0f, 295, 0.96f, ok_color, "OK");
+    draw_choice_label(font, 579.0f, 295, 0.80f, retry_color, "Try Again");
 }
 
 void melee_vita_memory_card_scene_fini(
@@ -229,6 +275,8 @@ void melee_vita_memory_card_scene_fini(
     if (scene == NULL) return;
     melee_vita_game_scene_assets_free(scene->game_assets);
     scene->game_assets = NULL;
+    melee_vita_game_text_free(scene->game_text);
+    scene->game_text = NULL;
     melee_vita_menu_sfx_free(scene->menu_sfx);
     scene->menu_sfx = NULL;
 }

@@ -1,0 +1,79 @@
+param(
+    [string]$VitaSdk = $env:VITASDK,
+    [string]$BuildDirectory = "$PSScriptRoot/../../build-vita/frontend"
+)
+
+$ErrorActionPreference = 'Stop'
+if (-not $VitaSdk) {
+    throw 'VITASDK is not set. Pass -VitaSdk or set the VITASDK environment variable.'
+}
+
+$build = [System.IO.Path]::GetFullPath($BuildDirectory)
+$frontend = Join-Path $PSScriptRoot 'frontend'
+$livearea = Join-Path $PSScriptRoot 'livearea'
+$debugger = 'D:/Claude/VitaDebugger'
+$kubridgeStub = Join-Path $PSScriptRoot '../../build-vita/kubridge-build/libkubridge_stub.a'
+if (-not (Test-Path -LiteralPath $kubridgeStub)) {
+    throw "kuBridge stub archive was not found at $kubridgeStub"
+}
+New-Item -ItemType Directory -Force -Path $build | Out-Null
+
+function Invoke-Tool([string]$Name, [string[]]$Arguments) {
+    $tool = Join-Path $VitaSdk "bin/$Name.exe"
+    & $tool @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "$Name failed with exit code $LASTEXITCODE"
+    }
+}
+
+$mainObject = Join-Path $build 'frontend_main.o'
+$cardObject = Join-Path $build 'memory_card_scene.o'
+$logObject = Join-Path $build 'vita_log.o'
+$elf = Join-Path $build 'melee_vita.elf'
+$velf = Join-Path $build 'melee_vita.velf'
+$eboot = Join-Path $build 'eboot.bin'
+$sfo = Join-Path $build 'param.sfo'
+$vpk = Join-Path $build 'melee-vita.vpk'
+
+$commonCompile = @(
+    '-std=c11', '-O2', '-g3', '-Wall', '-Wextra', '-Werror',
+    '-I', $PSScriptRoot, '-I', $frontend, '-I', $debugger
+)
+Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
+    '-c', (Join-Path $frontend 'frontend_main.c'), '-o', $mainObject
+))
+Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
+    '-c', (Join-Path $frontend 'memory_card_scene.c'), '-o', $cardObject
+))
+Invoke-Tool 'arm-vita-eabi-gcc' ($commonCompile + @(
+    '-c', (Join-Path $PSScriptRoot 'vita_log.c'), '-o', $logObject
+))
+
+Invoke-Tool 'arm-vita-eabi-gcc' @(
+    '-Wl,-q', '-Wl,-z,nocopyreloc', '-Wl,--defsym=__sce_headroom=0x1000',
+    $mainObject, $cardObject, $logObject, "$debugger/libuvdb.a",
+    $kubridgeStub,
+    '-lvita2d', '-lSceGxm_stub', '-lSceDisplay_stub', '-lSceCtrl_stub',
+    '-lScePgf_stub', '-lSceAppMgr_stub', '-lSceCommonDialog_stub',
+    '-lSceKernelThreadMgr_stub', '-lSceProcessmgr_stub', '-lSceSysmem_stub',
+    '-lSceLibKernel_stub', '-lSceNet_stub', '-lSceNetCtl_stub',
+    '-lSceNetPs_stub', '-lSceSysmodule_stub', '-pthread', '-lm',
+    '-o', $elf
+)
+Invoke-Tool 'vita-elf-create' @($elf, $velf)
+Invoke-Tool 'vita-make-fself' @('-c', $velf, $eboot)
+Invoke-Tool 'vita-mksfoex' @(
+    '-s', 'TITLE_ID=MLVITA001', '-s', 'APP_VER=00.01',
+    'Melee Vita', $sfo
+)
+Invoke-Tool 'vita-pack-vpk' @(
+    '-s', $sfo, '-b', $eboot,
+    '-a', "$(Join-Path $livearea 'icon0.png')=sce_sys/icon0.png",
+    '-a', "$(Join-Path $livearea 'pic0.png')=sce_sys/pic0.png",
+    '-a', "$(Join-Path $livearea 'bg0.png')=sce_sys/livearea/contents/bg0.png",
+    '-a', "$(Join-Path $livearea 'startup.png')=sce_sys/livearea/contents/startup.png",
+    '-a', "$(Join-Path $livearea 'template.xml')=sce_sys/livearea/contents/template.xml",
+    $vpk
+)
+
+Write-Output $vpk

@@ -105,18 +105,9 @@ set_source_files_properties(vita_log.c PROPERTIES COMPILE_OPTIONS "-fshort-enums
 target_link_libraries(melee_vita_platform PUBLIC vitadebugger_logging)
 
 add_executable(melee_vita
-    abi_probe.c
-    bringup_probe.c
-    disc_probe.c
-    figatree.c
-    gx_decoder.c
-    gxm_probe.c
-    runtime_symbols.c
-    smoke_main.c
-    texture_decoder.c
-    texture_atlas.c
+    frontend/frontend_main.c
+    frontend/memory_card_scene.c
     vita_log.c
-    "${VITASDK}/share/gcc-arm-vita-eabi/samples/common/debugScreen.c"
 )
 
 target_include_directories(melee_vita PRIVATE
@@ -142,6 +133,7 @@ target_link_libraries(melee_vita PRIVATE
     SceNetCtl_stub
     SceNetPs_stub
     SceSysmodule_stub
+    ScePgf_stub
     SceSysmem_stub
     pthread
     vita2d
@@ -201,4 +193,9 @@ vita_create_self(eboot.bin melee_vita)
 vita_create_vpk(melee-vita.vpk ${VITA_TITLE_ID} eboot.bin
     VERSION ${VITA_VERSION}
     NAME ${VITA_APP_NAME}
+    FILE livearea/icon0.png sce_sys/icon0.png
+    FILE livearea/pic0.png sce_sys/pic0.png
+    FILE livearea/bg0.png sce_sys/livearea/contents/bg0.png
+    FILE livearea/startup.png sce_sys/livearea/contents/startup.png
+    FILE livearea/template.xml sce_sys/livearea/contents/template.xml
 )

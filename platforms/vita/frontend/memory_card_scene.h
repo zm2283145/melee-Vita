@@ -1,0 +1,32 @@
+#ifndef MELEE_VITA_MEMORY_CARD_SCENE_H
+#define MELEE_VITA_MEMORY_CARD_SCENE_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include <psp2/ctrl.h>
+#include <vita2d.h>
+
+enum melee_vita_memory_card_result {
+    MELEE_VITA_MEMCARD_RUNNING = 0,
+    MELEE_VITA_MEMCARD_CONTINUE_WITHOUT_SAVE,
+};
+
+struct melee_vita_memory_card_scene {
+    unsigned int state;
+    unsigned int selection;
+    unsigned int frame;
+    unsigned int previous_buttons;
+    bool force_no_save;
+};
+
+void melee_vita_memory_card_scene_init(
+    struct melee_vita_memory_card_scene* scene, bool force_no_save);
+
+enum melee_vita_memory_card_result melee_vita_memory_card_scene_update(
+    struct melee_vita_memory_card_scene* scene, const SceCtrlData* pad);
+
+void melee_vita_memory_card_scene_draw(
+    const struct melee_vita_memory_card_scene* scene, vita2d_pgf* font);
+
+#endif

@@ -138,64 +138,64 @@ void melee_vita_memory_card_scene_draw(
     else
         draw_message_window();
 
-    vita2d_draw_rectangle(130.0f, 190.0f, 82.0f, 82.0f,
+    vita2d_draw_rectangle(232.0f, 177.0f, 74.0f, 74.0f,
                           RGBA8(255, 204, 0, 255));
-    vita2d_draw_rectangle(136.0f, 196.0f, 70.0f, 70.0f,
+    vita2d_draw_rectangle(237.0f, 182.0f, 64.0f, 64.0f,
                           RGBA8(5, 7, 12, 255));
-    vita2d_pgf_draw_text(font, 156, 257, COLOR_GOLD, 2.0f, "!");
+    vita2d_pgf_draw_text(font, 255, 244, COLOR_GOLD, 1.75f, "!");
 
     if (scene->state == MEMORY_CARD_STATE_CREATE_PROMPT) {
-        vita2d_pgf_draw_text(font, 222, 220, COLOR_WHITE, 0.95f,
+        vita2d_pgf_draw_text(font, 315, 199, COLOR_WHITE, 0.84f,
                              "The Memory Card in Slot A");
-        vita2d_pgf_draw_text(font, 222, 253, COLOR_WHITE, 0.95f,
+        vita2d_pgf_draw_text(font, 315, 228, COLOR_WHITE, 0.84f,
                              "has no saved Game Data.");
-        vita2d_pgf_draw_text(font, 222, 286, COLOR_WHITE, 0.95f,
+        vita2d_pgf_draw_text(font, 315, 257, COLOR_WHITE, 0.84f,
                              "Create Game Data?");
 
         const uint32_t yes_color =
             scene->selection == 0u ? COLOR_GOLD : COLOR_DIM;
         const uint32_t no_color =
             scene->selection == 1u ? COLOR_GOLD : COLOR_DIM;
-        vita2d_pgf_draw_text(font, 286, 376, yes_color, 1.15f,
+        vita2d_pgf_draw_text(font, 337, 347, yes_color, 1.0f,
                              scene->selection == 0u ? ">  YES" : "   YES");
-        vita2d_pgf_draw_text(font, 530, 376, no_color, 1.15f,
+        vita2d_pgf_draw_text(font, 517, 347, no_color, 1.0f,
                              scene->selection == 1u ? ">  NO" : "   NO");
         return;
     }
 
     if (scene->state == MEMORY_CARD_STATE_CREATING) {
-        vita2d_pgf_draw_text(font, 222, 235, COLOR_WHITE, 0.95f,
+        vita2d_pgf_draw_text(font, 315, 212, COLOR_WHITE, 0.84f,
                              "Creating new Game Data.");
-        vita2d_pgf_draw_text(font, 222, 268, COLOR_WHITE, 0.95f,
+        vita2d_pgf_draw_text(font, 315, 241, COLOR_WHITE, 0.84f,
                              "Do not touch the Memory Card");
-        vita2d_pgf_draw_text(font, 222, 301, COLOR_WHITE, 0.95f,
+        vita2d_pgf_draw_text(font, 315, 270, COLOR_WHITE, 0.84f,
                              "or POWER Button!");
         return;
     }
 
     if (scene->state == MEMORY_CARD_STATE_CREATED) {
-        vita2d_pgf_draw_text(font, 222, 218, COLOR_WHITE, 0.82f,
+        vita2d_pgf_draw_text(font, 315, 198, COLOR_WHITE, 0.72f,
                              "Game Data has been created.");
-        vita2d_pgf_draw_text(font, 222, 247, COLOR_WHITE, 0.82f,
+        vita2d_pgf_draw_text(font, 315, 224, COLOR_WHITE, 0.72f,
                              "This game saves data automatically");
-        vita2d_pgf_draw_text(font, 222, 276, COLOR_WHITE, 0.82f,
+        vita2d_pgf_draw_text(font, 315, 250, COLOR_WHITE, 0.72f,
                              "while you play. Please do not");
-        vita2d_pgf_draw_text(font, 222, 305, COLOR_WHITE, 0.82f,
+        vita2d_pgf_draw_text(font, 315, 276, COLOR_WHITE, 0.72f,
                              "touch the Memory Card or POWER");
-        vita2d_pgf_draw_text(font, 222, 334, COLOR_WHITE, 0.82f,
+        vita2d_pgf_draw_text(font, 315, 302, COLOR_WHITE, 0.72f,
                              "Button while saving or copying.");
         return;
     }
 
-    vita2d_pgf_draw_text(font, 226, 242, COLOR_WHITE, 0.92f,
+    vita2d_pgf_draw_text(font, 315, 219, COLOR_WHITE, 0.82f,
                          "Continue without saving");
-    vita2d_pgf_draw_text(font, 226, 276, COLOR_WHITE, 0.92f,
+    vita2d_pgf_draw_text(font, 315, 249, COLOR_WHITE, 0.82f,
                          "or loading Game Data?");
     const uint32_t ok_color = scene->selection == 0u ? COLOR_GOLD : COLOR_DIM;
     const uint32_t retry_color = scene->selection == 1u ? COLOR_GOLD : COLOR_DIM;
-    vita2d_pgf_draw_text(font, 290, 376, ok_color, 1.08f,
+    vita2d_pgf_draw_text(font, 344, 347, ok_color, 0.96f,
                          scene->selection == 0u ? ">  OK" : "   OK");
-    vita2d_pgf_draw_text(font, 493, 376, retry_color, 0.92f,
+    vita2d_pgf_draw_text(font, 505, 347, retry_color, 0.80f,
                          scene->selection == 1u ? ">  Try Again" : "   Try Again");
 }
 

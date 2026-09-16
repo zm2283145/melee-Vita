@@ -139,9 +139,22 @@ static void draw_layer(const struct scene_layer* layer, float x, float y,
             vertices[i].v =
                 layer->mesh->mesh_texture_coordinates[i * 2u + 1u];
         }
-        vita2d_draw_array_textured(layer->texture,
-                                   SCE_GXM_PRIMITIVE_TRIANGLES, vertices,
-                                   count, UINT32_C(0xffffffff));
+        /* The GameCube combines each texture with its material diffuse color.
+         * Vita2D accepts one tint per call, so retain triangle order and batch
+         * adjacent triangles that share the same material. Without this the
+         * untextured portions of NtMsgWin become a solid white rectangle. */
+        for (uint32_t first = 0u; first < count;) {
+            const uint32_t color = layer->mesh->mesh_colors[first];
+            uint32_t end = first + 3u;
+            if (end > count) end = count;
+            while (end + 3u <= count &&
+                   layer->mesh->mesh_colors[end] == color)
+                end += 3u;
+            vita2d_draw_array_textured(
+                layer->texture, SCE_GXM_PRIMITIVE_TRIANGLES,
+                vertices + first, end - first, color);
+            first = end;
+        }
     } else {
         vita2d_color_vertex* vertices =
             vita2d_pool_memalign(sizeof(*vertices) * count, 16u);
@@ -163,8 +176,10 @@ void melee_vita_game_scene_assets_draw_window(
     const struct melee_vita_game_scene_assets* assets)
 {
     if (!melee_vita_game_scene_assets_ready(assets)) return;
-    /* The source screenshots use the GameCube 4:3 viewport. These bounds map
-     * the original window and option models into that centered viewport. */
-    draw_layer(&assets->window, 178.0f, 145.0f, 604.0f, 270.0f);
-    draw_layer(&assets->choice, 206.0f, 312.0f, 548.0f, 90.0f);
+    /* Map the original 800x600 GameCube coordinates into a centered 4:3
+     * 726x544 Vita viewport. Model zero is one option plate; the game creates
+     * two separate instances rather than stretching it across the tray. */
+    draw_layer(&assets->window, 256.0f, 134.0f, 448.0f, 242.0f);
+    draw_layer(&assets->choice, 313.0f, 303.0f, 150.0f, 55.0f);
+    draw_layer(&assets->choice, 493.0f, 303.0f, 150.0f, 55.0f);
 }

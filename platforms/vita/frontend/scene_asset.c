@@ -16,6 +16,11 @@ struct joint_entry {
     float parent_world[12];
 };
 
+struct joint_record {
+    unsigned char* joint;
+    float world[12];
+};
+
 struct polygon_entry {
     unsigned char* pobj;
     float world[12];
@@ -29,6 +34,11 @@ static uint32_t be32(const unsigned char* p)
 {
     return (uint32_t) p[0] << 24 | (uint32_t) p[1] << 16 |
            (uint32_t) p[2] << 8 | p[3];
+}
+
+static uint16_t be16(const unsigned char* p)
+{
+    return (uint16_t) ((uint16_t) p[0] << 8u | p[1]);
 }
 
 static float be_float(const unsigned char* p)
@@ -256,8 +266,9 @@ int melee_vita_load_scene_model(const char* disc_path,
     }
 
     struct joint_entry stack[MAX_JOINTS];
+    struct joint_record joint_records[MAX_JOINTS];
     struct polygon_entry polygons[MAX_POLYGONS];
-    uint32_t stack_count = 1u, polygon_count = 0u;
+    uint32_t stack_count = 1u, joint_record_count = 0u, polygon_count = 0u;
     stack[0].joint = root_pointer;
     matrix_identity(stack[0].parent_world);
     while (stack_count != 0u) {
@@ -283,6 +294,13 @@ int melee_vita_load_scene_model(const char* disc_path,
         float local[12], world[12];
         matrix_srt(local, scale, rotation, translation);
         matrix_concat(entry.parent_world, local, world);
+        if (joint_record_count == MAX_JOINTS) {
+            free(archive);
+            return -10;
+        }
+        joint_records[joint_record_count].joint = joint;
+        memcpy(joint_records[joint_record_count].world, world, sizeof(world));
+        ++joint_record_count;
 
         unsigned char* dobj = dobj_pointer;
         for (uint32_t guard = 0u; dobj != NULL && guard < 256u; ++guard) {
@@ -401,14 +419,51 @@ int melee_vita_load_scene_model(const char* disc_path,
         for (uint32_t i = 0u; i < extracted; ++i) {
             info->mesh_image_offsets[first + i] = polygons[p].image_offset;
             info->mesh_colors[first + i] = polygons[p].color;
+            info->mesh_cull_modes[first + i] =
+                (uint8_t) (be16(polygons[p].pobj + 0x0cu) >> 14u);
             float* uv = info->mesh_texture_coordinates + (first + i) * 2u;
             uv[0] = uv[0] * polygons[p].texture_scale[0] +
                     polygons[p].texture_translate[0];
             uv[1] = uv[1] * polygons[p].texture_scale[1] +
                     polygons[p].texture_translate[1];
         }
-        transform(info->mesh_positions + first * 3u, extracted,
-                  polygons[p].world);
+        const uint16_t pobj_flags = be16(polygons[p].pobj + 0x0cu);
+        const uint16_t pobj_type = pobj_flags & UINT16_C(0x3000);
+        void* binding = NULL;
+        memcpy(&binding, polygons[p].pobj + 0x14u, sizeof(binding));
+        if (pobj_type == 0u && binding != NULL) {
+            const float* shared_world = NULL;
+            for (uint32_t record = 0u; record < joint_record_count; ++record) {
+                if (joint_records[record].joint == binding) {
+                    shared_world = joint_records[record].world;
+                    break;
+                }
+            }
+            if (shared_world == NULL) {
+                free(archive);
+                return -31;
+            }
+            for (uint32_t i = 0u; i < extracted; ++i) {
+                const uint8_t matrix_index =
+                    info->mesh_matrix_indices[first + i];
+                if (matrix_index != 0u && matrix_index != 3u) {
+                    free(archive);
+                    return -32;
+                }
+                transform(info->mesh_positions + (first + i) * 3u, 1u,
+                          matrix_index == 0u ? polygons[p].world
+                                             : shared_world);
+            }
+            ++info->mesh_shared_pobjs;
+            info->mesh_skinned_vertices += extracted;
+        } else {
+            transform(info->mesh_positions + first * 3u, extracted,
+                      polygons[p].world);
+            if (pobj_type == UINT16_C(0x2000))
+                ++info->mesh_envelope_pobjs;
+            else
+                ++info->mesh_rigid_pobjs;
+        }
         info->mesh_vertex_count += extracted;
         if (result == -7) {
             info->mesh_truncated = 1u;

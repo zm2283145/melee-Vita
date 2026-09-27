@@ -23,17 +23,18 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef MELEE_VITA_TEV_HALF
-#define GXR_CACHE_VERSION 4u
-#define TEVT "half"
-#define GXR_WARM_CACHE GXR_CACHE_DIR "/warm4.bin"
-#define GXR_BUILTIN_WARM_CACHE "app0:/shadercache/warm4.bin"
-#else
 #define GXR_CACHE_VERSION 5u
-#define TEVT "float"
 #define GXR_WARM_CACHE GXR_CACHE_DIR "/warm5.bin"
 #define GXR_BUILTIN_WARM_CACHE "app0:/shadercache/warm5.bin"
-#endif
+/* TEV arithmetic precision is chosen per fragment program: half precision
+ * roughly halves the SGX's fragment cost, but alpha-test thresholds and
+ * Z-texture depth need full precision (half broke alpha-tested edges), so
+ * those programs stay float.  TEVT is a marker emit() expands to s_tevt;
+ * half programs hash with their own salt so float programs keep hitting the
+ * existing warm5 cache. */
+#define TEVT "\x01"
+#define GXR_HALF_SEED_SALT UINT64_C(0x6a09e667f3bcc909)
+static const char* s_tevt = "float";
 #define GXR_CACHE_DIR "ux0:data/melee/shadercache"
 #define GXR_PROGRAM_BUCKETS 256u
 #define GXR_MAX_INDEX 63000u
@@ -309,6 +310,25 @@ static void emit(Source* s, const char* format, ...)
         s->overflow = true;
         return;
     }
+    if (memchr(s->text + s->length, '\x01', (size_t) written) != NULL) {
+        /* Expand TEVT markers to the program's arithmetic type. */
+        const size_t type_length = strlen(s_tevt);
+        size_t i = s->length;
+        size_t end = s->length + (size_t) written;
+        while (i < end) {
+            if (s->text[i] != '\x01') { ++i; continue; }
+            if (end + type_length - 1u >= s->capacity) {
+                s->overflow = true;
+                return;
+            }
+            memmove(s->text + i + type_length, s->text + i + 1u,
+                    end - i - 1u + 1u);
+            memcpy(s->text + i, s_tevt, type_length);
+            end += type_length - 1u;
+            i += type_length;
+        }
+        written = (int) (end - s->length);
+    }
     s->length += (size_t) written;
 }
 
@@ -536,8 +556,15 @@ static bool alpha_test_trivially_passes(const GxrShaderKey* key)
         key->alpha_op, key->alpha_comp[0], key->alpha_comp[1]);
 }
 
+static bool fragment_uses_half(const GxrShaderKey* key);
+
 static bool build_fragment_source(const GxrShaderKey* key, Source* s)
 {
+#ifdef MELEE_VITA_TEV_FLOAT_ONLY
+    s_tevt = "float";
+#else
+    s_tevt = fragment_uses_half(key) ? "half" : "float";
+#endif
     const u8 z_tex_op = key->z_tex_op & 3u;
     const u8 fog_type = key->z_tex_op >> 4;
     bool uses_coord[GXR_MAX_TEXCOORDS] = { false };
@@ -687,7 +714,9 @@ static bool build_fragment_source(const GxrShaderKey* key, Source* s)
             emit(s, "    float fogZ = 0.0;\n");
             break;
         }
-        emit(s, "    prev.rgb = lerp(prev.rgb, uFogColor.rgb, clamp(fogZ, 0.0, 1.0));\n");
+        /* Explicit types: lerp(half3, float3, float) is ambiguous to the
+         * Cg compiler, which rejected every fogged half program. */
+        emit(s, "    prev.rgb = (" TEVT "3) lerp((float3) prev.rgb, uFogColor.rgb, clamp(fogZ, 0.0, 1.0));\n");
     }
     if (writes_depth) {
         const u32 stage_index = key->stage_count - 1u;
@@ -1205,11 +1234,29 @@ bool gxr_runtime_shader_compilation_enabled(void)
     return s_compile_policy.enabled;
 }
 
+static bool fragment_uses_half(const GxrShaderKey* key)
+{
+    const bool writes_depth = (key->z_tex_op & 3u) != GX_ZT_DISABLE &&
+                              key->z_tex_format == GX_TF_Z24X8 &&
+                              key->stage_count > 0u;
+    if (!alpha_test_trivially_passes(key) || writes_depth) return false;
+    /* The comparison ops pack up to 24-bit values; half cannot hold them. */
+    for (u32 i = 0; i < key->stage_count && i < GXR_MAX_STAGES; ++i)
+        if (key->stages[i].color_op > GX_TEV_SUB ||
+            key->stages[i].alpha_op > GX_TEV_SUB)
+            return false;
+    return true;
+}
+
 static GxrProgram* find_program(const GxrShaderKey* key)
 {
     u64 hash_seed = UINT64_C(1469598103934665603) ^ GXR_CACHE_VERSION;
     if (!alpha_test_trivially_passes(key))
         hash_seed ^= UINT64_C(0xbbe8f48b562f9d7d);
+#ifndef MELEE_VITA_TEV_FLOAT_ONLY
+    if (fragment_uses_half(key))
+        hash_seed ^= GXR_HALF_SEED_SALT;
+#endif
     const u64 hash = fnv1a(key, sizeof(*key), hash_seed);
     GxrProgram** bucket = &s_programs[hash % GXR_PROGRAM_BUCKETS];
     for (GxrProgram** link = bucket; *link != NULL;) {

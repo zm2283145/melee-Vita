@@ -438,6 +438,20 @@ static void report_timing(void)
     s_exact_frames = s_scanned_frames = 0;
 }
 
+/* Set when lbMthp opens a movie: that movie's first frame is decoded before
+ * it is shown instead of one frame late. A frame still in flight from the
+ * previous movie is dropped. */
+static int s_movie_start = 1;
+
+void melee_vita_thp_movie_begin(void)
+{
+    if (s_pending) {
+        sceKernelWaitSema(s_done_sema, 1, NULL);
+        s_pending = 0;
+    }
+    s_movie_start = 1;
+}
+
 void pc_thp_decode_frame(const void* jpeg, void* tile_y, void* tile_u,
                          void* tile_v)
 {
@@ -446,6 +460,7 @@ void pc_thp_decode_frame(const void* jpeg, void* tile_y, void* tile_u,
     const SceUInt64 start = sceKernelGetProcessTimeWide();
     const size_t payload = frame_window(jpeg);
     int produced = 0;
+    int first_frame;
 
     /* Once the codec is carrying the movie, a frame it cannot measure is
      * dropped rather than handed to the portable decoder: 130 ms on the main
@@ -472,6 +487,19 @@ void pc_thp_decode_frame(const void* jpeg, void* tile_y, void* tile_u,
         return;
     }
 
+    /* Nothing in flight means this is a movie's first frame. The pipeline
+     * runs one frame behind, so the first draw showed the uninitialised
+     * Y/U/V buffers (a flash of green and purple static). Decode this frame
+     * now and wait for it; later frames overlap with the game as before. */
+    first_frame = s_movie_start && !s_pending;
+    s_movie_start = 0;
+    if (first_frame) {
+        memcpy(s_staged, jpeg, payload);
+        s_staged_size = payload;
+        s_pending = 1;
+        sceKernelSignalSema(s_work_sema, 1);
+    }
+
     /* Collect the frame handed over last time. */
     if (s_pending) {
         sceKernelWaitSema(s_done_sema, 1, NULL);
@@ -492,15 +520,15 @@ void pc_thp_decode_frame(const void* jpeg, void* tile_y, void* tile_u,
         }
     }
 
-    /* Hand over the new one. */
-    {
+    /* Hand over the new one (the first frame was decoded above). */
+    if (!first_frame) {
         const SceUInt64 t0 = sceKernelGetProcessTimeWide();
         memcpy(s_staged, jpeg, payload);
         s_staged_size = payload;
         s_stage_us += sceKernelGetProcessTimeWide() - t0;
+        s_pending = 1;
+        sceKernelSignalSema(s_work_sema, 1);
     }
-    s_pending = 1;
-    sceKernelSignalSema(s_work_sema, 1);
 
     s_main_us += sceKernelGetProcessTimeWide() - start;
     report_timing();

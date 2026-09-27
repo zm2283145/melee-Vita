@@ -12,6 +12,7 @@
 #endif
 #ifdef TARGET_VITA
 #include "opening_movie.h"
+void melee_vita_thp_movie_begin(void);
 #endif
 #include <sysdolphin/baselib/debug.h>
 #include <sysdolphin/baselib/devcom.h>
@@ -578,6 +579,9 @@ void lbMthp_8001F410(const char* filename, u32* rate_table, void* buf,
 
     HSD_ASSERT(833, !MoviePlayer.power);
     MoviePlayer.power = 1;
+#ifdef TARGET_VITA
+    melee_vita_thp_movie_begin();
+#endif
     fn_8001EB14(&MoviePlayer, filename);
     MoviePlayer.rate_table = rate_table;
     memoryRequired = fn_8001EBF0(&MoviePlayer);

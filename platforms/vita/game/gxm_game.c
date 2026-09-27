@@ -208,6 +208,7 @@ typedef struct VitaTextureCacheEntry {
     u32 last_used_frame;
     u32 hash_frame;
     u8 swizzled;
+    u8 compressed; /* CMPR stored as swizzled BC1 (MELEE_VITA_NATIVE_CMPR) */
     u32 light_hash;
     struct VitaTextureCacheEntry* next;
     struct VitaTextureCacheEntry* hash_next;
@@ -420,6 +421,49 @@ static int refresh_texture(VitaTextureCacheEntry* entry,
     return r;
 }
 
+#ifdef MELEE_VITA_NATIVE_CMPR
+/* GameCube CMPR is DXT1 with a different layout: 8x8 tiles of four 4x4
+ * sub-blocks (top-left, top-right, bottom-left, bottom-right), big-endian
+ * RGB565 endpoints, and 2-bit selectors packed first-pixel-in-the-high-bits.
+ * Convert each sub-block to a little-endian BC1 block and store it in the
+ * GPU's swizzled (Morton) block order, so the texture unit decompresses it:
+ * no RGBA expansion on the CPU, and an eighth of the texel bandwidth. */
+static inline u8 cmpr_flip_selectors(u8 b)
+{
+    return (u8) (((b & 0x03u) << 6) | ((b & 0x0cu) << 2) |
+                 ((b & 0x30u) >> 2) | ((b & 0xc0u) >> 6));
+}
+
+static void convert_cmpr_to_bc1(const u8* source, u32 width, u32 height,
+                                u8* destination)
+{
+    const u32 tiles_x = width / 8u;
+    const u32 tiles_y = height / 8u;
+    const u32 blocks_w = width / 4u;
+    const u32 blocks_h = height / 4u;
+    for (u32 ty = 0; ty < tiles_y; ++ty) {
+        for (u32 tx = 0; tx < tiles_x; ++tx) {
+            const u8* tile = source + (ty * tiles_x + tx) * 32u;
+            for (u32 sub = 0; sub < 4u; ++sub) {
+                const u8* in = tile + sub * 8u;
+                const u32 bx = tx * 2u + (sub & 1u);
+                const u32 by = ty * 2u + (sub >> 1);
+                u8* out = destination +
+                    (size_t) melee_vita_swizzle_index(bx, by, blocks_w, blocks_h) * 8u;
+                out[0] = in[1];
+                out[1] = in[0];
+                out[2] = in[3];
+                out[3] = in[2];
+                out[4] = cmpr_flip_selectors(in[4]);
+                out[5] = cmpr_flip_selectors(in[5]);
+                out[6] = cmpr_flip_selectors(in[6]);
+                out[7] = cmpr_flip_selectors(in[7]);
+            }
+        }
+    }
+}
+#endif
+
 static int refresh_texture_impl(VitaTextureCacheEntry* entry,
                                 const MeleeVitaTextureSource* source)
 {
@@ -434,6 +478,14 @@ static int refresh_texture_impl(VitaTextureCacheEntry* entry,
         entry->content_generation = s_texture_content_generation;
         return 0;
     }
+#ifdef MELEE_VITA_NATIVE_CMPR
+    if (entry->compressed) {
+        convert_cmpr_to_bc1((const u8*) source->data, source->width,
+                            source->height, destination);
+        entry->content_generation = s_texture_content_generation;
+        return 0;
+    }
+#endif
     pixels = malloc((size_t) source->width * source->height * sizeof(*pixels));
     if (pixels == NULL || melee_vita_decode_texture_raw(
             source->data, source->width, source->height, source->format,
@@ -592,11 +644,34 @@ static vita2d_texture* get_texture(const MeleeVitaTextureSource* source)
     entry->light_hash = texture_sample_hash_n(source, 8u);
     entry->hash_frame = s_frame_counter;
     entry->last_used_frame = s_frame_counter;
+#ifdef MELEE_VITA_NATIVE_CMPR
+    /* BC1 needs half a byte per texel; allocate as an 8-bit texture (vita2d
+     * sizes by format, and knows nothing of block formats) and re-describe
+     * it as BC1: a quarter of the RGBA allocation. */
+    if (source->chroma_u == NULL && source->format == 14u /* GX_TF_CMPR */ &&
+        melee_vita_swizzle_supported(source->width, source->height)) {
+        entry->texture = vita2d_create_empty_texture_format(
+            source->width, source->height, SCE_GXM_TEXTURE_FORMAT_U8_R111);
+        if (entry->texture != NULL &&
+            sceGxmTextureInitSwizzled(
+                &entry->texture->gxm_tex,
+                vita2d_texture_get_datap(entry->texture),
+                SCE_GXM_TEXTURE_FORMAT_UBC1_ABGR,
+                source->width, source->height, 0) >= 0) {
+            entry->compressed = 1u;
+        } else if (entry->texture != NULL) {
+            vita2d_free_texture(entry->texture);
+            entry->texture = NULL;
+        }
+    }
+    if (!entry->compressed)
+#endif
     entry->texture = vita2d_create_empty_texture(source->width, source->height);
 #ifndef MELEE_VITA_LINEAR_TEXTURES
     /* Game textures are almost all power-of-two; store those swizzled so
      * the GPU samples them cache-friendly (see texture_swizzle.h). */
     if (entry->texture != NULL && source->chroma_u == NULL &&
+        !entry->compressed &&
         melee_vita_swizzle_supported(source->width, source->height) &&
         vita2d_texture_get_stride(entry->texture) ==
             source->width * sizeof(u32) &&

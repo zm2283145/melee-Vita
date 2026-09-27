@@ -81,7 +81,20 @@ void gm_801B9254(GameModeState* scene)
 
 void gm_801B927C(GameModeState* state)
 {
-    gmVsMelee_ExitSss(state, &gmMainLib_804D3EE0->modes.vs_stamina, 0);
+    /* Retail inlines this rather than calling gmVsMelee_ExitSss: the stage
+     * music is chosen from the SSS's forced stage id, not the saved rules'
+     * stage (upstream melee-pc e52b04b). */
+    VsModeData* vs = &gmMainLib_804D3EE0->modes.vs_stamina;
+    SSSData* sss = gm_GetGameModeStateExitData(state);
+    if (sss->start_game != 0) {
+        *vs = sss->vs;
+
+        lbAudioAx_80026F2C(0x18);
+        lbAudioAx_8002702C(8, lbAudioAx_80026EBC(sss->force_stage_id));
+        lbAudioAx_80027168();
+        return;
+    }
+    gm_SetNextGameModeStateId(0);
 }
 
 void gm_801B931C(GameModeState* state)

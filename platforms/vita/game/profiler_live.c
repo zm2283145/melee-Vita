@@ -26,12 +26,12 @@
 #endif
 
 #define PROFILER_RING_CAPACITY 2048u
-#define PROFILER_NAME_CAPACITY 128u
-#define PROFILER_NAME_TEXT_BYTES 4096u
+#define PROFILER_NAME_CAPACITY 192u
+#define PROFILER_NAME_TEXT_BYTES 8192u
 #define PROFILER_STREAM_BUFFER_BYTES 8192u
 #define PROFILER_NET_MEMORY_BYTES (1024u * 1024u)
 #define PROFILER_DRAIN_EVENTS 128u
-#define PROFILER_DURATION_COUNT 104u
+#define PROFILER_DURATION_COUNT 129u
 #define PROFILER_RECONNECT_DELAY_US 500000u
 #define PROFILER_STATUS_PATH "ux0:data/melee/profiler-live-status.txt"
 
@@ -101,6 +101,28 @@ static const char* const s_duration_names[] = {
     "duration.render_class_31_us",
     "duration.tobj_setup_us", "duration.tev_setup_us",
     "duration.pe_setup_us", "duration.render_poll_us",
+    "count.skin_miss_queue",
+    "count.skin_miss_dirty",
+    "count.skin_miss_plink_00",
+    "count.skin_miss_plink_01",
+    "count.skin_miss_plink_02",
+    "count.skin_miss_plink_03",
+    "count.skin_miss_plink_04",
+    "count.skin_miss_plink_05",
+    "count.skin_miss_plink_06",
+    "count.skin_miss_plink_07",
+    "count.skin_miss_plink_08",
+    "count.skin_miss_plink_09",
+    "count.skin_miss_plink_10",
+    "count.skin_miss_plink_11",
+    "count.skin_miss_plink_12",
+    "count.skin_miss_plink_13",
+    "count.skin_miss_plink_14",
+    "count.skin_miss_plink_15",
+    "count.skin_view_worker",
+    "count.skin_view_main",
+    "count.imm_draws", "count.imm_vertices", "duration.imm_xform_us",
+    "duration.imm_fill_us", "duration.imm_draw_us",
 };
 _Static_assert(
     sizeof(s_duration_names) / sizeof(s_duration_names[0]) ==

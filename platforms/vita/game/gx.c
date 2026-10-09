@@ -1536,6 +1536,10 @@ static bool submit_gxr(GXPrimitive primitive,
     }
     s_prof_vertex_us += GX_PROF_NOW() - prof_start;
     s_prof_vertices += count;
+    /* Live profiler: immediate-mode draws (zones 124..128). */
+    melee_vita_profiler_record_duration(124u, 1u);
+    melee_vita_profiler_record_duration(125u, count);
+    melee_vita_profiler_record_duration(126u, GX_PROF_NOW() - prof_start);
     if (output == 0) return true;
 
     if (primitive == GX_LINES || primitive == GX_LINESTRIP) {
@@ -1549,10 +1553,12 @@ static bool submit_gxr(GXPrimitive primitive,
         const u64 fill_start = GX_PROF_NOW();
         fill_gxr_draw(draw);
         s_prof_fill_us += GX_PROF_NOW() - fill_start;
+        melee_vita_profiler_record_duration(127u, GX_PROF_NOW() - fill_start);
     }
     {
         const u64 draw_start = GX_PROF_NOW();
         const bool ok = gxr_draw(draw, out, idx, output);
+        melee_vita_profiler_record_duration(128u, GX_PROF_NOW() - draw_start);
         if (!draw_ready)
             s_prof_draw_us += GX_PROF_NOW() - draw_start;
         ++s_prof_draws;

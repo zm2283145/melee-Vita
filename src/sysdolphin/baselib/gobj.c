@@ -1,5 +1,6 @@
 extern unsigned int aurora_draw_tag; /* aurora: which GX link is rendering */
 #include "gobj.h"
+#include "vita_prof.h"
 
 #include "class.h"
 #include "cobj.h"
@@ -158,13 +159,21 @@ extern void melee_vita_render_poll(void);
 static inline void render_gobj(HSD_GObj* cur, int i)
 {
     HSD_GObj* saved = HSD_GObj_804D7814;
+#ifdef TARGET_VITA
+    /* Live-profiler builds: render time per GObj classifier (zones 68..99)
+     * and the interrupt-work poll (zone 103). */
+    u64 vprof = HSD_VPROF_BEGIN();
+#endif
     HSD_GObj_804D7814 = cur;
     cur->render_cb(cur, i);
     HSD_GObj_804D7814 = saved;
 #ifdef TARGET_VITA
+    HSD_VPROF_END(HSD_VPROF_ZONE_CLASS_BASE + (cur->classifier & 31u), vprof);
+    vprof = HSD_VPROF_BEGIN();
     /* On GameCube, DVD/ARAM completions and audio frames are interrupts and
      * keep running while the scene draws; see melee_vita_render_poll. */
     melee_vita_render_poll();
+    HSD_VPROF_END(HSD_VPROF_ZONE_RENDER_POLL, vprof);
 #endif
 }
 

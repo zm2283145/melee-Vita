@@ -14,6 +14,12 @@ extern u64 sceKernelGetProcessTimeWide(void);
 #define HSD_VPROF_ZONE_POBJ_MTX 35u
 #define HSD_VPROF_ZONE_POBJ_DRAW 36u
 #define HSD_VPROF_ZONE_VTXDESC 37u
+/* Render time per GObj classifier: zone base + (classifier & 31). */
+#define HSD_VPROF_ZONE_CLASS_BASE 68u
+#define HSD_VPROF_ZONE_TOBJ_SETUP 100u
+#define HSD_VPROF_ZONE_TEV_SETUP 101u
+#define HSD_VPROF_ZONE_PE_SETUP 102u
+#define HSD_VPROF_ZONE_RENDER_POLL 103u
 #define HSD_VPROF_BEGIN() \
     (melee_vita_profiler_record_duration != NULL \
          ? sceKernelGetProcessTimeWide() : 0u)

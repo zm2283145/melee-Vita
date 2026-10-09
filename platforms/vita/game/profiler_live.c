@@ -31,7 +31,7 @@
 #define PROFILER_STREAM_BUFFER_BYTES 8192u
 #define PROFILER_NET_MEMORY_BYTES (1024u * 1024u)
 #define PROFILER_DRAIN_EVENTS 128u
-#define PROFILER_DURATION_COUNT 67u
+#define PROFILER_DURATION_COUNT 104u
 #define PROFILER_RECONNECT_DELAY_US 500000u
 #define PROFILER_STATUS_PATH "ux0:data/melee/profiler-live-status.txt"
 
@@ -66,7 +66,41 @@ static const char* const s_duration_names[] = {
     "count.gxs_sync_draws",
     "duration.gxs_space_wait_us", "duration.gxs_worker_us",
     "count.gxs_bytes", "count.gxs_jobs", "count.gxs_mtx_reuse",
-    "duration.gxs_pack_us",
+    "duration.gxs_pack_us", "count.gxs_signals",
+    "duration.render_class_00_us",
+    "duration.render_class_01_us",
+    "duration.render_class_02_us",
+    "duration.render_class_03_us",
+    "duration.render_class_04_us",
+    "duration.render_class_05_us",
+    "duration.render_class_06_us",
+    "duration.render_class_07_us",
+    "duration.render_class_08_us",
+    "duration.render_class_09_us",
+    "duration.render_class_10_us",
+    "duration.render_class_11_us",
+    "duration.render_class_12_us",
+    "duration.render_class_13_us",
+    "duration.render_class_14_us",
+    "duration.render_class_15_us",
+    "duration.render_class_16_us",
+    "duration.render_class_17_us",
+    "duration.render_class_18_us",
+    "duration.render_class_19_us",
+    "duration.render_class_20_us",
+    "duration.render_class_21_us",
+    "duration.render_class_22_us",
+    "duration.render_class_23_us",
+    "duration.render_class_24_us",
+    "duration.render_class_25_us",
+    "duration.render_class_26_us",
+    "duration.render_class_27_us",
+    "duration.render_class_28_us",
+    "duration.render_class_29_us",
+    "duration.render_class_30_us",
+    "duration.render_class_31_us",
+    "duration.tobj_setup_us", "duration.tev_setup_us",
+    "duration.pe_setup_us", "duration.render_poll_us",
 };
 _Static_assert(
     sizeof(s_duration_names) / sizeof(s_duration_names[0]) ==

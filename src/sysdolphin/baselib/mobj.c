@@ -1,6 +1,7 @@
 #include <stdlib.h>
 #include <dolphin/gx/GXAurora.h>
 #include "mobj.h"
+#include "vita_prof.h"
 
 #include <string.h>
 
@@ -469,10 +470,25 @@ void HSD_MObjSetup(HSD_MObj* mobj, u32 rendermode)
     if (pc_dbg("MELEE_MOBJ_MARK", &c_mobjmark)) {
         GXInsertDebugMarker(tobj != NULL ? "1" : "2");
     }
+#ifdef TARGET_VITA
+    {
+        u64 vprof = HSD_VPROF_BEGIN();
+        HSD_TObjSetup(tobj);
+        HSD_TObjSetupTextureCoordGen(tobj);
+        HSD_VPROF_END(HSD_VPROF_ZONE_TOBJ_SETUP, vprof);
+        vprof = HSD_VPROF_BEGIN();
+        HSD_MOBJ_METHOD(mobj)->setup_tev(mobj, tobj, rendermode);
+        HSD_VPROF_END(HSD_VPROF_ZONE_TEV_SETUP, vprof);
+        vprof = HSD_VPROF_BEGIN();
+        HSD_SetupRenderModeWithCustomPE(rendermode, mobj->pe);
+        HSD_VPROF_END(HSD_VPROF_ZONE_PE_SETUP, vprof);
+    }
+#else
     HSD_TObjSetup(tobj);
     HSD_TObjSetupTextureCoordGen(tobj);
     HSD_MOBJ_METHOD(mobj)->setup_tev(mobj, tobj, rendermode);
     HSD_SetupRenderModeWithCustomPE(rendermode, mobj->pe);
+#endif
     if (tail != NULL) {
         *tail = NULL;
     }

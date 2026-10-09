@@ -86,6 +86,53 @@ static int s_frame_valid;
  * cameras move every frame, so predicting last frame's view (the previous
  * scheme) almost never matched. */
 static Mtx s_frame_view;
+
+/* Meshes drawn in recent frames.  Fighters switch model
+ * parts (normal/metal/low-poly sets) by hiding and showing DObjs while they
+ * draw, so at prepass time a part about to be drawn can still be hidden.  A
+ * hidden DObj is queued when one of its meshes was drawn in the last frames.  The table
+ * is only compared against live pointers from the walk, never dereferenced. */
+#define SKIN_MISS_SIZE 1024 /* power of two */
+typedef struct SkinMiss {
+    HSD_PObj* pobj;
+    HSD_JObj* owner;
+    u32 epoch;
+} SkinMiss;
+static SkinMiss s_missed[SKIN_MISS_SIZE];
+
+static void skin_note_miss(HSD_PObj* pobj, HSD_JObj* owner)
+{
+    u32 h = (u32) (uintptr_t) pobj * 0x9E3779B1u ^
+            (u32) (uintptr_t) owner * 0x85EBCA6Bu;
+    int probe;
+    SkinMiss* victim = NULL;
+    h = (h ^ (h >> 15)) & (SKIN_MISS_SIZE - 1);
+    for (probe = 0; probe < 8; probe++) {
+        SkinMiss* m = &s_missed[(h + probe) & (SKIN_MISS_SIZE - 1)];
+        if (m->pobj == pobj && m->owner == owner) {
+            m->epoch = s_epoch;
+            return;
+        }
+        if (victim == NULL || m->epoch < victim->epoch) victim = m;
+    }
+    victim->pobj = pobj;
+    victim->owner = owner;
+    victim->epoch = s_epoch;
+}
+
+static int skin_missed_recently(HSD_PObj* pobj, HSD_JObj* owner)
+{
+    u32 h = (u32) (uintptr_t) pobj * 0x9E3779B1u ^
+            (u32) (uintptr_t) owner * 0x85EBCA6Bu;
+    int probe;
+    h = (h ^ (h >> 15)) & (SKIN_MISS_SIZE - 1);
+    for (probe = 0; probe < 8; probe++) {
+        const SkinMiss* m = &s_missed[(h + probe) & (SKIN_MISS_SIZE - 1)];
+        if (m->pobj == pobj && m->owner == owner)
+            return s_epoch - m->epoch <= 2u;
+    }
+    return 0;
+}
 static volatile int s_view_published;
 
 static SceUID s_thread = -1;
@@ -281,9 +328,7 @@ static void skin_add_jobj(HSD_JObj* jobj)
         return;
     }
     for (dobj = jobj->u.dobj; dobj; dobj = dobj->next) {
-        if (dobj->flags & DOBJ_HIDDEN) {
-            continue;
-        }
+        const int hidden = (dobj->flags & DOBJ_HIDDEN) != 0;
         for (pobj = dobj->pobj; pobj; pobj = pobj->next) {
             SkinJob* job;
             u32 h;
@@ -291,6 +336,9 @@ static void skin_add_jobj(HSD_JObj* jobj)
                 pobj->u.envelope_list == NULL ||
                 s_job_count >= SKIN_MAX_JOBS)
             {
+                continue;
+            }
+            if (hidden && !skin_missed_recently(pobj, jobj)) {
                 continue;
             }
             h = skin_hash(pobj, jobj);
@@ -340,6 +388,7 @@ void melee_vita_skin_begin_frame(void)
     s_job_count = 0;
     if (++s_epoch == 0) {
         memset(s_hash, 0, sizeof(s_hash));
+        memset(s_missed, 0, sizeof(s_missed));
         s_epoch = 1;
     }
     if (!skin_ensure_thread()) {
@@ -437,6 +486,7 @@ int melee_vita_skin_lookup(HSD_PObj* pobj, HSD_JObj* owner, MtxPtr vmtx,
         if (s_hash[h].epoch != s_epoch) {
             s_stat_fallback++;
             s_stat_miss_queue++;
+            skin_note_miss(pobj, owner);
             if (HSD_GObj_804D7814 != NULL)
                 s_stat_miss_plink[HSD_GObj_804D7814->p_link & 15u]++;
             return 0;
@@ -447,6 +497,8 @@ int melee_vita_skin_lookup(HSD_PObj* pobj, HSD_JObj* owner, MtxPtr vmtx,
         h = (h + 1) & (SKIN_HASH_SIZE - 1);
     }
     job = &s_jobs[s_hash[h].job];
+    /* Keep hidden-at-prepass parts queued while they are being drawn. */
+    skin_note_miss(pobj, owner);
 
     /* The original path would (re)build dirty joint matrices here. */
     if (HSD_JObjMtxIsDirty(owner)) {

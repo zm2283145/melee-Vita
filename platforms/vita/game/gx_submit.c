@@ -16,6 +16,15 @@
 #define GXS_RING_SIZE (1024u * 1024u) /* power of two */
 #define GXS_ALIGN 8u
 #define GXS_CPU_MASK_USER_2 0x40000
+/* Records are published to the worker in batches.  The worker is faster
+ * than the game thread, so it usually sleeps between records, and waking it
+ * per record cost a semaphore syscall per draw (about 800 per frame on a
+ * four-fighter stage, most of the queueing time).  Publishing every 32 KB
+ * wakes it a few dozen times per frame; drains and a full ring still publish
+ * immediately.  MELEE_VITA_GXS_PUBLISH_BYTES=0 restores per-record wakes. */
+#ifndef MELEE_VITA_GXS_PUBLISH_BYTES
+#define MELEE_VITA_GXS_PUBLISH_BYTES (32u * 1024u)
+#endif
 
 typedef struct GxsHeader {
     GxsRun run; /* NULL: padding up to the end of the ring */
@@ -56,12 +65,21 @@ static int gxs_worker(SceSize args, void* argp)
             }
             __atomic_store_n(&s_waiting, 0, __ATOMIC_SEQ_CST);
         }
-        while (read != commit) {
-            GxsHeader* header =
-                (GxsHeader*) (s_ring + (read & (GXS_RING_SIZE - 1u)));
-            if (header->run != NULL) header->run(header + 1);
-            read += header->size;
-            __atomic_store_n(&s_read, read, __ATOMIC_RELEASE);
+        {
+#ifdef MELEE_VITA_PROFILER
+            const u64 busy_started = sceKernelGetProcessTimeWide();
+#endif
+            while (read != commit) {
+                GxsHeader* header =
+                    (GxsHeader*) (s_ring + (read & (GXS_RING_SIZE - 1u)));
+                if (header->run != NULL) header->run(header + 1);
+                read += header->size;
+                __atomic_store_n(&s_read, read, __ATOMIC_RELEASE);
+            }
+#ifdef MELEE_VITA_PROFILER
+            melee_vita_profiler_record_duration(
+                62u, sceKernelGetProcessTimeWide() - busy_started);
+#endif
         }
     }
     return 0;
@@ -105,14 +123,27 @@ void gxs_publish(void)
     if (__atomic_load_n(&s_waiting, __ATOMIC_SEQ_CST)) {
         __atomic_store_n(&s_waiting, 0, __ATOMIC_SEQ_CST);
         sceKernelSignalSema(s_sema, 1);
+#ifdef MELEE_VITA_PROFILER
+        melee_vita_profiler_record_duration(67u, 1u);
+#endif
     }
 }
 
 static void wait_for_space(u32 bytes)
 {
     /* The worker is a full ring of records behind: let it run. */
-    while (GXS_RING_SIZE - (s_write - load_acquire(&s_read)) < bytes) {
-        gxs_publish();
+    if (GXS_RING_SIZE - (s_write - load_acquire(&s_read)) >= bytes) return;
+    {
+#ifdef MELEE_VITA_PROFILER
+        const u64 started = sceKernelGetProcessTimeWide();
+#endif
+        while (GXS_RING_SIZE - (s_write - load_acquire(&s_read)) < bytes) {
+            gxs_publish();
+        }
+#ifdef MELEE_VITA_PROFILER
+        melee_vita_profiler_record_duration(
+            61u, sceKernelGetProcessTimeWide() - started);
+#endif
     }
 }
 
@@ -121,7 +152,9 @@ void* gxs_alloc(GxsRun run, u32 payload_size)
     u32 need, offset;
     GxsHeader* header;
     if (!s_running) return NULL;
-    gxs_publish();
+    /* The previous record is complete once the caller asks for the next
+     * one; hand a batch of them over. */
+    if (s_write - s_commit >= MELEE_VITA_GXS_PUBLISH_BYTES) gxs_publish();
     need = (u32) ((sizeof(GxsHeader) + payload_size + GXS_ALIGN - 1u) &
                   ~(GXS_ALIGN - 1u));
     if (need > GXS_RING_SIZE / 4u) return NULL;
@@ -140,6 +173,10 @@ void* gxs_alloc(GxsRun run, u32 payload_size)
     header->run = run;
     header->size = need;
     s_write += need;
+#ifdef MELEE_VITA_PROFILER
+    melee_vita_profiler_record_duration(63u, need);
+    melee_vita_profiler_record_duration(64u, 1u);
+#endif
     return header + 1;
 }
 

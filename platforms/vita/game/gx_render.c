@@ -2562,12 +2562,26 @@ static u32 gpu_uniform_layout(const GxrVtxKey* vkey, bool point_draw,
            (point_draw ? 4u : 0u);
 }
 
+static void pack_gpu_uniforms_tail(f32* out, const GxrVtxUniforms* u,
+                                   const GxrPointParams* point,
+                                   u32 tex_comps, u32 tg_comps,
+                                   u32 light_comps);
+
 static void pack_gpu_uniforms(f32* out, const GxrVtxUniforms* u,
                               const GxrPointParams* point, u32 mtx_comps,
                               u32 tex_comps, u32 tg_comps, u32 light_comps)
 {
     memcpy(out, u->pos, mtx_comps * sizeof(f32)); out += mtx_comps;
     memcpy(out, u->nrm, mtx_comps * sizeof(f32)); out += mtx_comps;
+    pack_gpu_uniforms_tail(out, u, point, tex_comps, tg_comps, light_comps);
+}
+
+/* Everything after the position/normal matrix blocks. */
+static void pack_gpu_uniforms_tail(f32* out, const GxrVtxUniforms* u,
+                                   const GxrPointParams* point,
+                                   u32 tex_comps, u32 tg_comps,
+                                   u32 light_comps)
+{
     memcpy(out, u->proj, 16u * sizeof(f32)); out += 16u;
     memcpy(out, u->tex, tex_comps * sizeof(f32)); out += tex_comps;
     memcpy(out, u->post, tg_comps * sizeof(f32)); out += tg_comps;
@@ -2944,20 +2958,48 @@ typedef struct GxrGpuJob {
     u32 count;
     u8 has_point;
     u8 cull;
-    u16 reserved;
+    u8 reuse_mtx; /* pos/nrm palette omitted: same as the previous job's */
+    u8 reserved;
     GxrPackedDraw draw;
     u8 data[]; /* packed draw, then uniforms (4-byte aligned) */
 } GxrGpuJob;
+
+/* Matrix-palette delta (after aurora-vita's vertex uniform delta): the
+ * position and normal matrix blocks (up to 2 x 120 floats) are the bulk of
+ * a queued draw, and consecutive draws of one model usually share them.
+ * The game thread compares against the block it last queued and omits an
+ * identical one; the worker keeps the last block it received and splices
+ * it back in.  Both sides only see queued GPU jobs, in ring order, so they
+ * always agree on what "previous" means.  MELEE_VITA_GXS_NO_MTX_DELTA
+ * disables it. */
+#define GXR_JOB_MAX_UNIFORMS 1024u
+static f32 s_sent_mtx[240];
+static u32 s_sent_mtx_comps;
+static bool s_sent_mtx_valid;
+static f32 s_worker_mtx[240];
+static f32 s_worker_uniforms[GXR_JOB_MAX_UNIFORMS];
 
 static void run_gpu_job(void* payload)
 {
     const GxrGpuJob* job = payload;
     GxrDraw draw;
     const u8* uniforms = unpack_draw(&draw, &job->draw, job->data);
+    const f32* packed = (const f32*) uniforms;
+    u32 mtx_comps, tg_comps, light_comps;
+    const u32 total = gpu_uniform_layout(&job->vkey, job->has_point != 0u,
+                                         &mtx_comps, &tg_comps, &light_comps);
+    if (job->reuse_mtx) {
+        memcpy(s_worker_uniforms, s_worker_mtx, 2u * mtx_comps * sizeof(f32));
+        memcpy(s_worker_uniforms + 2u * mtx_comps, packed,
+               (total - 2u * mtx_comps) * sizeof(f32));
+        packed = s_worker_uniforms;
+    } else {
+        memcpy(s_worker_mtx, packed, 2u * mtx_comps * sizeof(f32));
+    }
     (void) gxr_draw_gpu_impl(&draw, &job->vkey, NULL,
                              job->has_point ? &job->point : NULL,
                              job->vertices, job->indices, job->count,
-                             job->cull, (const f32*) uniforms);
+                             job->cull, packed);
 }
 
 static bool submit_gpu(const GxrDraw* draw, const GxrVtxKey* vkey,
@@ -2978,14 +3020,28 @@ static bool submit_gpu(const GxrDraw* draw, const GxrVtxKey* vkey,
     hash = known_hash(draw, vkey, sizeof(*vkey),
                       point != NULL ? 0x100u | point->tex_offset_mask : 0u);
     if (known_has(hash)) {
+#ifdef MELEE_VITA_PROFILER
+        const u64 pack_started = sceKernelGetProcessTimeWide();
+#endif
         u32 mtx_comps, tg_comps, light_comps;
         const u32 total = gpu_uniform_layout(vkey, point != NULL, &mtx_comps,
                                              &tg_comps, &light_comps);
         u8 mask, textures;
         const u32 extra = packed_draw_extra(draw, &mask, &textures);
-        GxrGpuJob* job = gxs_alloc(
-            run_gpu_job, sizeof(GxrGpuJob) + extra + total * sizeof(f32));
+        const u32 mtx_bytes = mtx_comps * (u32) sizeof(f32);
+        bool reuse = false;
+        GxrGpuJob* job;
+#ifndef MELEE_VITA_GXS_NO_MTX_DELTA
+        reuse = total <= GXR_JOB_MAX_UNIFORMS && s_sent_mtx_valid &&
+                s_sent_mtx_comps == mtx_comps &&
+                memcmp(s_sent_mtx, u->pos, mtx_bytes) == 0 &&
+                memcmp(s_sent_mtx + mtx_comps, u->nrm, mtx_bytes) == 0;
+#endif
+        job = gxs_alloc(
+            run_gpu_job, sizeof(GxrGpuJob) + extra +
+                (total - (reuse ? 2u * mtx_comps : 0u)) * sizeof(f32));
         if (job != NULL) {
+            f32* out = (f32*) (job->data + extra);
             job->draw.texture_mask = mask;
             job->draw.texture_count = textures;
             pack_draw(&job->draw, job->data, draw);
@@ -2993,11 +3049,27 @@ static bool submit_gpu(const GxrDraw* draw, const GxrVtxKey* vkey,
             if (point != NULL) job->point = *point;
             job->has_point = point != NULL;
             job->cull = cull;
+            job->reuse_mtx = reuse ? 1u : 0u;
             job->vertices = vertices;
             job->indices = indices;
             job->count = count;
-            pack_gpu_uniforms((f32*) (job->data + extra), u, point, mtx_comps,
-                              tex_uniform_comps(vkey), tg_comps, light_comps);
+            if (reuse) {
+                pack_gpu_uniforms_tail(out, u, point,
+                                       tex_uniform_comps(vkey), tg_comps,
+                                       light_comps);
+                melee_vita_profiler_record_duration(65u, 1u);
+            } else {
+                pack_gpu_uniforms(out, u, point, mtx_comps,
+                                  tex_uniform_comps(vkey), tg_comps,
+                                  light_comps);
+                memcpy(s_sent_mtx, out, 2u * mtx_bytes);
+                s_sent_mtx_comps = mtx_comps;
+                s_sent_mtx_valid = true;
+            }
+#ifdef MELEE_VITA_PROFILER
+            melee_vita_profiler_record_duration(
+                66u, sceKernelGetProcessTimeWide() - pack_started);
+#endif
             return true;
         }
     }

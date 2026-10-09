@@ -31,7 +31,7 @@
 #define PROFILER_STREAM_BUFFER_BYTES 8192u
 #define PROFILER_NET_MEMORY_BYTES (1024u * 1024u)
 #define PROFILER_DRAIN_EVENTS 128u
-#define PROFILER_DURATION_COUNT 129u
+#define PROFILER_DURATION_COUNT 130u
 #define PROFILER_RECONNECT_DELAY_US 500000u
 #define PROFILER_STATUS_PATH "ux0:data/melee/profiler-live-status.txt"
 
@@ -122,7 +122,7 @@ static const char* const s_duration_names[] = {
     "count.skin_view_worker",
     "count.skin_view_main",
     "count.imm_draws", "count.imm_vertices", "duration.imm_xform_us",
-    "duration.imm_fill_us", "duration.imm_draw_us",
+    "duration.imm_fill_us", "duration.imm_draw_us", "count.imm_batches",
 };
 _Static_assert(
     sizeof(s_duration_names) / sizeof(s_duration_names[0]) ==

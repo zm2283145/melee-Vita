@@ -1566,6 +1566,170 @@ static bool submit_gxr(GXPrimitive primitive,
     }
 }
 
+
+/* ---- immediate-mode batching ---------------------------------------------
+ * Effects draw every particle as its own GXBegin/GXEnd quad (~300 per frame
+ * on a busy stage), and each became a separate GPU draw with its own state
+ * translation and submit record.  Consecutive immediate triangles whose
+ * translated draw state is identical are merged into one draw: vertices are
+ * transformed into a cached staging buffer and copied to GPU memory once at
+ * flush.  Primitive order inside the merged draw is unchanged.
+ *
+ * Anything else that reaches the GXM submit queue flushes the batch first:
+ * the submit worker calls melee_vita_gx_flush_immediate_batch at the start
+ * of every record allocation and drain, so nothing can overtake it.
+ * MELEE_VITA_NO_IMMEDIATE_BATCH disables it. */
+#ifndef MELEE_VITA_NO_IMMEDIATE_BATCH
+#include "gx_submit.h"
+#define IMM_BATCH_VERTICES 2048u
+#define IMM_BATCH_INDICES 6144u
+static GxrVertex s_batch_vertices[IMM_BATCH_VERTICES];
+static u16 s_batch_indices[IMM_BATCH_INDICES];
+static u32 s_batch_vertex_count, s_batch_index_count;
+static bool s_batch_open, s_batch_flushing;
+static GxrDraw s_batch_draw;
+
+static bool gxr_draw_state_equal(const GxrDraw* a, const GxrDraw* b)
+{
+    const u32 stages = a->key.stage_count < GXR_MAX_STAGES
+        ? a->key.stage_count : GXR_MAX_STAGES;
+    const size_t key_bytes = offsetof(GxrShaderKey, stages) +
+                             stages * sizeof(GxrStage);
+    u32 map;
+    if (a->key.stage_count != b->key.stage_count ||
+        memcmp(&a->key, &b->key, key_bytes) != 0)
+        return false;
+    if (memcmp(&a->blend_mode, &b->blend_mode,
+               offsetof(GxrDraw, textures) - offsetof(GxrDraw, blend_mode)) != 0)
+        return false;
+    if (memcmp(a->texture_valid, b->texture_valid, sizeof(a->texture_valid)) != 0)
+        return false;
+    for (map = 0; map < GXR_MAX_TEXMAPS; ++map)
+        if (a->texture_valid[map] &&
+            memcmp(&a->textures[map], &b->textures[map],
+                   sizeof(MeleeVitaTextureSource)) != 0)
+            return false;
+    return true;
+}
+
+void melee_vita_gx_flush_immediate_batch(void)
+{
+    GxrVertex* out;
+    u16* idx;
+    if (!s_batch_open || s_batch_flushing) return;
+    s_batch_flushing = true;
+    s_batch_open = false;
+    if (s_batch_index_count != 0u) {
+        out = gxr_alloc_vertices(s_batch_vertex_count);
+        idx = gxr_alloc_indices(s_batch_index_count);
+        if (out != NULL && idx != NULL) {
+            memcpy(out, s_batch_vertices,
+                   s_batch_vertex_count * sizeof(GxrVertex));
+            memcpy(idx, s_batch_indices, s_batch_index_count * sizeof(u16));
+            (void) gxr_draw(&s_batch_draw, out, idx, s_batch_index_count);
+            ++s_prof_draws;
+            melee_vita_profiler_record_duration(129u, 1u);
+        }
+    }
+    s_batch_vertex_count = 0;
+    s_batch_index_count = 0;
+    s_batch_flushing = false;
+}
+
+/* Returns false if the draw is not eligible (the caller takes the normal
+ * path, which flushes the batch through the submit hook). */
+static bool submit_gxr_batched(GXPrimitive primitive,
+                               const VitaDecodedVertex* vertices, u32 count)
+{
+    u32 needed, i, output = 0, base;
+    GxrVertex* out;
+    u16* idx;
+    GxrDraw* draw = &s_gxr_draw;
+    if (!gxs_active() || !gxr_available() || is_movie_yuv_draw())
+        return false;
+    if (primitive == GX_TRIANGLES) needed = count / 3u * 3u;
+    else if (primitive == GX_QUADS) needed = count / 4u * 6u;
+    else if (primitive == GX_TRIANGLESTRIP || primitive == GX_TRIANGLEFAN)
+        needed = count >= 3u ? (count - 2u) * 3u : 0u;
+    else return false;
+    if (needed == 0u) return true;
+    if (count > IMM_BATCH_VERTICES / 2u || needed > IMM_BATCH_INDICES / 2u)
+        return false;
+
+    draw->primitive = GXR_PRIM_TRIANGLES;
+    draw->line_width = 1.0f;
+    fill_gxr_draw(draw);
+    if (s_batch_open &&
+        (s_batch_vertex_count + count > IMM_BATCH_VERTICES ||
+         s_batch_index_count + needed > IMM_BATCH_INDICES ||
+         !gxr_draw_state_equal(&s_batch_draw, draw)))
+        melee_vita_gx_flush_immediate_batch();
+    if (!s_batch_open) {
+        /* Opening a batch may itself be preceded by queued work; nothing
+         * needs flushing here because the batch is empty. */
+        memcpy(&s_batch_draw, draw, sizeof(*draw));
+        s_batch_open = true;
+    }
+    base = s_batch_vertex_count;
+    out = s_batch_vertices + base;
+    idx = s_batch_indices + s_batch_index_count;
+    {
+        GxrXform xform;
+        prepare_xform(&xform);
+        for (i = 0; i < count; ++i) build_gxr_vertex(&xform, &vertices[i], &out[i]);
+    }
+#define EMIT(index) idx[output++] = (u16) (base + (index))
+    if (primitive == GX_TRIANGLES) {
+        for (i = 0; i < needed; ++i) EMIT(i);
+    } else if (primitive == GX_QUADS) {
+        for (i = 0; i + 3u < count; i += 4u) { EMIT(i); EMIT(i + 1u); EMIT(i + 2u); EMIT(i); EMIT(i + 2u); EMIT(i + 3u); }
+    } else if (primitive == GX_TRIANGLESTRIP) {
+        for (i = 2; i < count; ++i) {
+            if (i & 1u) { EMIT(i - 1u); EMIT(i - 2u); } else { EMIT(i - 2u); EMIT(i - 1u); }
+            EMIT(i);
+        }
+    } else {
+        for (i = 2; i < count; ++i) { EMIT(0); EMIT(i - 1u); EMIT(i); }
+    }
+#undef EMIT
+    if (s_gx.cull_mode != GX_CULL_NONE) {
+        u32 kept = 0;
+        if (s_gx.cull_mode == GX_CULL_ALL) {
+            output = 0;
+        } else {
+            for (i = 0; i + 2u < output; i += 3u) {
+                const GxrVertex* a = &s_batch_vertices[idx[i]];
+                const GxrVertex* b = &s_batch_vertices[idx[i + 1u]];
+                const GxrVertex* c = &s_batch_vertices[idx[i + 2u]];
+                bool culled = false;
+                if (a->position[3] > 0.0f && b->position[3] > 0.0f && c->position[3] > 0.0f) {
+                    const f32 ax = a->position[0] / a->position[3], ay = a->position[1] / a->position[3];
+                    const f32 bx = b->position[0] / b->position[3], by = b->position[1] / b->position[3];
+                    const f32 cx = c->position[0] / c->position[3], cy = c->position[1] / c->position[3];
+                    const f32 area = -((bx - ax) * (cy - ay) - (by - ay) * (cx - ax));
+                    culled = (s_gx.cull_mode == GX_CULL_FRONT && area >= 0.0f) ||
+                             (s_gx.cull_mode == GX_CULL_BACK && area < 0.0f);
+                }
+                if (!culled) {
+                    if (kept != i) { idx[kept] = idx[i]; idx[kept + 1u] = idx[i + 1u]; idx[kept + 2u] = idx[i + 2u]; }
+                    kept += 3u;
+                }
+            }
+            output = kept;
+        }
+    }
+    s_prof_vertices += count;
+    melee_vita_profiler_record_duration(124u, 1u);
+    melee_vita_profiler_record_duration(125u, count);
+    if (output == 0u) return true; /* vertices stay unused; harmless */
+    s_batch_vertex_count += count;
+    s_batch_index_count += output;
+    return true;
+}
+#else
+void melee_vita_gx_flush_immediate_batch(void) {}
+#endif
+
 static void submit_decoded(GXPrimitive primitive,
                            const VitaDecodedVertex* vertices, u32 count)
 {
@@ -1581,6 +1745,9 @@ static void submit_decoded(GXPrimitive primitive,
                                   s_gx.blend_destination == GX_BL_ONE;
     render_state.line_width = s_gx.line_width >= 6 ? s_gx.line_width / 6 : 1;
     render_state.point_size = s_gx.point_size >= 6 ? s_gx.point_size / 6 : 1;
+#ifndef MELEE_VITA_NO_IMMEDIATE_BATCH
+    if (submit_gxr_batched(primitive, vertices, count)) return;
+#endif
     if (submit_gxr(primitive, vertices, count, false)) return;
 
     if (primitive == GX_LINES || primitive == GX_LINESTRIP || primitive == GX_POINTS) {

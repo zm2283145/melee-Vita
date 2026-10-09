@@ -147,11 +147,16 @@ static void wait_for_space(u32 bytes)
     }
 }
 
+/* gx.c: merged immediate-mode draws must reach the queue before anything
+ * queued after them. */
+void melee_vita_gx_flush_immediate_batch(void);
+
 void* gxs_alloc(GxsRun run, u32 payload_size)
 {
     u32 need, offset;
     GxsHeader* header;
     if (!s_running) return NULL;
+    melee_vita_gx_flush_immediate_batch();
     /* The previous record is complete once the caller asks for the next
      * one; hand a batch of them over. */
     if (s_write - s_commit >= MELEE_VITA_GXS_PUBLISH_BYTES) gxs_publish();
@@ -184,6 +189,7 @@ void gxs_drain(void)
 {
     if (!s_running) return;
     if (sceKernelGetThreadId() != s_game_thread) return;
+    melee_vita_gx_flush_immediate_batch();
     gxs_publish();
     if (load_acquire(&s_read) == s_write) return;
     {

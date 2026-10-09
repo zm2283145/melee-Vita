@@ -1,6 +1,16 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* GXM-backed frame sink used by the original game's GX compatibility layer. */
 #include "gxm_game.h"
+
+/* Native texture formats are on unless a build opts out: CMPR uploads as
+ * BC1 and I4/I8/IA4/IA8/RGB565 keep a 1- or 2-byte GXM format instead of
+ * being expanded to RGBA8 (see refresh_texture_impl). */
+#if !defined(MELEE_VITA_NATIVE_CMPR_OFF) && !defined(MELEE_VITA_NATIVE_CMPR)
+#define MELEE_VITA_NATIVE_CMPR 1
+#endif
+#if !defined(MELEE_VITA_NATIVE_TEXTURES_OFF) && !defined(MELEE_VITA_NATIVE_TEXTURES)
+#define MELEE_VITA_NATIVE_TEXTURES 1
+#endif
 #include "copy_texture_lifetime.h"
 #include "texture_swizzle.h"
 #include "heap.h"
@@ -209,6 +219,7 @@ typedef struct VitaTextureCacheEntry {
     u32 hash_frame;
     u8 swizzled;
     u8 compressed; /* CMPR stored as swizzled BC1 (MELEE_VITA_NATIVE_CMPR) */
+    u8 native; /* I4/I8/IA4/IA8/RGB565 in a native GXM format (swizzled) */
     u32 light_hash;
     struct VitaTextureCacheEntry* next;
     struct VitaTextureCacheEntry* hash_next;
@@ -464,6 +475,71 @@ static void convert_cmpr_to_bc1(const u8* source, u32 width, u32 height,
 }
 #endif
 
+#ifdef MELEE_VITA_NATIVE_TEXTURES
+/* Intensity and RGB565 textures sample identically from smaller GXM
+ * formats: I4/I8 as U8 replicated to RGBA, IA4/IA8 as U8U8 (intensity,
+ * alpha), RGB565 as U5U6U5 with alpha 1.  A quarter or half of the RGBA8
+ * footprint, so less memory and texel bandwidth in fragment-bound scenes.
+ * Expansion matches texture_decoder.c exactly.  Only power-of-two sizes
+ * (whole GX tiles, swizzled storage) take this path. */
+static SceGxmTextureFormat native_texture_format(u32 format)
+{
+    switch (format) {
+    case 0u: case 1u: return SCE_GXM_TEXTURE_FORMAT_U8_RRRR;   /* I4, I8 */
+    case 2u: case 3u: return SCE_GXM_TEXTURE_FORMAT_U8U8_GRRR; /* IA4, IA8 */
+    case 4u: return SCE_GXM_TEXTURE_FORMAT_U5U6U5_RGB;         /* RGB565 */
+    default: return (SceGxmTextureFormat) 0;
+    }
+}
+
+static void convert_native_texture(const u8* source, u32 width, u32 height,
+                                   u32 format, u8* destination)
+{
+    const u32 tile_w = (format == 0u || format == 1u || format == 2u) ? 8u : 4u;
+    const u32 tile_h = format == 0u ? 8u : 4u;
+    const u32 tiles_x = width / tile_w;
+    const u32 tiles_y = height / tile_h;
+    u16* destination16 = (u16*) destination;
+    for (u32 ty = 0; ty < tiles_y; ++ty) {
+        for (u32 tx = 0; tx < tiles_x; ++tx) {
+            const u8* tile = source + (ty * tiles_x + tx) * 32u;
+            for (u32 y = 0; y < tile_h; ++y) {
+                for (u32 x = 0; x < tile_w; ++x) {
+                    const u32 texel = y * tile_w + x;
+                    const u32 index = melee_vita_swizzle_index(
+                        tx * tile_w + x, ty * tile_h + y, width, height);
+                    switch (format) {
+                    case 0u: { /* I4: even texel in the high nibble */
+                        const u8 pair = tile[texel >> 1];
+                        const u8 v = (texel & 1u) == 0u ? pair >> 4 : pair & 15u;
+                        destination[index] = (u8) (v << 4 | v);
+                        break;
+                    }
+                    case 1u: /* I8 */
+                        destination[index] = tile[texel];
+                        break;
+                    case 2u: { /* IA4: alpha high nibble, intensity low */
+                        const u8 v = tile[texel];
+                        destination[index * 2u] = (u8) ((v & 15u) << 4 | (v & 15u));
+                        destination[index * 2u + 1u] = (u8) ((v >> 4) << 4 | (v >> 4));
+                        break;
+                    }
+                    case 3u: /* IA8: big-endian alpha then intensity */
+                        destination[index * 2u] = tile[texel * 2u + 1u];
+                        destination[index * 2u + 1u] = tile[texel * 2u];
+                        break;
+                    default: /* RGB565, big-endian */
+                        destination16[index] = (u16) (tile[texel * 2u] << 8 |
+                                                      tile[texel * 2u + 1u]);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
+
 static int refresh_texture_impl(VitaTextureCacheEntry* entry,
                                 const MeleeVitaTextureSource* source)
 {
@@ -482,6 +558,14 @@ static int refresh_texture_impl(VitaTextureCacheEntry* entry,
     if (entry->compressed) {
         convert_cmpr_to_bc1((const u8*) source->data, source->width,
                             source->height, destination);
+        entry->content_generation = s_texture_content_generation;
+        return 0;
+    }
+#endif
+#ifdef MELEE_VITA_NATIVE_TEXTURES
+    if (entry->native) {
+        convert_native_texture((const u8*) source->data, source->width,
+                               source->height, source->format, destination);
         entry->content_generation = s_texture_content_generation;
         return 0;
     }
@@ -664,14 +748,35 @@ static vita2d_texture* get_texture(const MeleeVitaTextureSource* source)
             entry->texture = NULL;
         }
     }
-    if (!entry->compressed)
 #endif
-    entry->texture = vita2d_create_empty_texture(source->width, source->height);
+#ifdef MELEE_VITA_NATIVE_TEXTURES
+    if (entry->texture == NULL && source->chroma_u == NULL &&
+        native_texture_format(source->format) != 0 &&
+        melee_vita_swizzle_supported(source->width, source->height)) {
+        const SceGxmTextureFormat format = native_texture_format(source->format);
+        const u32 bytes = source->format <= 1u ? 1u : 2u;
+        entry->texture = vita2d_create_empty_texture_format(
+            source->width, source->height, format);
+        if (entry->texture != NULL &&
+            vita2d_texture_get_stride(entry->texture) == source->width * bytes &&
+            sceGxmTextureInitSwizzled(
+                &entry->texture->gxm_tex,
+                vita2d_texture_get_datap(entry->texture), format,
+                source->width, source->height, 0) >= 0) {
+            entry->native = 1u;
+        } else if (entry->texture != NULL) {
+            vita2d_free_texture(entry->texture);
+            entry->texture = NULL;
+        }
+    }
+#endif
+    if (entry->texture == NULL)
+        entry->texture = vita2d_create_empty_texture(source->width, source->height);
 #ifndef MELEE_VITA_LINEAR_TEXTURES
     /* Game textures are almost all power-of-two; store those swizzled so
      * the GPU samples them cache-friendly (see texture_swizzle.h). */
     if (entry->texture != NULL && source->chroma_u == NULL &&
-        !entry->compressed &&
+        !entry->compressed && !entry->native &&
         melee_vita_swizzle_supported(source->width, source->height) &&
         vita2d_texture_get_stride(entry->texture) ==
             source->width * sizeof(u32) &&

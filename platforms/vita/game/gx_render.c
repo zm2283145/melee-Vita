@@ -558,6 +558,103 @@ static bool alpha_test_trivially_passes(const GxrShaderKey* key)
 
 static bool fragment_uses_half(const GxrShaderKey* key);
 
+/* TEV liveness plan (after aurora-vita's gxm_tev_opt.hpp).  Walk the stages
+ * backwards from the registers the program actually outputs and mark which
+ * colour/alpha halves of each stage are observed; a dead half is not
+ * emitted, and a stage whose halves are both dead does not sample its
+ * texture.  Stages that fetch the same map with the same coordinate (and the
+ * same mirror/indirect setup) share one tex2D.  No arithmetic is reordered
+ * or approximated.  MELEE_VITA_TEV_OPT_OFF restores the full emission.
+ * Programs the plan changes hash with their own salt; programs it leaves
+ * alone keep their existing warm-cache hash. */
+#define GXR_TEVOPT_SEED_SALT UINT64_C(0xbb67ae8584caa73b)
+
+typedef struct GxrTevPlan {
+    bool color[GXR_MAX_STAGES];
+    bool alpha[GXR_MAX_STAGES];
+    bool sample[GXR_MAX_STAGES];
+    s8 sample_from[GXR_MAX_STAGES];
+    bool changed;
+} GxrTevPlan;
+
+static bool tev_color_arg_uses_texture(u8 arg)
+{
+    return arg == GX_CC_TEXC || arg == GX_CC_TEXA;
+}
+
+static void plan_tev(const GxrShaderKey* key, GxrTevPlan* plan)
+{
+    const u32 count = key->stage_count < GXR_MAX_STAGES
+        ? key->stage_count : GXR_MAX_STAGES;
+    const bool writes_depth = (key->z_tex_op & 3u) != GX_ZT_DISABLE &&
+                              key->z_tex_format == GX_TF_Z24X8 &&
+                              key->stage_count > 0u;
+    memset(plan, 0, sizeof(*plan));
+    for (u32 i = 0; i < GXR_MAX_STAGES; ++i) plan->sample_from[i] = -1;
+    if (count == 0u) return;
+#ifdef MELEE_VITA_TEV_OPT_OFF
+    for (u32 i = 0; i < count; ++i) {
+        plan->color[i] = plan->alpha[i] = true;
+        plan->sample[i] = key->stages[i].tex_map < GXR_MAX_TEXMAPS;
+    }
+    return;
+#else
+    {
+        u32 live_c = 1u << (key->stages[count - 1u].color_out & 3u);
+        u32 live_a = 1u << (key->stages[count - 1u].alpha_out & 3u);
+        for (u32 i = count; i-- > 0u;) {
+            const GxrStage* st = &key->stages[i];
+            const u32 cbit = 1u << (st->color_out & 3u);
+            const u32 abit = 1u << (st->alpha_out & 3u);
+            plan->color[i] = (live_c & cbit) != 0u;
+            plan->alpha[i] = (live_a & abit) != 0u;
+            live_c &= ~cbit;
+            live_a &= ~abit;
+            if (plan->color[i]) {
+                for (u32 j = 0; j < 4u; ++j) {
+                    const u8 arg = st->color_in[j];
+                    if (arg < 8u) {
+                        if (arg & 1u) live_a |= 1u << (arg >> 1);
+                        else live_c |= 1u << (arg >> 1);
+                    }
+                }
+            }
+            if (plan->alpha[i]) {
+                for (u32 j = 0; j < 4u; ++j)
+                    if (st->alpha_in[j] < 4u) live_a |= 1u << st->alpha_in[j];
+            }
+            if (!plan->color[i] || !plan->alpha[i]) plan->changed = true;
+        }
+    }
+    for (u32 i = 0; i < count; ++i) {
+        const GxrStage* st = &key->stages[i];
+        bool uses = false;
+        if (st->tex_map >= GXR_MAX_TEXMAPS) continue;
+        if (plan->color[i])
+            for (u32 j = 0; j < 4u; ++j)
+                uses = uses || tev_color_arg_uses_texture(st->color_in[j]);
+        if (plan->alpha[i])
+            for (u32 j = 0; j < 4u; ++j)
+                uses = uses || st->alpha_in[j] == GX_CA_TEXA;
+        /* The Z-texture path reads the last stage's texel directly. */
+        if (writes_depth && i == count - 1u) uses = true;
+        plan->sample[i] = uses;
+        if (!uses) continue;
+        for (u32 j = 0; j < i; ++j) {
+            const GxrStage* other = &key->stages[j];
+            if (plan->sample[j] && plan->sample_from[j] < 0 &&
+                other->tex_map == st->tex_map &&
+                other->tex_coord == st->tex_coord &&
+                other->mirror == st->mirror) {
+                plan->sample_from[i] = (s8) j;
+                plan->changed = true;
+                break;
+            }
+        }
+    }
+#endif
+}
+
 static bool build_fragment_source(const GxrShaderKey* key, Source* s)
 {
 #ifdef MELEE_VITA_TEV_FLOAT_ONLY
@@ -619,10 +716,15 @@ static bool build_fragment_source(const GxrShaderKey* key, Source* s)
     emit(s, "    " TEVT "4 ras0 = vColor0;\n    " TEVT "4 ras1 = vColor1;\n");
 
     static const char* reg_names[] = { "prev", "r0", "r1", "r2" };
+    GxrTevPlan plan;
+    plan_tev(key, &plan);
     for (u32 i = 0; i < key->stage_count; ++i) {
         const GxrStage* st = &key->stages[i];
         char a[96], b[96], c[96], d[96];
-        if (st->tex_map < GXR_MAX_TEXMAPS) {
+        if (!plan.color[i] && !plan.alpha[i]) continue;
+        if (plan.sample[i] && plan.sample_from[i] >= 0) {
+            emit(s, "    " TEVT "4 s%u = s%d;\n", i, (int) plan.sample_from[i]);
+        } else if (plan.sample[i]) {
             if (st->tex_coord < GXR_MAX_TEXCOORDS && (st->mirror & 0x80u) != 0u) {
                 /* GX indirect texturing: offset this stage's coordinate by
                  * a matrix times the indirect texel (Dolphin reads .abg). */
@@ -647,23 +749,30 @@ static bool build_fragment_source(const GxrShaderKey* key, Source* s)
             else
                 emit(s, "    " TEVT "4 s%u = tex2D(uMap%u, float2(0.0,0.0));\n", i, st->tex_map);
         }
-        color_arg(a, sizeof(a), key, st, i, st->color_in[0]);
-        color_arg(b, sizeof(b), key, st, i, st->color_in[1]);
-        color_arg(c, sizeof(c), key, st, i, st->color_in[2]);
-        color_arg(d, sizeof(d), key, st, i, st->color_in[3]);
-        emit(s, "    " TEVT "3 c%u = clamp(", i);
-        op_expr(s, st->color_op, st->color_bias, st->color_scale, true, a, b, c, d);
-        emit(s, st->color_clamp ? ", 0.0, 1.0);\n" : ", -4.0, 4.0);\n");
-
-        alpha_arg(a, sizeof(a), key, st, i, st->alpha_in[0]);
-        alpha_arg(b, sizeof(b), key, st, i, st->alpha_in[1]);
-        alpha_arg(c, sizeof(c), key, st, i, st->alpha_in[2]);
-        alpha_arg(d, sizeof(d), key, st, i, st->alpha_in[3]);
-        emit(s, "    " TEVT " a%u = clamp(", i);
-        op_expr(s, st->alpha_op, st->alpha_bias, st->alpha_scale, false, a, b, c, d);
-        emit(s, st->alpha_clamp ? ", 0.0, 1.0);\n" : ", -4.0, 4.0);\n");
-        emit(s, "    %s.rgb = c%u;\n    %s.a = a%u;\n",
-             reg_names[st->color_out & 3u], i, reg_names[st->alpha_out & 3u], i);
+        if (plan.color[i]) {
+            color_arg(a, sizeof(a), key, st, i, st->color_in[0]);
+            color_arg(b, sizeof(b), key, st, i, st->color_in[1]);
+            color_arg(c, sizeof(c), key, st, i, st->color_in[2]);
+            color_arg(d, sizeof(d), key, st, i, st->color_in[3]);
+            emit(s, "    " TEVT "3 c%u = clamp(", i);
+            op_expr(s, st->color_op, st->color_bias, st->color_scale, true, a, b, c, d);
+            emit(s, st->color_clamp ? ", 0.0, 1.0);\n" : ", -4.0, 4.0);\n");
+        }
+        if (plan.alpha[i]) {
+            alpha_arg(a, sizeof(a), key, st, i, st->alpha_in[0]);
+            alpha_arg(b, sizeof(b), key, st, i, st->alpha_in[1]);
+            alpha_arg(c, sizeof(c), key, st, i, st->alpha_in[2]);
+            alpha_arg(d, sizeof(d), key, st, i, st->alpha_in[3]);
+            emit(s, "    " TEVT " a%u = clamp(", i);
+            op_expr(s, st->alpha_op, st->alpha_bias, st->alpha_scale, false, a, b, c, d);
+            emit(s, st->alpha_clamp ? ", 0.0, 1.0);\n" : ", -4.0, 4.0);\n");
+        }
+        /* Both halves are written after both are computed: a stage may read
+         * the register it writes. */
+        if (plan.color[i])
+            emit(s, "    %s.rgb = c%u;\n", reg_names[st->color_out & 3u], i);
+        if (plan.alpha[i])
+            emit(s, "    %s.a = a%u;\n", reg_names[st->alpha_out & 3u], i);
     }
     if (key->stage_count > 0) {
         const GxrStage* last = &key->stages[key->stage_count - 1];
@@ -1257,6 +1366,11 @@ static GxrProgram* find_program(const GxrShaderKey* key)
     if (fragment_uses_half(key))
         hash_seed ^= GXR_HALF_SEED_SALT;
 #endif
+    {
+        GxrTevPlan plan;
+        plan_tev(key, &plan);
+        if (plan.changed) hash_seed ^= GXR_TEVOPT_SEED_SALT;
+    }
     const u64 hash = fnv1a(key, sizeof(*key), hash_seed);
     GxrProgram** bucket = &s_programs[hash % GXR_PROGRAM_BUCKETS];
     for (GxrProgram** link = bucket; *link != NULL;) {

@@ -25,6 +25,15 @@ state tables. Unexpected routes, debug input, host packets and
 stage/fighter/effect preloads fail the test.
 The full `-SceneLink` build does not apply these test restrictions.
 
+Direct `--boot-dispatch` defaults to `--card-route opening`. The first run
+creates a test save with 37 time matches through the original creation flow.
+It keeps only `game.bin` and `game.dir` in `build-vita\native\opening-card`,
+outside the dispatch build. Each launch loads a copy in an isolated Vita3K
+profile without scripted input, checks the restored counter and verifies
+both files stayed unchanged. If the save is invalid, the test fails without
+replacing it. Other routes use disposable cards.
+
+Use `--card-route capture` for the empty-card prompt test described below.
 The original dispatcher selects `GM_BOOT` on the NTSC interlaced VI path.
 The progressive preference is process-local. The guest checks mode defaults,
 the opening-movie destination from `bootOnLoad`, GObj initialization, and
@@ -59,8 +68,8 @@ descriptor per mounted slot avoids reopening and seeking for each sector.
 The first seeds 37 time matches before normal creation. The second must load
 that value without the creation prompt. The third reads a zeroed payload and
 must reach the original warning decision with the default counter. Both reads
-must leave the payload and directory entry unchanged. Only the direct test's
-single game slot persists between these launches, not between smoke commands.
+must leave the payload and directory entry unchanged. This regression route
+never uses the reusable opening save.
 The direct routes run `bootOnLeave`, opening preload, fog, light, camera and
 movie sprite setup, and the opening music request. The bounded guest advances
 the original rate table once per game tick and decodes sequential `MvOpen.mth`
@@ -72,8 +81,8 @@ world lighting and fog shading, and demos are not linked on this route.
 `ROUTE` includes the transition (`first_movie_interval_us`). `MOVIE` measures
 presentation intervals separately. `AUDIO` counts successful 10 ms stereo
 outputs during the movie, not host speaker playback. `STREAM` counts individual
-channel transitions. For untimed captures use `--card-route yes --movie-image
-video` or `--movie-image mark`. The foreground fits all active Rev 2 rows
+channel transitions. For untimed captures use `--movie-image video` or
+`--movie-image mark`. The foreground fits all active Rev 2 rows
 19–462 at uniform scale, with dimmed video behind the sides. The FPS panel
 is drawn last with depth comparison disabled.
 

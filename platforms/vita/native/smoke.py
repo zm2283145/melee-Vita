@@ -441,21 +441,43 @@ def run(args, root):
         str(root / "Vita3K.exe"), "--frontend", "sdl",
         "-B", "Vulkan", "-r", "MLNAT0001",
     ]
-    if args.card_route != "restart":
-        return launch(args, root, data, command, env, mode, args.card_route)
     card = data / "MLNAT0001-card"
-    if launch(args, root, data, command, env, mode, "seed"):
-        return 1
-    for route in ("load", "corrupt"):
+    if args.card_route not in ("opening", "restart"):
+        return launch(args, root, data, command, env, mode, args.card_route)
+    if args.card_route == "opening":
+        saved = Path(__file__).resolve().parents[3] / "build-vita" / "native" / "opening-card"
+        if not os.path.lexists(saved):
+            if launch(args, root, data, command, env, mode, "seed"):
+                return 1
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=saved.parent) as staging:
+                snapshot = shutil.copytree(card, Path(staging) / "card")
+                snapshot.rename(saved)
+            print("Initialized isolated opening save")
+        else:
+            if (saved.is_symlink() or saved.is_junction() or not saved.is_dir()
+                    or {p.name for p in saved.iterdir()} != {"game.bin", "game.dir"}
+                    or any(p.is_symlink() or not p.is_file() for p in saved.iterdir())):
+                raise ValueError(f"invalid isolated opening save; left unchanged: {saved}")
+            shutil.copytree(saved, card)
+        routes = ("load",)
+    else:
+        if launch(args, root, data, command, env, mode, "seed"):
+            return 1
+        routes = ("load", "corrupt")
+    for route in routes:
         if route == "corrupt":
             payload = card / "game.bin"
             payload.write_bytes(bytes(payload.stat().st_size))
         before = {p.name: p.read_bytes() for p in card.iterdir()}
+        if route == "load":
+            print("Opening save SHA-256:", hashlib.sha256(before["game.bin"]).hexdigest())
         if launch(args, root, data, command, env, mode, route):
             return 1
         if before != {p.name: p.read_bytes() for p in card.iterdir()}:
             raise ValueError(f"{route} changed the original save")
-    print("NATIVE PASS restart: restored 37 time matches, damaged file preserved")
+    if args.card_route == "restart":
+        print("NATIVE PASS restart: restored 37 time matches, damaged file preserved")
     return 0
 
 
@@ -464,7 +486,7 @@ def launch(args, root, data, command, env, mode, route):
     marker.unlink(missing_ok=True)
     if args.boot_dispatch:
         image_id = {"yes": 7, "no": 19, "error": 8}[route] if args.card_images else 0
-        if args.movie_image:
+        if args.movie_image and route != "seed":
             image_id = 20 if args.movie_image == "video" else 21
         (data / "MLNAT0001.route").write_bytes(bytes([CARD_ROUTES.index(route), image_id, args.cpu3]))
     target = ("Battlefield" if args.iso else "pixels", "textured", "reflections",
@@ -491,7 +513,7 @@ def launch(args, root, data, command, env, mode, route):
                                     "NATIVE PASS GM_OPENING_MV GS_MOVIE_OPENING MvOpen tick 950")
                         if route == "corrupt":
                             expected = "NATIVE PASS corrupt warning"
-                        if args.movie_image:
+                        if args.movie_image and image_id:
                             expected = "NATIVE PASS movie image"
                         if (status or not lines or lines[-1] != expected
                                 or (route in ("no", "error") and files)
@@ -631,14 +653,17 @@ if __name__ == "__main__":
     parser.add_argument("--interactive", type=int, nargs="?", const=30, metavar="SECONDS",
                         help="show guest FPS and frame time for 1-255 seconds (default 30)")
     parser.add_argument("--timeout", type=int)
-    parser.add_argument("--card-route", choices=(*CARD_ROUTES[:5], "restart"), default="capture")
+    parser.add_argument("--card-route", choices=(*CARD_ROUTES[:5], "restart", "opening"),
+                        help="direct dispatch defaults to opening with a reusable isolated test save")
     parser.add_argument("--card-images", action="store_true", help="separate untimed Yes/No/error capture run")
     parser.add_argument("--movie-image", choices=("video", "mark"), help="untimed opening capture")
     parser.add_argument("--cpu3", action="store_true", help="request CPU3 for the native PCM worker if available")
     args = parser.parse_args()
     args.boot_dependencies |= args.boot_dispatch
-    if args.movie_image and (args.card_route != "yes" or args.card_images):
-        parser.error("--movie-image requires --card-route yes without --card-images")
+    if args.card_route is None:
+        args.card_route = "opening" if args.boot_dispatch and not args.reference_display else "capture"
+    if args.movie_image and (args.card_route not in ("opening", "yes") or args.card_images):
+        parser.error("--movie-image requires opening or yes without --card-images")
     if args.cpu3 and (args.card_route == "capture" or args.card_images or args.movie_image):
         parser.error("--cpu3 requires a live or timed card route")
     if args.card_images and args.card_route not in ("yes", "no", "error"):

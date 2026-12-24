@@ -351,6 +351,127 @@ static void perspective(HSD_Archive* archive, HSD_CameraDescPerspective* camera)
     }
 }
 
+#ifdef DIRECT_NOTICE
+struct TitleData {
+    void* tables[34];
+    unsigned joints, draws, tracks, images;
+};
+
+static void title_image(HSD_Archive* a, struct TitleData* data, HSD_ImageDesc* image)
+{
+    require_range(a, image, sizeof(*image));
+    image->width = __builtin_bswap16(image->width);
+    image->height = __builtin_bswap16(image->height);
+    swap_words(&image->format, 4);
+    if (++data->images > 502 || image->mipmap || !image->width || !image->height ||
+        image->width > 512 || image->height > 256)
+        OSPanic(__FILE__, __LINE__, "invalid title image");
+    unsigned rows = 8;
+    switch (image->format) {
+    case GX_TF_I4: case GX_TF_CMPR: break;
+    case GX_TF_I8: case GX_TF_IA4: rows = 4; break;
+    default: OSPanic(__FILE__, __LINE__, "title texture format");
+    }
+    require_range(a, image->image_ptr, ((image->width + 7) / 8) *
+                  ((image->height + rows - 1) / rows) * 32);
+}
+
+static void title_tracks(HSD_Archive* a, struct TitleData* data, HSD_AObjDesc* anim)
+{
+    if (!anim) return;
+    require_range(a, anim, sizeof(*anim));
+    swap_words(&anim->flags, 2);
+    if (anim->obj_id) OSPanic(__FILE__, __LINE__, "title track binding");
+    for (HSD_FObjDesc* f = anim->fobjdesc; f; f = f->next) {
+        require_range(a, f, sizeof(*f));
+        swap_words(&f->length, 2);
+        if (++data->tracks > 175 || !f->length) OSPanic(__FILE__, __LINE__, "title keys");
+        require_range(a, f->ad, f->length);
+    }
+}
+
+static void title_draw(HSD_Archive* a, struct TitleData* data, HSD_DObjDesc* d)
+{
+    require_range(a, d, sizeof(*d));
+    HSD_MObjDesc* m = d->mobjdesc;
+    HSD_PObjDesc* p = d->pobjdesc;
+    require_range(a, m, sizeof(*m));
+    require_range(a, p, sizeof(*p));
+    if (++data->draws > 34 || d->class_name || m->class_name || m->renderdesc ||
+        p->class_name || p->next || p->u.joint)
+        OSPanic(__FILE__, __LINE__, "title draw layout");
+    require_range(a, m->mat, sizeof(*m->mat));
+    if (m->pedesc) require_range(a, m->pedesc, sizeof(*m->pedesc));
+    swap_words(&m->rendermode, 1);
+    swap_words(&m->mat->alpha, 2);
+    for (HSD_TObjDesc* t = m->texdesc; t; t = t->next) {
+        require_range(a, t, sizeof(*t));
+        if (t->class_name || t->tlutdesc || t->lod) OSPanic(__FILE__, __LINE__, "title texture");
+        swap_words(&t->id, 13);
+        swap_words(&t->blend_flags, 3);
+        if (t->tev) {
+            require_range(a, t->tev, sizeof(*t->tev));
+            swap_words(&t->tev->active, 1);
+        }
+        title_image(a, data, t->imagedesc);
+    }
+    p->flags = __builtin_bswap16(p->flags);
+    p->n_display = __builtin_bswap16(p->n_display);
+    if (p->flags != 0x8000 || !p->n_display) OSPanic(__FILE__, __LINE__, "title polygon");
+    require_range(a, p->display, p->n_display * 32);
+    if (first_reference(data->tables, 34, p->verts)) {
+        for (unsigned i = 0; ; ++i) {
+            if (i > 4) OSPanic(__FILE__, __LINE__, "title attribute count");
+            HSD_VtxDescList* v = &p->verts[i];
+            require_range(a, v, sizeof(*v));
+            swap_words(&v->attr, 4);
+            v->stride = __builtin_bswap16(v->stride);
+            if (v->attr == GX_VA_NULL) break;
+            if (v->attr_type != GX_DIRECT) require_range(a, v->vertex, v->stride);
+        }
+    }
+}
+
+static void title_joints(HSD_Archive* a, struct TitleData* data, HSD_Joint* j,
+                         HSD_AnimJoint* anim, HSD_MatAnimJoint* mat, HSD_ShapeAnimJoint* shape)
+{
+    for (; j; j = j->next, anim = anim->next, mat = mat->next, shape = shape->next) {
+        require_range(a, j, sizeof(*j));
+        require_range(a, anim, sizeof(*anim));
+        require_range(a, mat, sizeof(*mat));
+        require_range(a, shape, sizeof(*shape));
+        if (++data->joints > 37 || j->mtx || j->class_name || j->robjdesc || anim->robj_anim)
+            OSPanic(__FILE__, __LINE__, "title hierarchy");
+        swap_words(&j->flags, 1);
+        swap_words(&j->rotation, 9);
+        swap_words(&anim->flags, 1);
+        title_tracks(a, data, anim->aobjdesc);
+        HSD_MatAnim* m = mat->matanim;
+        for (HSD_DObjDesc* d = j->u.dobjdesc; d; d = d->next) {
+            title_draw(a, data, d);
+            require_range(a, m, sizeof(*m));
+            if (m->renderanim) OSPanic(__FILE__, __LINE__, "title render animation");
+            title_tracks(a, data, m->aobjdesc);
+            for (HSD_TexAnim* t = m->texanim; t; t = t->next) {
+                require_range(a, t, sizeof(*t));
+                swap_words(&t->id, 1);
+                t->n_imagetbl = __builtin_bswap16(t->n_imagetbl);
+                if (t->tluttbl || t->n_tluttbl || t->n_imagetbl > 30)
+                    OSPanic(__FILE__, __LINE__, "title image table");
+                title_tracks(a, data, t->aobjdesc);
+                if (t->n_imagetbl) require_range(a, t->imagetbl, t->n_imagetbl * sizeof(*t->imagetbl));
+                for (unsigned i = 0; i < t->n_imagetbl; ++i)
+                    title_image(a, data, t->imagetbl[i]);
+            }
+            m = m->next;
+        }
+        if (m) OSPanic(__FILE__, __LINE__, "extra title material");
+        title_joints(a, data, j->child, anim->child, mat->child, shape->child);
+    }
+    if (anim || mat || shape) OSPanic(__FILE__, __LINE__, "extra title animation");
+}
+#endif
+
 static void title_scene(HSD_Archive* archive, HSD_CameraDescPerspective* camera)
 {
     if (archive->header.file_size != 276257 || archive->header.data_size != 0x41660)
@@ -369,6 +490,17 @@ static void title_scene(HSD_Archive* archive, HSD_CameraDescPerspective* camera)
         OSPanic(__FILE__, __LINE__, "unexpected opening mark");
     require_range(archive, image->image_ptr, image->width * image->height / 2);
     notice_mark_load(image);
+    struct TitleData data = { 0 };
+    title_joints(archive, &data, HSD_ArchiveGetPublicAddress(archive, "TtlMoji_Top_joint"),
+                 HSD_ArchiveGetPublicAddress(archive, "TtlMoji_Top_animjoint"),
+                 HSD_ArchiveGetPublicAddress(archive, "TtlMoji_Top_matanim_joint"),
+                 HSD_ArchiveGetPublicAddress(archive, "TtlMoji_Top_shapeanim_joint"));
+    title_joints(archive, &data, HSD_ArchiveGetPublicAddress(archive, "TtlBg_Top_joint"),
+                 HSD_ArchiveGetPublicAddress(archive, "TtlBg_Top_animjoint"),
+                 HSD_ArchiveGetPublicAddress(archive, "TtlBg_Top_matanim_joint"),
+                 HSD_ArchiveGetPublicAddress(archive, "TtlBg_Top_shapeanim_joint"));
+    if (data.joints != 37 || data.draws != 34 || data.tracks != 175 || data.images != 502)
+        OSPanic(__FILE__, __LINE__, "incomplete title archive");
 #endif
     HSD_FogDesc* fog = HSD_ArchiveGetPublicAddress(archive, "ScTitle_fog");
     require_range(archive, fog, sizeof(*fog));

@@ -95,7 +95,7 @@ def bound_dispatch(root, direct):
         stop = source.index("\n}", start)
         frame = source.index("    if (lbLang_IsSettingUS()", stop)
         mark = source.index("    if (gm_804D67D4 == NULL", frame)
-        model = source.index("    if ((gm_804D67D8 == NULL)", mark)
+        model = source.index("    if ((gm_804D67D8 != NULL)", mark)
         entry.write_text('#include "notice.h"\nstatic HSD_Archive* opening_title;\n' +
                          source[:start] + "    opening_title = " + source[start:stop].lstrip() + """
     HSD_SObj* sprite = temp_r3_3->hsd_obj;
@@ -104,8 +104,10 @@ def bound_dispatch(root, direct):
         OSPanic(__FILE__, __LINE__, "opening sprite");
 """ + source[stop:frame] + source[mark:model] + """
     if (gm_804D67EC == 0x3B6) {
-        extern void test_opening(HSD_Archive*) __attribute__((noreturn));
-        test_opening(opening_title);
+        if (!gm_804D67D8 || !gm_804D67D8->hsd_obj || gm_804D67D4)
+            OSPanic(__FILE__, __LINE__, "opening model pose");
+        extern void test_opening(HSD_Archive*, HSD_JObj*) __attribute__((noreturn));
+        test_opening(opening_title, gm_804D67D8->hsd_obj);
     }
     if (gmMainLib_8046B0F0.xC ||
         (gm_GetButtonsTriggered(PAD_MAX_CONTROLLERS) & (HSD_PAD_START | HSD_PAD_A)))

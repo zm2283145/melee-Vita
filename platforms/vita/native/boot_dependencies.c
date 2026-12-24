@@ -549,8 +549,25 @@ void test_decision(int next, int selected)
     first = last = longest = over20 = 0;
 }
 
-__attribute__((noreturn)) void test_opening(HSD_Archive* archive)
+static void title_pose(HSD_JObj* j, unsigned* joints, unsigned* draws, unsigned* visible)
 {
+    for (; j; j = j->next) {
+        unsigned index = (*joints)++;
+        if (index >= 31) fail("extra title joints");
+        for (HSD_DObj* d = j->u.dobj; d; d = d->next) {
+            if (!d->mobj || !d->pobj || ++*draws > 29) fail("title draw list");
+            if (!(j->flags & JOBJ_HIDDEN)) *visible |= 1u << index;
+        }
+        title_pose(j->child, joints, draws, visible);
+    }
+}
+
+__attribute__((noreturn)) void test_opening(HSD_Archive* archive, HSD_JObj* root)
+{
+    unsigned joints = 0, draws = 0, visible = 0;
+    title_pose(root, &joints, &draws, &visible);
+    if (joints != 31 || draws != 29 || !visible || root->translate.y != -3)
+        fail("opening title pose");
     if (HSD_SynthSFXGetPendingLoadCount() || movie_draws < 2 || !mark_draws ||
         movie_packets != 476 || !movie_interval)
         fail("opening sound bank or movie draw");
@@ -573,6 +590,8 @@ __attribute__((noreturn)) void test_opening(HSD_Archive* archive)
              route_peak, route_slow, (unsigned long long)movie_interval);
     AIReset();
     for (unsigned i = 0; i < event_count; ++i) report(route_events[i]);
+    report(line);
+    snprintf(line, sizeof(line), "TITLE joints=%u draws=%u visible=%08x", joints, draws, visible);
     report(line);
     snprintf(line, sizeof(line), "MOVIE packets=%u mark_draws=%u intervals=%u us=%llu max_us=%llu",
              movie_packets, mark_draws, movie_draws - 1, (unsigned long long)(route_last - movie_first),

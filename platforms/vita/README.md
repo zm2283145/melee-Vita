@@ -74,9 +74,11 @@ The direct routes run `bootOnLeave`, opening preload, fog, light, camera and
 movie sprite setup, and the opening music request. The bounded guest advances
 the original rate table once per game tick and decodes sequential `MvOpen.mth`
 packets with VitaSDK TurboJPEG. HSD schedules the movie and `TitleMark` draws.
-It stops at tick 950 before `gmTitle_801A12C4`, not at the end of the movie.
-The corrupt route stops at the warning decision. Skip, animated title models,
-world lighting and fog shading, and demos are not linked on this route.
+At tick 950 the guest checks the 31 joints and 29 draw descriptors created
+by `gmTitle_801A12C4` and stops before their first draw. This is an early
+overlay, not the final title transition. The corrupt route stops at the
+warning decision. Skip, animated title rendering, world lighting and fog
+shading, and demos are not linked on this route.
 
 `ROUTE` includes the transition (`first_movie_interval_us`). `MOVIE` measures
 presentation intervals separately. `AUDIO` counts successful 10 ms stereo

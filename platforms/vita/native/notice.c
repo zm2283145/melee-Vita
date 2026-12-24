@@ -130,6 +130,13 @@ void notice_material(HSD_MObj* m)
 {
     HSD_TObj* t = m->tobj;
     if (!t) return;
+    if (movie_packets) {
+        for (; t; t = t->next) {
+            CHECK(t->imagedesc && t->imagedesc->image_ptr);
+            HSD_TOBJ_METHOD(t)->make_mtx(t);
+        }
+        return;
+    }
     CHECK(!t->next && tobj_colormap(t) == TEX_COLORMAP_MODULATE);
     CHECK(tobj_alphamap(t) == TEX_ALPHAMAP_MODULATE || !tobj_alphamap(t));
     HSD_ImageDesc* im = t->imagedesc;

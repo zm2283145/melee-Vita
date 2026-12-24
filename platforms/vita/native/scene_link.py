@@ -15,7 +15,7 @@ def build(repo, sdk, revision, output, test):
     graph = output / "scenes.o"
     unresolved = output / "unresolved.txt"
     for artifact in (graph, unresolved, output / "scenes.elf", output / "link.log",
-                     output / "missing.txt", output / "native.elf"):
+                     output / "missing.txt", output / "native.elf", output / "native.vpk"):
         artifact.unlink(missing_ok=True)
     gcc, ld, nm = (sdk / "bin" / f"arm-vita-eabi-{tool}.exe" for tool in ("gcc", "ld", "nm"))
     with tempfile.TemporaryDirectory(dir=output) as tmp:
@@ -29,6 +29,9 @@ def build(repo, sdk, revision, output, test):
                         "libs/dolphin/src/dolphin/db/db.c",
                         "libs/dolphin/src/dolphin/gx/GXFrameBuf.c",
                         "libs/dolphin/src/dolphin/gx/GXFifo.c",
+                        "libs/dolphin/src/dolphin/gx/GXLight.c",
+                        "libs/dolphin/src/dolphin/gx/GXAttr.c",
+                        "libs/dolphin/src/dolphin/gx/GXMisc.c",
                         "libs/dolphin/src/dolphin/gx/__gx.h",
                         "libs/dolphin/src/dolphin/vi/vi.c",
                         "libs/dolphin/src/dolphin/dvd",
@@ -72,15 +75,20 @@ def build(repo, sdk, revision, output, test):
         ntsc = modes[modes.index("GXRenderModeObj GXNtsc480IntDf ="):modes.index("GXRenderModeObj GXNtsc480Int =")]
         (root / "ntsc.c").write_text("#include <dolphin/gx.h>\n" + ntsc)
         gx = root / "libs/dolphin/src/dolphin/gx"
-        layout = (gx / "__gx.h").read_text(encoding="utf-8")
         fifo = (gx / "GXFifo.c").read_text(encoding="utf-8")
-        start = layout.index("struct __GXFifoObj {")
-        (root / "fifo.inc").write_text(
-            layout[start:layout.index("};", start) + 2] + "\n"
-            + fifo[fifo.index("void GXInitFifoBase("):fifo.index("void GXSetCPUFifo(")],
-            encoding="utf-8")
+        light = (gx / "GXLight.c").read_text(encoding="utf-8")
+        attr = (gx / "GXAttr.c").read_text(encoding="utf-8")
+        misc = (gx / "GXMisc.c").read_text(encoding="utf-8")
+        scalar = [fifo[fifo.index("void GXInitFifoBase("):fifo.index("void GXSetCPUFifo(")],
+                  light[light.index("struct __GXLightObjInt_struct {"):light.index("void GXInitLightAttn(")]]
+        for unit, name in ((light, "GXInitLightAttn"), (light, "GXInitLightPos"),
+                           (light, "GXInitLightDir"), (light, "GXInitLightColor"),
+                           (attr, "GXClearVtxDesc"), (misc, "GXSetMisc")):
+            start = unit.index(f"void {name}(")
+            scalar.append(unit[start:unit.index("\n}", start) + 2])
+        (root / "gx_scalar.inc").write_text("\n".join(scalar), encoding="utf-8")
         native = Path(__file__).resolve().parent
-        for name in ("startup.c", "crash.c", "gx_startup.c"):
+        for name in ("startup.c", "crash.c", "gx_startup.c", "display_copy.c", "display_copy.h"):
             shutil.copyfile(native / name, root / name)
         db = (root / "libs/dolphin/src/dolphin/db/db.c").read_text(encoding="utf-8")
         error = (root / "src/melee/db/dberror.c").read_text(encoding="utf-8")
@@ -103,6 +111,7 @@ def build(repo, sdk, revision, output, test):
         flags = ["-std=gnu11", "-Os", "-ffunction-sections", "-fdata-sections",
                  "-D__assert=HSD_VitaAssert",
                  "-Ilibs/dolphin/src/dolphin/dvd",
+                 "-Ilibs/dolphin/src/dolphin/gx",
                  "-fno-short-enums", "-ffp-contract=off", "-I.", "-Isrc", "-Isrc/melee",
                  "-Isrc/sysdolphin", "-Ilibs/dolphin/include", "-Ilibs/doldecomp/include"]
         # These require the original DOL font tables and MSL FILE internals.
@@ -115,21 +124,14 @@ def build(repo, sdk, revision, output, test):
             "libs/dolphin/src/dolphin/os/OSArena.c", "libs/dolphin/src/dolphin/os/OSAlloc.c",
         ) for path in root.glob(pattern) if path not in external)
         if test:
-            init = root / "src/sysdolphin/baselib/initialize.c"
-            component = init.read_text(encoding="utf-8")
-            start = component.index("void HSD_InitComponent(void)")
-            end = component.index("    {", start)
-            if component[start:end].strip().splitlines()[-1].strip() != "HSD_OSInit();":
-                raise ValueError("unexpected HSD initialization boundary")
-            init.write_text(component + "\n" + component[start:end].replace(
-                "HSD_InitComponent", "test_component_prefix") + "}\n", encoding="utf-8")
+            # Keep the ELF within the Windows vita-elf-create converter's limits.
+            flags.append("-flto")
             main = (root / "src/melee/gm/gmmain.c").read_text(encoding="utf-8")
-            prefix, boundary, _ = main.partition("    HSD_InitComponent();")
+            prefix, boundary, _ = main.partition("    lbAudioAx_8002838C();")
             if not boundary or prefix.count("int main(void)") != 1:
                 raise ValueError("unexpected startup boundary")
             (root / "src/melee/gm/startup.inc").write_text(
-                prefix.replace("int main(void)", "static void startup(void)")
-                + "    test_component_prefix();\n}\n", encoding="utf-8")
+                prefix.replace("int main(void)", "static void startup(void)") + "}\n", encoding="utf-8")
             menu = (root / "src/melee/mn/mnmain.c").read_text(encoding="utf-8")
             request = menu.split('lbArchive_LoadSymbols(\n            "MnMaAll",', 1)[1].split("0);", 1)[0]
             roots = re.findall(r'"\w+"', request)
@@ -142,12 +144,16 @@ def build(repo, sdk, revision, output, test):
                 "src/melee/gm/gmopeningmode.c", "src/melee/lb/lbarchive.c",
                 "src/sysdolphin/baselib/archive.c", "src/sysdolphin/baselib/initialize.c",
                 "src/sysdolphin/baselib/hsd_393C.c",
+                "src/sysdolphin/baselib/video.c", "src/sysdolphin/baselib/state.c",
                 "src/sysdolphin/baselib/objalloc.c", "src/sysdolphin/baselib/synth.c",
                 "libs/dolphin/src/dolphin/os/OSArena.c",
                 "libs/dolphin/src/dolphin/os/OSAlloc.c")]
+            sources.extend(Path("src/sysdolphin/baselib") / f"{name}.c" for name in (
+                "aobj", "displayfunc", "fobj", "id", "list", "lobj", "memory", "mtx",
+                "pobj", "random", "robj", "shadow", "tev"))
         else:
             sources.append(Path("src/melee/db/dberror.c"))
-        sources.extend(map(Path, ("startup.c", "crash.c", "gx_startup.c",
+        sources.extend(map(Path, ("startup.c", "crash.c", "gx_startup.c", "display_copy.c",
                                   "dvdfs.c", "ntsc.c", "src/melee/db/dbinit.c",
                                   "libs/dolphin/src/dolphin/pad/PadClamp.c")))
 
@@ -172,7 +178,7 @@ def build(repo, sdk, revision, output, test):
                 "-Wl,-z,max-page-size=4096", "-Wl,-z,nocopyreloc"]
         if test:
             with (output / "link.log").open("wb") as log:
-                result = subprocess.run([*link, "@objects.rsp", *libs, "-o", output / "native.elf"],
+                result = subprocess.run([*link, "-flto", "@objects.rsp", *libs, "-o", output / "native.elf"],
                                         cwd=root, stderr=log, stdout=log)
             if result.returncode:
                 raise SystemExit(f"Boot dependency link failed. See {output / 'link.log'}")

@@ -12,21 +12,28 @@ static PanicCallback panicCallback;
 static struct { OSContext context; } HSD_Debug_804C2608;
 // db_SetupCrashHandler registers index 15 as well as the 15 SDK slots.
 static OSErrorHandler handlers[16];
+static FILE* output;
+
+static int write_report(void* stream, const char* text, int size)
+{
+    if (reportCallback) reportCallback((const unsigned char*) text, size);
+    return fwrite(text, 1, size, stream);
+}
+
+void HSD_LogInit(void)
+{
+    if (output) return;
+    output = funopen(stdout, NULL, write_report, NULL, NULL);
+    if (!output || setvbuf(output, NULL, _IONBF, 0))
+        OSPanic(__FILE__, __LINE__, "HSD stdout hook");
+    stdout = output;
+}
 
 void OSReport(char* format, ...)
 {
     va_list args;
     va_start(args, format);
-    if (reportCallback) {
-        char text[512];
-        va_list copy;
-        va_copy(copy, args);
-        int n = vsnprintf(text, sizeof(text), format, copy);
-        va_end(copy);
-        if (n > 0)
-            reportCallback((const unsigned char*) text, n < sizeof(text) ? n : sizeof(text) - 1);
-    }
-    vfprintf(stderr, format, args);
+    vfprintf(stdout, format, args);
     va_end(args);
 }
 

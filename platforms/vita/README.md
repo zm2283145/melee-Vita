@@ -15,9 +15,10 @@ python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native
 .\platforms\vita\build-native.ps1 -Decomp D:\Claude\melee -SceneLink
 ```
 
-`-BootDependencies` is a bounded, nonvisual test. It runs the beginning of
-`gmmain.c` in source order through `HSD_GXSetFifoObj`, then runs the
-`HSD_OSInit` prefix of `HSD_InitComponent`, stopping before `HSD_VIInit`.
+`-BootDependencies` is a bounded startup test, not a playable build. It runs
+the beginning of `gmmain.c` in source order through the complete original
+`HSD_InitComponent`, `GXSetMisc` and random seed assignment, stopping before
+`lbAudioAx_8002838C`.
 The Vita adapters provide an arena,
 clock, vblank waits, built-in controller input, a read-only disc and an
 isolated card directory/probe. Alarms use Dolphin's queue and cooperative
@@ -36,10 +37,20 @@ the registration mask, software signal delivery and HSD report line count.
 
 HSD reserves two 640x480 framebuffers and a 256 KiB FIFO. `GXInit` creates
 a native GXM context using whole pages inside the FIFO for its command ring.
-This does not implement GX drawing or display copies. The guest checks the
-arena footprint and allocates and frees memory on the original audio and
-main heaps. It drains the display queue and exits without submitting a
-scene; stock Vita3K hangs in `sceGxmDestroyContext` on this unused context.
+`HSD_VIInit` configures NTSC 480i and issues the first copy. The Vita adapter
+uses a linear GXM color surface, CPU filtering and packed YUYV conversion,
+then scales to a pillarboxed 960x544 display. Only non-AA, unit-scale,
+gamma 1.0 copies are supported. Color conversion is approximate. Copies
+complete synchronously; there is no GPU geometry submission or lighting
+shader yet. The eight XF light slots are stored as CPU state.
+
+The guest checks the heaps, initial XFB contents, light and vertex state,
+HSD ID allocation and collisions, and newlib stdout forwarding. A separate
+copy/clear check queues both buffers using HSD's original callbacks and
+checks ownership, blanking and scanout through `sceDisplayGetFrameBuf`.
+It leaves the screen black. Process exit reclaims GXM after the display
+queue drains; `sceGxmDestroyContext` itself still hangs on stock Vita3K
+for this context with no submitted scenes.
 
 The runner verifies five Rev 2 archive hashes and copies the ISO to a fresh
 Vita3K profile (allow 1.5 GB of temporary space). The guest uses the original
@@ -54,9 +65,8 @@ executable link**. `build-vita\native\scenes` contains the partial ARM object,
 `compile.log`, the pre-SDK `unresolved.txt`, the SDK `link.log` and distinct
 undefined references in `missing.txt`. The partial object includes the mode
 registry, scene dispatch, Player, HSD scheduling, menus and results. The next
-startup dependencies are draw-done callbacks, display configuration and
-the first `HSD_VICopyEFB2XFBPtr` display copy.
-The DOL-backed font units and MSL-specific debug output are not linked.
+startup dependencies are audio RAM, its transfer queue and the audio driver.
+The DOL-backed font units are not linked.
 The game uses 32-bit enums; VitaSDK reports a different enum ABI in its
 libraries. Do not assume cross-library structure compatibility.
 

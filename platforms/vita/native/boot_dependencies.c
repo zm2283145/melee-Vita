@@ -8,6 +8,7 @@
 #include <dolphin/vi.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/gxm.h>
+#include <psp2/display.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -15,8 +16,9 @@
 #include <string.h>
 #include <sysdolphin/baselib/synth.h>
 #include <sysdolphin/baselib/hsd_393C.h>
+#include <sysdolphin/baselib/id.h>
 
-void test_component_prefix(void);
+int vita_gx_boot_state(void);
 #include <melee/gm/startup.inc>
 
 static void report(const char* message)
@@ -150,23 +152,87 @@ static void alarm_fired(OSAlarm* alarm, OSContext* context)
     ++fired;
 }
 
+static void check_components(void)
+{
+    if (*HSD_RandSeedPtr == 1) fail("HSD random seed");
+    if (!vita_gx_boot_state()) fail("GX light and vertex state");
+    if (HSD_SetInitParameter(HSD_INIT_HEAP_MAX_NUM, 4)) fail("HSD initialization incomplete");
+    HSD_ObjAllocData* pool = HSD_IDGetAllocData();
+    if (pool->size != sizeof(IDEntry) || pool->used) fail("ID pool");
+    HSD_IDInsertToTable(NULL, 1, HSD_VIGetXFBPtr(0));
+    HSD_IDInsertToTable(NULL, 102, HSD_VIGetXFBPtr(1));
+    HSD_IDRemoveByIDFromTable(NULL, 1);
+    if (pool->used != 1 || HSD_IDGetData(1, NULL) ||
+        HSD_IDGetData(102, NULL) != HSD_VIGetXFBPtr(1)) fail("ID collision");
+    HSD_IDRemoveByIDFromTable(NULL, 102);
+    if (pool->used || HSD_IDGetData(102, NULL)) fail("ID release");
+    if (HSD_VIGetNbXFB() != 2 || HSD_VIData.perf.frame_period != 60 ||
+        !HSD_VIGetVIStatus()->black || HSD_VIGetXFBPtr(2) ||
+        HSD_VIData.xfb[0].status != HSD_VI_XFB_FREE ||
+        HSD_VIData.xfb[1].status != HSD_VI_XFB_FREE) fail("HSD VI state");
+    const u8* first = HSD_VIGetXFBPtr(0);
+    const u8* second = HSD_VIGetXFBPtr(1);
+    if (!first || second != first + 640 * 480 * 2) fail("XFB layout");
+    for (unsigned i = 0; i < 640 * 480 * 2; i += 2)
+        if (first[i] != 16 || first[i + 1] != 128 || second[i] || second[i + 1])
+            fail("initial XFB copy");
+}
+
+static void check_swap(void)
+{
+    // Exercise copy-before-clear and the original two-buffer queue, not a game scene.
+    if (HSD_VISetUserGXDrawDoneCallback(HSD_VIDrawDoneXFB)) fail("initial draw callback");
+    HSD_VIStatus* vi = HSD_VIGetVIStatus();
+    vi->clear_clr = (GXColor) { 255, 0, 0, 255 };
+    HSD_VICopyXFBAsync(HSD_RP_SCREEN);
+    vi->clear_clr = (GXColor) { 0 };
+    HSD_VICopyXFBAsync(HSD_RP_SCREEN);
+    if (HSD_VIData.drawdone.waiting || HSD_VIData.xfb[0].status != HSD_VI_XFB_NEXT ||
+        HSD_VIData.xfb[1].status != HSD_VI_XFB_DRAWDONE) fail("draw completion");
+    const u8* first = HSD_VIGetXFBPtr(0);
+    const u8* second = HSD_VIGetXFBPtr(1);
+    if (first[0] != 16 || second[0] != 82 || second[1] != 90 ||
+        second[2] != 82 || second[3] != 240) fail("copy before clear");
+    HSD_VIWaitXFBFlush();
+    if (HSD_VIData.xfb[0].status != HSD_VI_XFB_FREE ||
+        HSD_VIData.xfb[1].status != HSD_VI_XFB_DISPLAY) fail("display ownership");
+    SceDisplayFrameBuf frame = { .size = sizeof(frame) };
+    if (sceDisplayGetFrameBuf(&frame, SCE_DISPLAY_SETBUF_IMMEDIATE) < 0 ||
+        !frame.base || frame.width != 960 || frame.height != 544 ||
+        frame.pitch != 960 || ((u32*) frame.base)[272 * frame.pitch + 480] != 0)
+        fail("black VI scanout");
+    void* old = frame.base;
+    HSD_VISetBlack(false);
+    HSD_VICopyXFBAsync(HSD_RP_SCREEN);
+    HSD_VIWaitXFBFlush();
+    if (HSD_VIData.xfb[0].status != HSD_VI_XFB_DISPLAY ||
+        HSD_VIData.xfb[1].status != HSD_VI_XFB_FREE ||
+        sceDisplayGetFrameBuf(&frame, SCE_DISPLAY_SETBUF_IMMEDIATE) < 0 ||
+        !frame.base || frame.base == old || frame.pitch != 960 ||
+        ((u32*) frame.base)[272 * frame.pitch + 480] != 0xff000000u ||
+        ((u32*) frame.base)[272 * frame.pitch] != 0) fail("unblanked XFB scanout");
+    if (HSD_VISetUserGXDrawDoneCallback(NULL) != HSD_VIDrawDoneXFB) fail("draw callback");
+}
+
 int main(void)
 {
     report("NATIVE START");
     startup();
     check_startup();
+    check_components();
     if (DbLevel != DbLKind_Master || !arena_size) fail("launch settings");
     OSAlarm alarm;
     OSCreateAlarm(&alarm);
     OSSetAlarm(&alarm, OSMillisecondsToTicks(1), alarm_fired);
     OSTime before = OSGetTime();
     u32 retrace = VIGetRetraceCount();
-    if (VISetPreRetraceCallback(before_retrace) || VISetPostRetraceCallback(after_retrace))
+    if (HSD_VISetUserPreRetraceCallback(before_retrace) ||
+        HSD_VISetUserPostRetraceCallback(after_retrace))
         fail("initial retrace callbacks");
     VIWaitForRetrace();
     VIWaitForRetrace();
-    if (callbacks != 4 || VISetPreRetraceCallback(NULL) != before_retrace ||
-        VISetPostRetraceCallback(NULL) != after_retrace) fail("retrace callbacks");
+    if (callbacks != 4 || HSD_VISetUserPreRetraceCallback(NULL) != before_retrace ||
+        HSD_VISetUserPostRetraceCallback(NULL) != after_retrace) fail("retrace callbacks");
     if (fired != 1) fail("alarm");
     PADStatus pads[PAD_MAX_CONTROLLERS];
     PADRead(pads);
@@ -174,7 +240,8 @@ int main(void)
     if (OSGetTime() <= before || VIGetRetraceCount() == retrace || pads[0].err ||
         !CARDProbe(0) || CARDProbe(1) || DVDConvertPathToEntrynum("/usa.ini") < 0 ||
         DVDConvertPathToEntrynum("/develop.ini") >= 0) fail("startup services");
-    report("NATIVE STARTUP crash XFB GXM heaps");
+    check_swap();
+    report("NATIVE STARTUP HSD components XFB swap");
     // Invoke the actual callback in isolation, not a substitute scene registry.
     struct loadData data;
     GameModeState state = { .info.enter_data = &data };

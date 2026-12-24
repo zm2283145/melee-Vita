@@ -5,7 +5,39 @@
 #include <psp2/gxm.h>
 #include <psp2/kernel/sysmem.h>
 #include <stdint.h>
-#include <fifo.inc>
+#include <string.h>
+#include <__gx.h>
+#include <gx_scalar.inc>
+#include "display_copy.h"
+
+static struct __GXData_struct registers;
+struct __GXData_struct* gx = &registers;
+_Static_assert(sizeof(registers) == 0x4f4, "GX register ABI");
+_Static_assert(sizeof(struct __GXLightObjInt_struct) == sizeof(GXLightObj), "light ABI");
+
+// The XF light bank is CPU-side state until a shader consumes it. The first
+// three words are reserved and the original upload writes zero, not stack data.
+static struct __GXLightObjInt_struct lights[8];
+
+void GXLoadLightObjImm(GXLightObj* obj, GXLightID light)
+{
+    unsigned mask = light;
+    if (!obj || !mask || mask > GX_LIGHT7 || (mask & (mask - 1)))
+        OSPanic(__FILE__, __LINE__, "invalid light slot");
+    struct __GXLightObjInt_struct* slot = &lights[__builtin_ctz(mask)];
+    memcpy(&slot->Color, &obj->dummy[3], sizeof(*slot) - sizeof(slot->reserved));
+    gx->bpSent = 1;
+}
+
+int vita_gx_boot_state(void)
+{
+    for (unsigned i = 0; i < 8; ++i) {
+        const struct __GXLightObjInt_struct* l = &lights[i];
+        if (l->Color || l->a[0] != 1 || l->k[0] != 1 ||
+            l->lpos[0] != 1 || l->ldir[0] != -1) return 0;
+    }
+    return gx->vNum == 8 && gx->vcdLo == 0x200 && !gx->vcdHi && (gx->dirtyState & 8);
+}
 
 static struct {
     union {
@@ -74,6 +106,7 @@ GXFifoObj* GXInit(void* base, u32 size)
           "fragment USSE");
     check(sceGxmCreateContext(&params, &gpu.context), "GXM context");
     if (!gpu.context) OSPanic(__FILE__, __LINE__, "missing GXM context");
+    vita_efb_init(gpu.context);
     GXInitFifoBase(&gpu.fifo, base, size);
     gpu.layout.bind_cpu = gpu.layout.bind_gp = 1;
     return &gpu.fifo;

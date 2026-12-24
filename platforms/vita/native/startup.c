@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <db.inc>
+#include "display_copy.h"
 
 DBInterface* __DBInterface;
 enum { MemSize = 24 * 1024 * 1024, DiscSize = 1459978240 };
@@ -143,6 +144,7 @@ void VIWaitForRetrace(void)
     u32 count = VIGetRetraceCount();
     BOOL previous = OSDisableInterrupts();
     if (PreCB) PreCB(count);
+    vita_vi_latch();
     if (PostCB) PostCB(count);
     OSRestoreInterrupts(previous);
 }

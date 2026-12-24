@@ -16,10 +16,11 @@ python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native
 ```
 
 `-BootDependencies` is a bounded startup test, not a playable build. It runs
-the beginning of `gmmain.c` in source order through the complete original
-`HSD_InitComponent`, `GXSetMisc` and random seed assignment. It enters
-`lbAudioAx_8002838C` and `HSD_AudioInitMultiPStream` and stops immediately
-before `HSD_SynthInit`. Only the bounded test shortens these functions.
+the beginning of `gmmain.c` in source order through `HSD_InitComponent`,
+the full `lbAudioAx_8002838C`, controller initialization, LB heaps, DVD
+preload state, ARQ, card and snapshot state, GM cold-start settings, movie
+state and `HSD_SisLib_803A6048(0xC000)`. It checks allocation and release
+in the 48 KiB SIS text heap. It stops before `gmMainLib_8015FBA4`.
 
 The Vita adapters provide an arena,
 clock, vblank waits, built-in controller input, a read-only disc and an
@@ -28,7 +29,11 @@ delivery on retrace and interrupt restoration, not hardware interrupts.
 `VIWaitForRetrace` calls the registered pre/post callbacks on the game
 thread with the same Vita vblank count. It does not emulate interrupts
 between waits.
-Card mounting, save transfers and asynchronous disc reads are not implemented.
+The original periodic alarm samples the HSD five-entry controller queue
+and probes the card slots. Start+Select+L+R maps to the reset switch.
+Only cold launch is tested, not process relaunch or external controllers.
+The DVD adapter reads synchronously and defers one outstanding completion
+until interrupt restoration. Card mounting and save transfers are not implemented.
 
 The original `db_SetupCrashHandler` installs the HSD report buffer and
 registers 12 handlers, including index 15 (one past the SDK table). The
@@ -57,12 +62,28 @@ for this context with no submitted scenes.
 The audio path uses a separate 16 MiB Vita memory block, the Dolphin ARAM
 stack allocator and original ARQ queues. CPU copies complete on interrupt
 restoration, not hardware DMA. The guest verifies a 4,128-byte round trip
-across the 4 KiB chunk boundary, 6,248,864 bytes of requested sound banks
+across the 4 KiB chunk boundary, three bank reservations totaling 6,248,864 bytes
 and all 96 entries in the AX driver's free list. The Vita adapter opens
 stereo stream and DSP ports at requested rates of 48 and 32 kHz. It reopens
 the DSP port for rate changes. Stock Vita3K returned zero for the frequency
-query, so actual sample rates were not independently measured. No samples
-are mixed or played. Ports are released at the end of the test.
+query, so actual sample rates were not independently measured.
+
+`HSD_SynthInit` calls Dolphin's `AXInit`. The Vita backend binds the AX task
+to a CPU command processor instead of uploading GameCube DSP microcode.
+It uses the original AX voice tables, list builder, output rotation and
+callbacks. Initialization follows task memory setup; resume follows synchronous
+mixing. The game thread services 5 ms deadlines cooperatively, not through
+hardware interrupts. It packs 160 stereo sample pairs into 64-pair Vita output
+blocks, retaining the remainder across calls to `sceAudioOutOutput`.
+
+The guest checks synthetic big-endian PCM16 at native rate, stereo gain,
+voice stop, buffer rotation, 80 driver clock increments and the first returns
+from standard reverb and delay at frames 13 and 63. Standard reverb uses
+a scalar translation of the supplied PowerPC kernel. This is not a DSP
+emulator or proof of audible game sound. ADPCM, sample-rate conversion,
+surround, and additional voice modes are unsupported. The bounded guest
+rejects chorus and high reverb explicitly; their original references remain
+unresolved in the full graph. The guest stops DMA and releases the ports.
 
 The runner verifies five Rev 2 archive hashes and copies the ISO to a fresh
 Vita3K profile (allow 1.5 GB of temporary space). The guest uses the original
@@ -77,8 +98,11 @@ executable link**. `build-vita\native\scenes` contains the partial ARM object,
 `compile.log`, the pre-SDK `unresolved.txt`, the SDK `link.log` and distinct
 undefined references in `missing.txt`. The partial object includes the mode
 registry, scene dispatch, Player, HSD scheduling, menus and results. The next
-startup dependencies are `HSD_SynthInit` and `AXInit`. Dolphin's `__AXOutInitDSP`
-expects a DSP task and waits for its initialization callback.
+initializer sets save defaults and calls `lbAudioAx_80028690` to load the
+first sound banks and `smash2.sem`. Its dependencies include card operations,
+calendar conversion, and the original trophy state. `Toy_80311960` addresses
+adjacent GameCube globals through a 12-byte base object; that layout is not
+valid with separately placed ARM globals. Do not run it unchanged.
 The DOL-backed font units are not linked.
 The game uses 32-bit enums; VitaSDK reports a different enum ABI in its
 libraries. Do not assume cross-library structure compatibility.

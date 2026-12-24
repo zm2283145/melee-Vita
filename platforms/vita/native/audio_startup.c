@@ -11,6 +11,8 @@ static u8* aram;
 static u32* stack_base;
 static int completion, dispatching;
 
+const u8* vita_aram(void) { return aram; }
+
 // Keep the Dolphin allocator's debug bounds checks active in this port.
 #undef ASSERTMSGLINE
 #define ASSERTMSGLINE(line, cond, msg) do { if (!(cond)) OSPanic("ar.c", line, "%s", msg); } while (0)
@@ -98,7 +100,7 @@ void AISetStreamVolRight(u8 value) { set_volume(1, value); }
 static void open_dsp(u32 rate)
 {
     int hz = rate == AI_SAMPLERATE_32KHZ ? 32000 : 48000;
-    dsp = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_VOICE, 512, hz, SCE_AUDIO_OUT_MODE_STEREO);
+    dsp = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_VOICE, 64, hz, SCE_AUDIO_OUT_MODE_STEREO);
     if (dsp < 0) OSPanic(__FILE__, __LINE__, "DSP open %d Hz: %08x", hz, dsp);
     dsp_rate = rate;
 }
@@ -117,6 +119,18 @@ void AIInit(u8* stack)
 BOOL AICheckInit(void)
 {
     return dsp >= 0 && stream >= 0;
+}
+
+u32 OSGetSoundMode(void)
+{
+    if (!AICheckInit()) OSPanic(__FILE__, __LINE__, "no stereo output");
+    return OS_SOUND_MODE_STEREO;
+}
+
+void vita_audio_submit(const s16* samples)
+{
+    if (sceAudioOutOutput(dsp, samples) < 0)
+        OSPanic(__FILE__, __LINE__, "AX audio output");
 }
 
 void AISetDSPSampleRate(u32 rate)

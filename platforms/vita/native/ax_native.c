@@ -1,0 +1,236 @@
+#include <dolphin.h>
+#include <dolphin/ax.h>
+#include <dolphin/ai.h>
+#include <dolphin/ar.h>
+#include <__ax.h>
+#include "audio_startup.h"
+#include <string.h>
+
+enum { Samples = 160, PortSamples = 64 };
+_Static_assert(sizeof(AXPB) == 0xc0, "AX parameter block stride");
+
+static DSPTaskInfo* bound;
+static DSPTaskInfo* active;
+static BOOL initialized, address_pending, busy, running, polling;
+static AIDCallback callback;
+static const s16* dma;
+static const s16* last;
+static OSTime deadline;
+static u32 frames;
+static s16 packet[PortSamples * 2];
+static unsigned filled;
+
+static u32 pair(u16 hi, u16 lo) { return ((u32) hi << 16) | lo; }
+
+static s16 clip(int value)
+{
+    return value < -32768 ? -32768 : value > 32767 ? 32767 : value;
+}
+
+static void mix(AXPB* pb, s32* stereo, long* aux[2])
+{
+    AXPBADDR* a = &pb->addr;
+    for (int i = 0; i < 5; ++i)
+        if (pb->update.updNum[i]) OSPanic(__FILE__, __LINE__, "AX subframe update");
+    if (!pb->state) return;
+    if (pb->state != 1 || pb->srcSelect != 2 || a->format != 10 ||
+        pb->adpcm.gain != 0x800 || pb->itd.flag || pb->fir.numCoefs ||
+        (pb->mixerCtrl & ~3) || pb->type)
+        OSPanic(__FILE__, __LINE__, "unsupported AX voice format=%u src=%u mix=%u gain=%u",
+                a->format, pb->srcSelect, pb->mixerCtrl, pb->adpcm.gain);
+    u32 pos = pair(a->currentAddressHi, a->currentAddressLo);
+    u32 end = pair(a->endAddressHi, a->endAddressLo);
+    u32 loop = pair(a->loopAddressHi, a->loopAddressLo);
+    if (pos > end || end >= ARGetSize() / 2 || (a->loopFlag && loop > end))
+        OSPanic(__FILE__, __LINE__, "AX PCM range");
+    const u8* data = vita_aram();
+    for (int i = 0; i < Samples; ++i) {
+        s16 sample = (s16) ((data[2 * pos] << 8) | data[2 * pos + 1]);
+        int value = clip((sample * pb->ve.currentVolume) >> 15);
+        pb->ve.currentVolume += pb->ve.currentDelta;
+        pb->dpop.aL = clip((value * pb->mix.vL) >> 15);
+        pb->dpop.aR = clip((value * pb->mix.vR) >> 15);
+        stereo[2 * i] += pb->dpop.aL;
+        stereo[2 * i + 1] += pb->dpop.aR;
+        if (aux[0]) {
+            aux[0][i] += (value * pb->mix.vAuxAL) >> 15;
+            aux[0][Samples + i] += (value * pb->mix.vAuxAR) >> 15;
+        }
+        if (aux[1]) {
+            aux[1][i] += (value * pb->mix.vAuxBL) >> 15;
+            aux[1][Samples + i] += (value * pb->mix.vAuxBR) >> 15;
+        }
+        if (pos == end) {
+            pos = loop;
+            if (!a->loopFlag) {
+                pb->state = 0;
+                break;
+            }
+        } else {
+            ++pos;
+        }
+    }
+    a->currentAddressHi = pos >> 16;
+    a->currentAddressLo = pos;
+}
+
+// AXCL's default stereo list. Reject other modes and effects before mixing.
+static void execute(const u16* cl)
+{
+    AXPB* voices = __AXGetPBs();
+    AXSPB* studio = (AXSPB*) __AXGetStudio();
+    if (!cl || cl[0] != 0 || pair(cl[1], cl[2]) != (u32) studio ||
+        cl[3] != 7 || cl[6] != 2 || pair(cl[7], cl[8]) != (u32) voices ||
+        cl[9] != 3) OSPanic(__FILE__, __LINE__, "unsupported AX list");
+    s32* surround = (s32*) pair(cl[4], cl[5]);
+    long* aux[2] = { NULL, NULL };
+    long* returns[2] = { NULL, NULL };
+    const u16* cmd = cl + 10;
+    for (int bus = 0; bus < 2; ++bus) {
+        if (*cmd != 4 + bus) continue;
+        aux[bus] = (long*) pair(cmd[1], cmd[2]);
+        returns[bus] = (long*) pair(cmd[3], cmd[4]);
+        memset(aux[bus], 0, Samples * 3 * sizeof(long));
+        cmd += 5;
+    }
+    if (*cmd != 14 || pair(cmd[1], cmd[2]) != (u32) surround || cmd[5] != 15)
+        OSPanic(__FILE__, __LINE__, "unsupported AX output");
+    s16* out = (s16*) pair(cmd[3], cmd[4]);
+    s32* stereo = (s32*) active->dram_mmem_addr;
+    // __AXPrintStudio stores native 32-bit volumes across each high/low pair.
+    s32 left, right;
+    memcpy(&left, &studio->dpopLHi, sizeof(left));
+    memcpy(&right, &studio->dpopRHi, sizeof(right));
+    for (int i = 0; i < Samples; ++i) {
+        if (surround[i]) OSPanic(__FILE__, __LINE__, "AX surround");
+        stereo[2 * i] = left + i * studio->dpopLDelta;
+        stereo[2 * i + 1] = right + i * studio->dpopRDelta;
+    }
+    for (int i = 0; i < AX_MAX_VOICES; ++i) mix(&voices[i], stereo, aux);
+    for (int bus = 0; bus < 2; ++bus) {
+        if (!returns[bus]) continue;
+        for (int i = 0; i < Samples; ++i) {
+            stereo[2 * i] += returns[bus][i];
+            stereo[2 * i + 1] += returns[bus][Samples + i];
+        }
+    }
+    for (int i = 0; i < Samples * 2; ++i) out[i] = clip(stereo[i]);
+    last = out;
+    ++frames;
+}
+
+void vita_ax_bind(DSPTaskInfo* task)
+{
+    if (bound || !task) OSPanic(__FILE__, __LINE__, "AX binding");
+    bound = task;
+}
+
+BOOL DSPCheckInit(void) { return initialized; }
+
+void DSPInit(void)
+{
+    if (!AICheckInit() || !vita_aram()) OSPanic(__FILE__, __LINE__, "AX devices");
+    initialized = TRUE;
+    frames = filled = 0;
+    last = NULL;
+}
+
+DSPTaskInfo* DSPAddTask(DSPTaskInfo* task)
+{
+    if (!initialized || active || !task || task != bound || !task->init_cb ||
+        !task->res_cb || !task->dram_mmem_addr || task->dram_length != 0x2000 ||
+        task->dsp_init_vector != 0x10 || task->dsp_resume_vector != 0x30)
+        OSPanic(__FILE__, __LINE__, "invalid AX task");
+    memset(task->dram_mmem_addr, 0, task->dram_length);
+    active = task;
+    task->state = 1;
+    task->flags = 1;
+    task->init_cb(task);
+    return task;
+}
+
+DSPTaskInfo* DSPAssertTask(DSPTaskInfo* task)
+{
+    if (!active || task != active || !busy) OSPanic(__FILE__, __LINE__, "AX scheduling");
+    return active;
+}
+
+u32 DSPCheckMailToDSP(void) { return busy; }
+
+void DSPSendMailToDSP(u32 mail)
+{
+    if (!active || busy) OSPanic(__FILE__, __LINE__, "AX task unavailable");
+    if (!address_pending) {
+        if (mail != 0xBABE0180) OSPanic(__FILE__, __LINE__, "AX mailbox header");
+        address_pending = TRUE;
+        return;
+    }
+    address_pending = FALSE;
+    busy = TRUE;
+    execute((const u16*) mail);
+    busy = FALSE;
+    active->res_cb(active);
+}
+
+AIDCallback AIRegisterDMACallback(AIDCallback next)
+{
+    AIDCallback old = callback;
+    callback = next;
+    return old;
+}
+
+void AIInitDMA(u32 address, u32 bytes)
+{
+    if (!address || bytes != Samples * 4) OSPanic(__FILE__, __LINE__, "AX DMA buffer");
+    dma = (const s16*) address;
+}
+
+static void submit(void)
+{
+    if (AIGetDSPSampleRate() != AI_SAMPLERATE_32KHZ)
+        OSPanic(__FILE__, __LINE__, "AX DMA rate");
+    for (int i = 0; i < Samples * 2; ++i) {
+        packet[filled++] = dma[i];
+        if (filled == PortSamples * 2) {
+            vita_audio_submit(packet);
+            filled = 0;
+        }
+    }
+}
+
+void AIStartDMA(void)
+{
+    if (!active || !dma || !callback || running) OSPanic(__FILE__, __LINE__, "AX DMA start");
+    deadline = OSGetTime() + OSMillisecondsToTicks(5);
+    submit();
+    running = TRUE;
+}
+
+void AIStopDMA(void)
+{
+    running = FALSE;
+    if (filled) {
+        memset(packet + filled, 0, sizeof(packet) - filled * sizeof(s16));
+        vita_audio_submit(packet);
+        filled = 0;
+    }
+    dma = NULL;
+}
+
+void vita_audio_poll(void)
+{
+    if (!running || polling || OSGetTime() < deadline) return;
+    polling = TRUE;
+    BOOL level = OSDisableInterrupts();
+    if (level) {
+        deadline += OSMillisecondsToTicks(5);
+        callback();
+        if (dma != last) OSPanic(__FILE__, __LINE__, "AX buffer rotation");
+        submit();
+    }
+    OSRestoreInterrupts(level);
+    polling = FALSE;
+}
+
+u32 vita_audio_frames(void) { return frames; }
+const s16* vita_audio_last(void) { return last; }

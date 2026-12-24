@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import os
+import re
 from pathlib import Path
 import shutil
 import struct
@@ -413,7 +414,13 @@ def run(args, root):
                         print(lines.pop(1))
                     expected = ["NATIVE START"]
                     if args.boot_dependencies:
-                        expected.extend(["NATIVE STARTUP HSD components XFB swap ARQ AI banks AX list",
+                        timing = re.fullmatch(r"NATIVE AX PCM16 reverb delay 80 callbacks in (\d+) us",
+                                              lines[1] if len(lines) > 1 else "")
+                        if not timing or not 300000 <= int(timing[1]) <= 800000:
+                            reason = "AX callback timing"
+                            break
+                        print(lines.pop(1))
+                        expected.extend(["NATIVE STARTUP HSD XFB AX PAD LB card GM SIS",
                                          "NATIVE ARCHIVES ready"])
                     if status == 0 and lines == [*expected, f"NATIVE PASS {target}"]:
                         if args.boot_dependencies:
@@ -421,7 +428,8 @@ def run(args, root):
                                 reason = "card isolation"
                                 break
                             print("NATIVE PASS boot-dependencies: HSD components, XFB copy and swap, "
-                                  "ARAM transfers, AI ports, sound bank sizing, 96 AX driver entries, "
+                                  "ARAM transfers, three banks, 96 AX driver entries, AX stereo output, "
+                                  "pad queue, card probes, GM cold start, SIS heap, "
                                   "isolated bootOnLoad (both branches), "
                                   "5 archives, 87 roots; no scene dispatch or rendering")
                             return 0

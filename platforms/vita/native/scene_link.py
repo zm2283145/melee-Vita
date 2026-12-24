@@ -28,6 +28,8 @@ def build(repo, sdk, revision, output, test):
                         "libs/dolphin/src/dolphin/os/OSAlarm.c",
                         "libs/dolphin/src/dolphin/db/db.c",
                         "libs/dolphin/src/dolphin/ar",
+                        "libs/dolphin/src/dolphin/ax",
+                        "libs/dolphin/src/dolphin/axfx",
                         "libs/dolphin/src/dolphin/gx/GXFrameBuf.c",
                         "libs/dolphin/src/dolphin/gx/GXFifo.c",
                         "libs/dolphin/src/dolphin/gx/GXLight.c",
@@ -48,7 +50,18 @@ def build(repo, sdk, revision, output, test):
         hook = b"(*alloc_hook)(unsigned long)"
         if header.count(hook) != 1:
             raise ValueError("unexpected AXFXSetHooks declaration")
-        ax.write_bytes(header.replace(hook, b"(*alloc_hook)(size_t)"))
+        fx = root / "libs/dolphin/src/dolphin/axfx"
+        for path in (ax, fx / "axfx.c"):
+            path.write_bytes(path.read_bytes().replace(b"unsigned long", b"size_t"))
+        delay = fx / "delay.c"
+        # Preserve the last call's return register explicitly on ARM.
+        delay.write_bytes(delay.read_bytes().replace(b"    AXFXDelaySettings(delay);",
+                                                    b"    return AXFXDelaySettings(delay);"))
+        reverb = fx / "reverb_std.c"
+        text = reverb.read_text(encoding="utf-8")
+        start = text.index("asm static void HandleReverb(")
+        end = text.index("static void ReverbSTDCallback(", start)
+        reverb.write_text(text[:start] + '#include "reverb_std.h"\n' + text[end:], encoding="utf-8")
         os_header = root / "libs/dolphin/include/dolphin/os.h"
         header = os_header.read_bytes()
         cached = b"#define OS_BASE_CACHED (OS_CACHED_REGION_PREFIX << 16)"
@@ -90,8 +103,34 @@ def build(repo, sdk, revision, output, test):
         (root / "gx_scalar.inc").write_text("\n".join(scalar), encoding="utf-8")
         native = Path(__file__).resolve().parent
         for name in ("startup.c", "crash.c", "gx_startup.c", "display_copy.c", "display_copy.h",
-                     "audio_startup.c", "audio_startup.h"):
+                     "audio_startup.c", "audio_startup.h", "ax_native.c", "reverb_std.h"):
             shutil.copyfile(native / name, root / name)
+        ax_dir = root / "libs/dolphin/src/dolphin/ax"
+        # Keep the AX scheduler and mailbox protocol, not the GameCube IRAM image.
+        ax_out = ax_dir / "AXOut.c"
+        text = ax_out.read_text(encoding="utf-8")
+        upload = "    task.iram_mmem_addr = axDspSlave;\n    task.iram_length = axDspSlaveLength;"
+        if text.count(upload) != 1:
+            raise ValueError("unexpected AX DSP upload")
+        ax_out.write_text('#include "audio_startup.h"\n' + text.replace(
+            upload, "    vita_ax_bind(&task);"), encoding="utf-8")
+        voices = ax_dir / "AXVPB.c"
+        text = voices.read_text(encoding="utf-8")
+        # The two packed gain/predictor writes in AXSetVoiceAddr target big-endian u16 pairs.
+        for word in ("0x08000000", "0x01000000"):
+            if text.count(f"*(dst) = {word};") != 1:
+                raise ValueError("unexpected AX PCM gain")
+            text = text.replace(f"*(dst) = {word};", f"*(dst) = {word} >> 16;")
+        voices.write_text(text, encoding="utf-8")
+        driver = root / "src/sysdolphin/baselib/axdriver.c"
+        text = driver.read_text(encoding="utf-8").replace(
+            "static void AXDriverCallback(void)", "static void AXDriverCallback(int tick)")
+        driver.write_text(text, encoding="utf-8")
+        devcom = root / "src/sysdolphin/baselib/devcom.c"
+        text = devcom.read_text(encoding="utf-8")
+        devcom.write_text(text.replace("static int HSD_DevCom_804C6330_bufs[",
+                                       "static _Alignas(32) int HSD_DevCom_804C6330_bufs["),
+                          encoding="utf-8")
         ar = (root / "libs/dolphin/src/dolphin/ar/ar.c").read_text(encoding="utf-8")
         # Match the declared ARQCallback ABI; the Dolphin ISR takes no payload.
         for name in ("__ar.h", "arq.c"):
@@ -130,6 +169,7 @@ def build(repo, sdk, revision, output, test):
                  "-D__assert=HSD_VitaAssert",
                  "-Ilibs/dolphin/src/dolphin/dvd",
                  "-Ilibs/dolphin/src/dolphin/gx",
+                 "-Ilibs/dolphin/src/dolphin/ax",
                  "-fno-short-enums", "-ffp-contract=off", "-I.", "-Isrc", "-Isrc/melee",
                  "-Isrc/sysdolphin", "-Ilibs/dolphin/include", "-Ilibs/doldecomp/include"]
         # These require the original DOL font tables and MSL FILE internals.
@@ -141,27 +181,31 @@ def build(repo, sdk, revision, output, test):
             "src/melee/lb/*.c", "src/sysdolphin/baselib/*.c",
             "libs/dolphin/src/dolphin/os/OSArena.c", "libs/dolphin/src/dolphin/os/OSAlloc.c",
         ) for path in root.glob(pattern) if path not in external)
+        entry = root / "src/melee/gm/gmmain.c"
+        main = entry.read_text(encoding="utf-8")
+        if main.count("int main(void)") != 1:
+            raise ValueError("unexpected original entry")
         if test:
             # Keep the ELF within the Windows vita-elf-create converter's limits.
             flags.append("-flto")
-            main = (root / "src/melee/gm/gmmain.c").read_text(encoding="utf-8")
-            prefix, boundary, _ = main.partition("    lb_80019AAC(&gmMain_8015FD24);")
+            prefix, boundary, _ = main.partition("    gmMainLib_8015FBA4();")
             if not boundary or prefix.count("int main(void)") != 1:
                 raise ValueError("unexpected startup boundary")
             (root / "src/melee/gm/startup.inc").write_text(
                 prefix.replace("int main(void)", "static void startup(void)") + "}\n", encoding="utf-8")
-            audio = root / "src/melee/lb/lbaudio_ax.c"
-            source = audio.read_text(encoding="utf-8")
-            start = source.index("void lbAudioAx_8002838C(void)\n{")
-            end = source.index("\n", source.index("    HSD_AudioInitMultiPStream(", start))
-            audio.write_text(source[:end] + "\n}\n", encoding="utf-8")
-            driver = root / "src/sysdolphin/baselib/axdriver.c"
             source = driver.read_text(encoding="utf-8")
-            start = source.index("void HSD_AudioInitMultiPStream(")
-            end = source.index("    HSD_SynthInit(", start)
-            driver.write_text(source[:start] + "static int test_size;\n" + source[start:end] + """
-    test_size = aram_size;
-}
+            # Only the bounded guest excludes the unported PowerPC effects.
+            start = source.index("int AXDriverSetupAux(")
+            end = source.index("s32 HSD_AudioGetAuxHeapSize(", start)
+            setup, count = re.subn(
+                r"    case AXDRIVER_AUX_(REVERB_HI|CHORUS):.*?        break;",
+                r'    case AXDRIVER_AUX_\1:\n        OSPanic(__FILE__, __LINE__, "unsupported AXFX \1");',
+                source[start:end], flags=re.S)
+            if count != 4:
+                raise ValueError("unexpected AXFX switch")
+            driver.write_text(source[:start] + setup + source[end:] + """
+
+int test_driver_ticks(void) { return AXDriver_804D778C; }
 
 int test_audio_driver(void)
 {
@@ -173,9 +217,18 @@ int test_audio_driver(void)
         prev = entry;
         entry = entry->next;
     }
-    return entry ? -1 : test_size;
+    return entry || (AXDriver_804D603C & 0xff00) != 0x4200 ? -1 : 0;
 }
 """, encoding="utf-8")
+            synth = root / "src/sysdolphin/baselib/synth.c"
+            with synth.open("a", encoding="utf-8") as unit:
+                unit.write("""
+int test_bank_bytes(void)
+{
+    return hsd_SynthSFXBankNum == 3 && hsd_SynthSFXBankHead[3] == hsd_SynthSFXBankAREnd
+        ? hsd_SynthSFXBankAREnd - hsd_SynthSFXBankHead[0] : -1;
+}
+""")
             menu = (root / "src/melee/mn/mnmain.c").read_text(encoding="utf-8")
             request = menu.split('lbArchive_LoadSymbols(\n            "MnMaAll",', 1)[1].split("0);", 1)[0]
             roots = re.findall(r'"\w+"', request)
@@ -193,18 +246,33 @@ int test_audio_driver(void)
                 "libs/dolphin/src/dolphin/os/OSArena.c",
                 "libs/dolphin/src/dolphin/os/OSAlloc.c")]
             sources.extend(Path("src/sysdolphin/baselib") / f"{name}.c" for name in (
-                "aobj", "axdriver", "displayfunc", "fobj", "id", "list", "lobj", "memory", "mtx",
+                "aobj", "axdriver", "card", "controller", "devcom", "displayfunc", "fobj", "id",
+                "list", "lobj", "memory", "mtx", "rumble", "sislib",
                 "pobj", "random", "robj", "shadow", "tev"))
+            sources.extend(Path("src/melee/lb") / f"{name}.c" for name in (
+                "lb_0195", "lbarq", "lbcardgame", "lbcardnew", "lbdvd", "lbheap", "lbmemory", "lbsnap",
+                "lbtime", "lbmthp"))
         else:
+            entry.write_text(main.replace("int main(void)", "static int game_main(void)") + """
+void vita_launch(int argc, char** argv);
+int main(int argc, char** argv)
+{
+    vita_launch(argc, argv);
+    return game_main();
+}
+""", encoding="utf-8")
             sources.append(Path("src/melee/db/dberror.c"))
-        sources.extend(map(Path, ("startup.c", "crash.c", "gx_startup.c", "display_copy.c",
+        sources.extend(sorted(path.relative_to(root) for path in ax_dir.glob("AX*.c")))
+        sources.extend((fx / name).relative_to(root) for name in ("axfx.c", "delay.c", "reverb_std.c"))
+        sources.extend(map(Path, ("startup.c", "crash.c", "gx_startup.c", "display_copy.c", "ax_native.c",
                                   "audio_startup.c", "libs/dolphin/src/dolphin/ar/arq.c",
                                   "dvdfs.c", "ntsc.c", "src/melee/db/dbinit.c",
                                   "libs/dolphin/src/dolphin/pad/PadClamp.c")))
 
         def compile_unit(path):
             obj = path.with_suffix(".o")
-            result = subprocess.run([gcc, *flags, "-c", path, "-o", obj], cwd=root,
+            abi = ["-fno-strict-aliasing"] if path.parent.name == "ax" or path.name == "ax_native.c" else []
+            result = subprocess.run([gcc, *flags, *abi, "-c", path, "-o", obj], cwd=root,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             return obj, result
 
@@ -219,7 +287,7 @@ int test_audio_driver(void)
         objects.write_text("".join(f"{obj.as_posix()}\n" for obj, _ in results))
         libs = ["-lm", "-lSceLibKernel_stub", "-lSceSysmem_stub", "-lSceProcessmgr_stub",
                 "-lSceDisplay_stub", "-lSceCtrl_stub", "-lSceIofilemgr_stub", "-lSceGxm_stub",
-                "-lSceAudio_stub"]
+                "-lSceAudio_stub", "-lSceAppMgr_stub"]
         link = [gcc, "-fno-short-enums", "-Wl,--gc-sections", "-Wl,-q",
                 "-Wl,-z,max-page-size=4096", "-Wl,-z,nocopyreloc"]
         if test:

@@ -4,6 +4,8 @@
 #include <sysdolphin/baselib/archive.h>
 #include <dolphin/card.h>
 #include <dolphin/ai.h>
+#include <dolphin/ax.h>
+#include "audio_startup.h"
 #include <dolphin/ar.h>
 #include <dolphin/os/OSError.h>
 #include <dolphin/pad.h>
@@ -22,6 +24,9 @@
 
 int vita_gx_boot_state(void);
 int test_audio_driver(void);
+int test_driver_ticks(void);
+int test_bank_bytes(void);
+void vita_launch(int argc, char** argv);
 #include <melee/gm/startup.inc>
 
 static void report(const char* message)
@@ -69,6 +74,15 @@ static void prepare_archive(u32* words, size_t size)
     }
 }
 
+static DVDFileInfo* completed_read;
+
+static void archive_read(s32 bytes, DVDFileInfo* file)
+{
+    if (completed_read || bytes != file->length || file->cb.transferredSize != bytes)
+        fail("DVD completion");
+    completed_read = file;
+}
+
 static void check_archive(const char* path, const char* const* names, unsigned count)
 {
     DVDFileInfo file = {0};
@@ -76,7 +90,12 @@ static void check_archive(const char* path, const char* const* names, unsigned c
     long size = file.length;
     if (size < 32 || size > 4 * 1024 * 1024) fail(path);
     void* buffer = malloc(size);
-    if (!buffer || DVDReadPrio(&file, buffer, size, 0, 2) != size) fail(path);
+    BOOL level = OSDisableInterrupts();
+    if (!buffer || !DVDReadAsyncPrio(&file, buffer, size, 0, archive_read, 2) ||
+        completed_read) fail(path);
+    OSRestoreInterrupts(level);
+    if (completed_read != &file) fail("DVD completion order");
+    completed_read = NULL;
     prepare_archive(buffer, size);
     HSD_Archive archive;
     lbArchive_InitializeDAT(&archive, buffer, size);
@@ -162,16 +181,89 @@ static void transferred(ARQRequest* request)
     ++transfers;
 }
 
+static void next_audio_frame(void)
+{
+    OSTime limit = OSGetTime() + OSSecondsToTicks(1);
+    u32 before = vita_audio_frames();
+    int ticks = test_driver_ticks();
+    while (before == vita_audio_frames()) {
+        if (OSGetTime() >= limit) fail("AX frame timeout");
+        vita_audio_poll();
+    }
+    if (test_driver_ticks() != ticks + 1) fail("AX driver clock");
+}
+
+static void check_pcm(u32 block)
+{
+    static u8 pcm[320] __attribute__((aligned(32)));
+    for (int i = 0; i < 160; ++i) {
+        s16 value = (i % 32 - 16) * 64;
+        pcm[2 * i] = value >> 8;
+        pcm[2 * i + 1] = value;
+    }
+    ARQRequest request;
+    ARQPostRequest(&request, 3, ARQ_TYPE_MRAM_TO_ARAM, ARQ_PRIORITY_HIGH,
+                   (u32) pcm, block, sizeof(pcm), transferred);
+    if (transfers != 3) fail("PCM upload");
+    for (int i = 0; i < 8; ++i) next_audio_frame();
+    BOOL level = OSDisableInterrupts();
+    AXVPB* voice = AXAcquireVoice(1, NULL, 0);
+    if (!voice) fail("AX voice allocation");
+    u32 start = block / 2, end = start + 159;
+    AXPBADDR addr = { 0, 10, 0, 0, end >> 16, end, start >> 16, start };
+    AXPBMIX mix = { .vL = 0x8000, .vR = 0x4000, .vAuxAL = 0x8000, .vAuxBR = 0x8000 };
+    AXPBVE envelope = { 0x8000, 0 };
+    AXSetVoiceAddr(voice, &addr);
+    AXSetVoiceSrcType(voice, AX_SRC_TYPE_NONE);
+    AXSetVoiceMix(voice, &mix);
+    AXSetVoiceVe(voice, &envelope);
+    AXSetVoiceState(voice, 1);
+    u32 before = vita_audio_frames();
+    OSRestoreInterrupts(level);
+    if (before == vita_audio_frames()) next_audio_frame();
+    const s16* output = vita_audio_last();
+    for (int i = 0; i < 160; ++i) {
+        int expected = (i % 32 - 16) * 64;
+        if (output[2 * i] != expected || output[2 * i + 1] != expected / 2)
+            fail("AX stereo samples");
+    }
+    next_audio_frame();
+    if (voice->pb.state || vita_audio_last() == output) fail("AX end or rotation");
+    for (int i = 0; i < 320; ++i)
+        if (vita_audio_last()[i]) fail("AX stale sample");
+    OSTime start_time = OSGetTime();
+    int reverb = -1, delay = -1;
+    for (int i = 0; i < 80; ++i) {
+        next_audio_frame();
+        int frame = vita_audio_frames() - before - 1;
+        for (int j = 0; j < 160; ++j) {
+            if (reverb < 0 && vita_audio_last()[2 * j]) reverb = frame;
+            if (delay < 0 && vita_audio_last()[2 * j + 1]) delay = frame;
+        }
+    }
+    int us = OSTicksToMicroseconds(OSGetTime() - start_time);
+    char message[96];
+    // Two AX return buffers plus 11 frames to the first comb tap and
+    // (310 - 5) / 5 frames in the right-channel delay line.
+    if (reverb != 13 || delay != 63) {
+        snprintf(message, sizeof(message), "AXFX first returns %d %d", reverb, delay);
+        fail(message);
+    }
+    snprintf(message, sizeof(message), "NATIVE AX PCM16 reverb delay 80 callbacks in %d us", us);
+    report(message);
+    if (us < 300000 || us > 800000) fail("AX callback cadence");
+    AIStopDMA();
+    AXFreeVoice(voice);
+}
+
 static void check_audio(void)
 {
     if (!AICheckInit() || AIGetDSPSampleRate() != AI_SAMPLERATE_32KHZ)
         fail("audio port initialization");
-    AISetDSPSampleRate(AI_SAMPLERATE_48KHZ);
-    AISetDSPSampleRate(AI_SAMPLERATE_32KHZ);
     if (!ARCheckInit() || ARGetSize() != 0x1000000 || ARQGetChunkSize() != 4096)
         fail("ARAM setup");
-    int bank_size = test_audio_driver();
-    if (bank_size < 0) fail("AX driver free list");
+    if (test_audio_driver() < 0) fail("AX driver free list or effects");
+    int bank_size = test_bank_bytes();
     if (bank_size != 6248864) {
         char message[64];
         snprintf(message, sizeof(message), "bank size %d", bank_size);
@@ -181,6 +273,9 @@ static void check_audio(void)
     static u8 dst[sizeof(src)] __attribute__((aligned(32)));
     for (unsigned i = 0; i < sizeof(src); ++i) src[i] = (u8) (i * 7 + 1);
     u32 block = ARAlloc(sizeof(src)), size;
+    uintptr_t lo, hi;
+    lbMemory_800154BC(&lo, &hi);
+    if (lo != block || hi != ARGetSize()) fail("LB ARAM range");
     ARQRequest write, read;
     BOOL level = OSDisableInterrupts();
     ARQPostRequest(&write, 1, ARQ_TYPE_MRAM_TO_ARAM, ARQ_PRIORITY_LOW,
@@ -189,8 +284,12 @@ static void check_audio(void)
     OSRestoreInterrupts(level);
     ARQPostRequest(&read, 2, ARQ_TYPE_ARAM_TO_MRAM, ARQ_PRIORITY_HIGH,
                    block, (u32) dst, sizeof(dst), transferred);
-    if (block != ARGetBaseAddress() || transfers != 2 || memcmp(src, dst, sizeof(src)) ||
-        ARFree(&size) != block || size != sizeof(src)) fail("ARAM round trip");
+    if (block != ARGetBaseAddress() + 0x500 + bank_size + 0x30000 ||
+        transfers != 2 || memcmp(src, dst, sizeof(src))) fail("ARAM round trip");
+    check_pcm(block);
+    if (ARFree(&size) != block || size != sizeof(src)) fail("ARAM release");
+    AISetDSPSampleRate(AI_SAMPLERATE_48KHZ);
+    AISetDSPSampleRate(AI_SAMPLERATE_32KHZ);
 }
 
 static void check_components(void)
@@ -208,7 +307,7 @@ static void check_components(void)
     HSD_IDRemoveByIDFromTable(NULL, 102);
     if (pool->used || HSD_IDGetData(102, NULL)) fail("ID release");
     if (HSD_VIGetNbXFB() != 2 || HSD_VIData.perf.frame_period != 60 ||
-        !HSD_VIGetVIStatus()->black || HSD_VIGetXFBPtr(2) ||
+        HSD_VIGetVIStatus()->black || HSD_VIGetXFBPtr(2) ||
         HSD_VIData.xfb[0].status != HSD_VI_XFB_FREE ||
         HSD_VIData.xfb[1].status != HSD_VI_XFB_FREE) fail("HSD VI state");
     const u8* first = HSD_VIGetXFBPtr(0);
@@ -222,7 +321,9 @@ static void check_components(void)
 static void check_swap(void)
 {
     // Exercise copy-before-clear and the original two-buffer queue, not a game scene.
-    if (HSD_VISetUserGXDrawDoneCallback(HSD_VIDrawDoneXFB)) fail("initial draw callback");
+    if (HSD_VISetUserGXDrawDoneCallback(HSD_VIDrawDoneXFB) != HSD_VIDrawDoneXFB)
+        fail("initial draw callback");
+    HSD_VISetBlack(true);
     HSD_VIStatus* vi = HSD_VIGetVIStatus();
     vi->clear_clr = (GXColor) { 255, 0, 0, 255 };
     HSD_VICopyXFBAsync(HSD_RP_SCREEN);
@@ -255,10 +356,20 @@ static void check_swap(void)
     if (HSD_VISetUserGXDrawDoneCallback(NULL) != HSD_VIDrawDoneXFB) fail("draw callback");
 }
 
-int main(void)
+int main(int argc, char** argv)
 {
     report("NATIVE START");
+    vita_launch(argc, argv);
     startup();
+    if (gmMainLib_8046B0F0.skip_intro || !gmMainLib_8046B0F0.x10 ||
+        lbSnap_8001D338(0) || lbSnap_8001D338(1)) fail("GM cold boot or card probes");
+    if (!free_head || free_head->size != 0xc000 - sizeof(SisBlock) || used_head)
+        fail("SIS heap");
+    void* text = HSD_SisLib_Alloc(128);
+    if (!text || !used_head) fail("SIS allocation");
+    HSD_SisLib_Free(text);
+    if (used_head || !free_head || free_head->size != 0xc000 - sizeof(SisBlock))
+        fail("SIS release");
     check_startup();
     check_components();
     check_audio();
@@ -269,12 +380,16 @@ int main(void)
     OSTime before = OSGetTime();
     u32 retrace = VIGetRetraceCount();
     if (HSD_VISetUserPreRetraceCallback(before_retrace) ||
-        HSD_VISetUserPostRetraceCallback(after_retrace))
+        HSD_VISetUserPostRetraceCallback(after_retrace) != gmMain_8015FDA0)
         fail("initial retrace callbacks");
     VIWaitForRetrace();
     VIWaitForRetrace();
     if (callbacks != 4 || HSD_VISetUserPreRetraceCallback(NULL) != before_retrace ||
-        HSD_VISetUserPostRetraceCallback(NULL) != after_retrace) fail("retrace callbacks");
+        HSD_VISetUserPostRetraceCallback(gmMain_8015FDA0) != after_retrace) fail("retrace callbacks");
+    if (PADGetSpec() != PAD_SPEC_5 || HSD_PadLibData.qnum != 5 ||
+        HSD_PadLibData.queue != gmMain_8046B108 || !HSD_PadLibData.qcount ||
+        HSD_PadLibData.queue[HSD_PadLibData.qread].stat[0].err ||
+        HSD_PadLibData.rumble_info.max_list != 12) fail("HSD pad queue");
     if (fired != 1) fail("alarm");
     PADStatus pads[PAD_MAX_CONTROLLERS];
     PADRead(pads);
@@ -283,7 +398,7 @@ int main(void)
         !CARDProbe(0) || CARDProbe(1) || DVDConvertPathToEntrynum("/usa.ini") < 0 ||
         DVDConvertPathToEntrynum("/develop.ini") >= 0) fail("startup services");
     check_swap();
-    report("NATIVE STARTUP HSD components XFB swap ARQ AI banks AX list");
+    report("NATIVE STARTUP HSD XFB AX PAD LB card GM SIS");
     // Invoke the actual callback in isolation, not a substitute scene registry.
     struct loadData data;
     GameModeState state = { .info.enter_data = &data };

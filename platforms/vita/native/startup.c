@@ -6,6 +6,7 @@
 #include <dolphin/pad.h>
 #include <dolphin/vi.h>
 #include <psp2/ctrl.h>
+#include <psp2/appmgr.h>
 #include <psp2/display.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
@@ -25,6 +26,24 @@ static OSTime epoch;
 static u32 first_vblank;
 static FILE* disc;
 static const char card_dir[] = "ux0:data/MLNAT0001-card";
+static unsigned long reset_code;
+
+void vita_launch(int argc, char** argv)
+{
+    for (int i = 0; i < argc; ++i)
+        if (!strcmp(argv[i], "--os-restart")) reset_code = 0x80000000;
+}
+
+unsigned long OSGetResetCode(void) { return reset_code; }
+
+void OSResetSystem(int reset, u32 code, BOOL force_menu)
+{
+    if (force_menu || code || (reset != OS_RESET_RESTART && reset != OS_RESET_HOTRESET))
+        OSPanic(__FILE__, __LINE__, "unsupported reset request");
+    char* args[] = { "app0:eboot.bin", reset == OS_RESET_RESTART ? "--os-restart" : NULL, NULL };
+    int result = sceAppMgrLoadExec(args[0], args, NULL);
+    OSPanic(__FILE__, __LINE__, "LoadExec returned %d", result);
+}
 
 void OSPanic(const char* file, int line, const char* format, ...)
 {
@@ -113,11 +132,29 @@ BOOL OSDisableInterrupts(void)
     return previous;
 }
 
+static DVDFileInfo* pending_read;
+static s32 read_result;
+
+static void dispatch_reads(void)
+{
+    while (pending_read) {
+        DVDFileInfo* file = pending_read;
+        pending_read = NULL;
+        enabled = FALSE;
+        file->callback(read_result, file);
+        enabled = TRUE;
+    }
+}
+
 BOOL OSRestoreInterrupts(BOOL level)
 {
     BOOL previous = enabled;
     enabled = level;
-    if (level) vita_ar_dispatch();
+    if (level) {
+        dispatch_reads();
+        vita_ar_dispatch();
+        vita_audio_poll();
+    }
     poll_alarms();
     return previous;
 }
@@ -205,11 +242,83 @@ long DVDReadPrio(DVDFileInfo* file, void* dst, long length, long offset, long pr
     return length;
 }
 
+BOOL DVDReadAsyncPrio(DVDFileInfo* file, void* dst, s32 length, s32 offset,
+                      DVDCallback callback, s32 priority)
+{
+    if (pending_read || !file || !callback) return FALSE;
+    read_result = DVDReadPrio(file, dst, length, offset, priority);
+    file->callback = callback;
+    pending_read = file;
+    return TRUE;
+}
+
+// ARQ and AX share CPU memory on Vita, not a separate DMA cache domain.
+void DCStoreRange(void* addr, u32 length)
+{
+    if (length && !addr) OSPanic(__FILE__, __LINE__, "invalid cache range");
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+}
+
+void DCInvalidateRange(void* addr, u32 length)
+{
+    if (length && !addr) OSPanic(__FILE__, __LINE__, "invalid cache range");
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+}
+
+void DCFlushRangeNoSync(void* addr, u32 length) { DCStoreRange(addr, length); }
+
+void DCFlushRange(void* addr, u32 length)
+{
+    DCStoreRange(addr, length);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+static u32 pad_spec = PAD_SPEC_5;
+static OSTime sample_interval, next_sample;
+static SceCtrlData sample;
+
+void PADSetSpec(u32 spec)
+{
+    if (spec != PAD_SPEC_5) OSPanic(__FILE__, __LINE__, "unsupported PAD spec %u", spec);
+    pad_spec = spec;
+}
+
+unsigned long PADGetSpec(void) { return pad_spec; }
+
+void PADSetSamplingRate(unsigned long ms)
+{
+    if (ms > 11) OSPanic(__FILE__, __LINE__, "PAD sampling interval");
+    sample_interval = OSMillisecondsToTicks(ms);
+    next_sample = 0;
+}
+
+int PADReset(unsigned long mask)
+{
+    if (!(mask & PAD_CHAN0_BIT)) return FALSE;
+    next_sample = 0;
+    return sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE) >= 0;
+}
+
 BOOL PADInit(void)
 {
-    if (sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE) < 0)
+    if (!PADReset(PAD_CHAN0_BIT))
         OSPanic(__FILE__, __LINE__, "controller sampling");
     return TRUE;
+}
+
+BOOL OSGetResetSwitchState(void)
+{
+    const u32 chord = SCE_CTRL_START | SCE_CTRL_SELECT | SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER;
+    return (sample.buttons & chord) == chord;
+}
+
+void PADControlMotor(s32 channel, u32 command)
+{
+    if (channel < 0 || channel >= PAD_MAX_CONTROLLERS || command > PAD_MOTOR_STOP_HARD)
+        OSPanic(__FILE__, __LINE__, "PAD motor request");
+    // PADRead advertises no motor on the built-in pad, and no external pads.
+    if (command == PAD_MOTOR_RUMBLE)
+        OSPanic(__FILE__, __LINE__, "no controller motor");
 }
 
 static s8 axis(int value) { return value < -127 ? -127 : value > 127 ? 127 : value; }
@@ -218,11 +327,15 @@ u32 PADRead(PADStatus* pads)
 {
     memset(pads, 0, sizeof(*pads) * PAD_MAX_CONTROLLERS);
     for (int i = 1; i < PAD_MAX_CONTROLLERS; ++i) pads[i].err = PAD_ERR_NO_CONTROLLER;
-    SceCtrlData pad;
-    if (sceCtrlPeekBufferPositive(0, &pad, 1) != 1) {
-        pads->err = PAD_ERR_NOT_READY;
-        return 0;
+    OSTime now = OSGetTime();
+    if (now >= next_sample) {
+        if (sceCtrlPeekBufferPositive(0, &sample, 1) != 1) {
+            pads->err = PAD_ERR_NOT_READY;
+            return 0;
+        }
+        next_sample = now + sample_interval;
     }
+    SceCtrlData pad = sample;
     static const struct { u32 key; u16 button; } map[] = {
         {SCE_CTRL_UP, PAD_BUTTON_UP}, {SCE_CTRL_DOWN, PAD_BUTTON_DOWN},
         {SCE_CTRL_LEFT, PAD_BUTTON_LEFT}, {SCE_CTRL_RIGHT, PAD_BUTTON_RIGHT},

@@ -3,6 +3,7 @@
 #include <psp2/io/fcntl.h>
 #include <psp2/kernel/processmgr.h>
 #include <vita2d.h>
+#include "battlefield.h"
 
 static int report(const char* message)
 {
@@ -17,7 +18,7 @@ static int report(const char* message)
     return sceIoClose(fd) < 0 || written != length || newline != 1;
 }
 
-static int draw_fixture(int verify)
+static int draw_fixture(const vita2d_color_vertex* stage, unsigned count, int verify)
 {
     Vec points[] = { { -3, -1, 0 }, { 3, -1, 0 }, { 0, 2, 0 } };
     Mtx44 screen = { { 100, 0, 0, 480 }, { 0, -100, 0, 272 },
@@ -27,19 +28,23 @@ static int draw_fixture(int verify)
     vita2d_set_clear_color(background);
     vita2d_start_drawing();
     vita2d_clear_screen();
-    vita2d_color_vertex* vertices =
-        vita2d_pool_memalign(sizeof(*vertices) * ARRAY_SIZE(points), 16);
+    if (!stage) count = ARRAY_SIZE(points);
+    vita2d_color_vertex* vertices = vita2d_pool_memalign(sizeof(*vertices) * count, 16);
     if (!vertices) {
         vita2d_end_drawing();
         report("NATIVE FAIL allocation");
         return 1;
     }
-    for (unsigned i = 0; i < ARRAY_SIZE(points); ++i) {
-        Vec v;
-        C_MTXMultVec(screen, &points[i], &v);
-        vertices[i] = (vita2d_color_vertex){ v.x, v.y, v.z, ink };
+    if (stage) {
+        memcpy(vertices, stage, sizeof(*vertices) * count);
+    } else {
+        for (unsigned i = 0; i < count; ++i) {
+            Vec v;
+            C_MTXMultVec(screen, &points[i], &v);
+            vertices[i] = (vita2d_color_vertex){ v.x, v.y, v.z, ink };
+        }
     }
-    vita2d_draw_array(SCE_GXM_PRIMITIVE_TRIANGLES, vertices, ARRAY_SIZE(points));
+    vita2d_draw_array(SCE_GXM_PRIMITIVE_TRIANGLES, vertices, count);
     vita2d_end_drawing();
     vita2d_wait_rendering_done();
     vita2d_swap_buffers();
@@ -52,13 +57,15 @@ static int draw_fixture(int verify)
     }
     // Vita3K learns which surfaces require CPU synchronization on first read.
     const volatile unsigned int* pixels = fb.base;
-    unsigned center = pixels[272 * fb.pitch + 480];
+    unsigned sample = pixels[(stage ? 330 : 272) * fb.pitch + 480];
     unsigned corner = pixels[16 * fb.pitch + 16];
     if (!verify) return 0;
-    if (center != ink || corner != background) {
+    unsigned expected = stage ? RGBA8(102, 180, 192, 255) : ink;
+    if (sample != expected || corner != background ||
+        (stage && pixels[272 * fb.pitch + 480] != background)) {
         char message[96];
         snprintf(message, sizeof(message), "NATIVE FAIL pixels %08x %08x",
-                 center, corner);
+                 sample, corner);
         report(message);
         return 1;
     }
@@ -86,17 +93,26 @@ static int draw_fixture(int verify)
 int main(void)
 {
     if (report("NATIVE START")) return 1;
-    if (!vita2d_init()) {
+    const vita2d_color_vertex* stage = NULL;
+    int count = load_battlefield(&stage);
+    if (count < 0) {
+        char message[64];
+        snprintf(message, sizeof(message), "NATIVE FAIL Battlefield %d", count);
+        report(message);
+        return 1;
+    }
+    if (!vita2d_init_advanced(1024 * 1024)) {
         report("NATIVE FAIL init");
         return 1;
     }
     int result = 0;
     for (int frame = 1; frame <= 60 && !result; ++frame) {
-        result = draw_fixture(frame == 60);
+        result = draw_fixture(stage, count, frame == 60);
     }
     // The queue is drained. Let process exit reclaim this one-shot context;
     // vita2d_fini hangs on stock Vita3K 4221 after framebuffer readback.
-    if (!result) result = report("NATIVE PASS pixels");
+    if (!result)
+        result = report(stage ? "NATIVE PASS Battlefield" : "NATIVE PASS pixels");
     sceKernelExitProcess(result);
     return result;
 }

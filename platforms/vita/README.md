@@ -5,27 +5,38 @@ the [main Vita README](../../README.md).
 
 ## Native geometry probe (separate target)
 
-From the repository root, with VitaSDK, Git, Python and a local decomp checkout:
+From the repository root, with VitaSDK (Vita2D and mbedTLS), Git, Python
+and a local decomp checkout:
 
 ```powershell
 .\platforms\vita\build-native.ps1 -Decomp D:\Claude\melee
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --timeout 30
+python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --timeout 30
 ```
 
-`MLNAT0001` builds the C `C_MTXMultVec` routine and headers from the local
+`MLNAT0001` builds `C_MTXMultVec`, `C_MTXCopy`, `C_MTXConcat`, `HSD_MtxSRT`
+and the Dolphin matrix headers from the local
 Git object `cf1955f4cc84b60289d83509cea5031749318946`, not the checkout's
 working files. It omits the PowerPC assembly and uses standard C assertions.
-The fixture transforms a synthetic triangle and submits it through Vita2D's
-GXM color pipeline. It contains no stage, game assets, GX replay or PC game
-units. The other Vita build scripts do not use this target.
+Without `--iso` the probe draws a synthetic triangle. With `--iso` the runner
+reads the GALE01 Rev 2 filesystem and copies only `GrNBa.dat` into the
+temporary profile. The guest verifies the exact archive digest before
+relocating pointers (`-12` means a digest mismatch). It follows `map_head`
+to Battlefield foreground model 6, applies the static joint transforms and
+expands the indexed polygon data once. The 7,920 triangles use a fixed
+camera and diagnostic depth colors, not retail textures, animation or gameplay.
+Vita2D submits the triangles to GXM without replaying GX commands. Neither
+the ISO nor the archive goes into the VPK. Other targets retain their original
+512-vertex decoder limit; the native target needs 516 for one quad batch.
 
 The Windows runner uses stock Vita3K's **windowed** SDL frontend (build 4221)
 and Vulkan. It copies the runtime into a temporary directory, creates a fresh
 portable profile and removes it on exit. The probe reads each displayed
 buffer during warm-up so Vita3K synchronizes it for CPU access. On frame 60
-it checks the center and corner, then exports the display buffer as RGBA.
-The runner independently compares every row against the expected triangle
-and background. This checks the guest display surface, not a screenshot of
+it checks foreground and background samples, then exports the display buffer
+as RGBA. The runner checks the exact triangle rows or the full Battlefield
+frame digest recorded at 1x resolution. Different rasterizers may produce
+different digests. This checks the guest display surface, not a screenshot of
 the host window. A timeout, missing marker or nonzero exit also fails.
 
 ## Full-game Release build

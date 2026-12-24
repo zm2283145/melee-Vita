@@ -15,6 +15,10 @@
 #define GX_INDEX8 2u
 #define GX_INDEX16 3u
 
+#ifndef GX_DECODE_BATCH_CAPACITY
+#define GX_DECODE_BATCH_CAPACITY 512u
+#endif
+
 static uint16_t be16(const unsigned char* p)
 {
     return (uint16_t) ((uint16_t) p[0] << 8 | p[1]);
@@ -238,10 +242,11 @@ int melee_vita_gx_extract_positions(const unsigned char* pobj,
         if (primitive < 0x80u || primitive > 0xa0u) return -4;
         const uint32_t n = be16(dl + cursor + 1u);
         cursor += 3u;
-        if (n > 512u || cursor + n * vertex_size > display_size) return -5;
-        float batch[512][3];
-        float batch_texture[512][2];
-        uint8_t batch_matrix[512];
+        if (n > GX_DECODE_BATCH_CAPACITY || cursor + n * vertex_size > display_size)
+            return -5;
+        float batch[GX_DECODE_BATCH_CAPACITY][3];
+        float batch_texture[GX_DECODE_BATCH_CAPACITY][2];
+        uint8_t batch_matrix[GX_DECODE_BATCH_CAPACITY];
         for (uint32_t v = 0; v < n; ++v) {
             const unsigned char* vertex_data =
                 dl + cursor + v * vertex_size;

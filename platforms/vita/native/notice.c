@@ -310,6 +310,11 @@ void notice_begin(void)
     vita2d_clear_screen();
 }
 
+void notice_clear(GXColor color)
+{
+    vita2d_draw_rectangle(118, 0, 724, 544, RGBA8(color.r, color.g, color.b, 255));
+}
+
 void notice_black(void)
 {
     notice_begin();

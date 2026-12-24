@@ -8,6 +8,8 @@
 #include <sysdolphin/baselib/aobj.h>
 #include <sysdolphin/baselib/dobj.h>
 #include <sysdolphin/baselib/fobj.h>
+#include <sysdolphin/baselib/fog.h>
+#include <sysdolphin/baselib/lobj.h>
 #include <sysdolphin/baselib/jobj.h>
 #include <sysdolphin/baselib/pobj.h>
 #include <sysdolphin/baselib/tobj.h>
@@ -322,15 +324,9 @@ static void window_models(HSD_Archive* a, SceneDesc* scene)
         OSPanic(__FILE__, __LINE__, "window model layout");
 }
 
-// NtMemAc and NtMsgWin use a perspective camera and two static world points.
-void vita_notice_camera(HSD_Archive* archive)
+static void perspective(HSD_Archive* archive, HSD_CameraDescPerspective* camera)
 {
-    SceneDesc* scene = HSD_ArchiveGetPublicAddress(archive, "ScNtcCommon_scene_data");
-    if (!scene) return;
-    require_range(archive, scene, sizeof(*scene));
-    require_range(archive, scene->cameras, sizeof(*scene->cameras));
-    require_range(archive, scene->cameras[0].desc, sizeof(HSD_CameraDescPerspective));
-    HSD_CameraDescPerspective* camera = &scene->cameras[0].desc->perspective;
+    require_range(archive, camera, sizeof(*camera));
     _Static_assert(sizeof(*camera) == 0x38 && offsetof(HSD_CameraDescPerspective, eyepos) == 0x18,
                    "notice camera ABI");
     if (camera->class_name || camera->flags || camera->up_vector ||
@@ -352,6 +348,51 @@ void vita_notice_camera(HSD_Archive* archive)
             OSPanic(__FILE__, __LINE__, "unsupported notice camera point");
         swap_words(&points[i]->pos, 3);
     }
+}
+
+static void title_scene(HSD_Archive* archive, HSD_CameraDescPerspective* camera)
+{
+    if (archive->header.file_size != 276257 || archive->header.data_size != 0x41660)
+        OSPanic(__FILE__, __LINE__, "unexpected title revision");
+    perspective(archive, camera);
+    HSD_FogDesc* fog = HSD_ArchiveGetPublicAddress(archive, "ScTitle_fog");
+    require_range(archive, fog, sizeof(*fog));
+    swap_words(&fog->type, 1);
+    swap_words(&fog->start, 2);
+    if (fog->type != GX_FOG_LIN || fog->fogadjdesc || fog->start != 80 || fog->end != 300)
+        OSPanic(__FILE__, __LINE__, "unexpected title fog");
+    LightList** lights = HSD_ArchiveGetPublicAddress(archive, "ScTitle_scene_lights");
+    require_range(archive, lights, 3 * sizeof(*lights));
+    if (lights[2]) OSPanic(__FILE__, __LINE__, "extra title light");
+    for (int i = 0; i < 2; ++i) {
+        require_range(archive, lights[i], sizeof(*lights[i]));
+        HSD_LightDesc* light = lights[i]->desc;
+        require_range(archive, light, sizeof(*light));
+        light->flags = __builtin_bswap16(light->flags);
+        if (light->class_name || light->next || light->attnflags || light->interest ||
+            light->flags != (i ? 0xD : 4))
+            OSPanic(__FILE__, __LINE__, "unexpected title light");
+        if (i) {
+            require_range(archive, light->position, sizeof(*light->position));
+            require_range(archive, light->u.shininess, sizeof(float));
+            swap_words(&light->position->pos, 3);
+            swap_words(light->u.shininess, 1);
+        }
+    }
+}
+
+void vita_notice_camera(HSD_Archive* archive)
+{
+    HSD_CameraDescPerspective* title = HSD_ArchiveGetPublicAddress(archive, "ScTitle_cam_int1_camera");
+    if (title) {
+        title_scene(archive, title);
+        return;
+    }
+    SceneDesc* scene = HSD_ArchiveGetPublicAddress(archive, "ScNtcCommon_scene_data");
+    if (!scene) return;
+    require_range(archive, scene, sizeof(*scene));
+    require_range(archive, scene->cameras, sizeof(*scene->cameras));
+    perspective(archive, (HSD_CameraDescPerspective*)scene->cameras[0].desc);
     if (archive->header.file_size == 4159 && archive->header.data_size == 3820)
         card_model(archive, scene);
     else if (archive->header.file_size == 11887)

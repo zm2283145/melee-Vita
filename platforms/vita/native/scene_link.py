@@ -92,7 +92,7 @@ def bound_dispatch(root, direct):
         entry = gm / "gmopening.c"
         source = entry.read_text(encoding="utf-8")
         start = source.index("    gmTitle_801A1AC0();", source.index("void gm_Scene_Opening_OnEnter("))
-        stop = source.index("    gmTitle_801A1A3C();", start)
+        stop = source.index("    temp_r3_3 = GObj_Create(", start)
         entry.write_text(source[:start] + "    HSD_Archive* title = " + source[start:stop].lstrip() + """
     extern void test_opening(HSD_Archive*) __attribute__((noreturn));
     test_opening(title);
@@ -243,6 +243,20 @@ def direct_notice(root, main):
     # The handheld has no selectable component-video cable or fog state.
     adapt(gm / "gm_1A3F.c", [("VIGetDTVStatus() != 0", "NoticeDisplayModes > 1")])
     adapt(gm / "gmcameramode.c", [("GXGetTexBufferSize(640, 480, 4, 0, 0)", "640 * 480 * sizeof(u16)")])
+    adapt(gm / "gmtitle.c", [
+        ("        HSD_SetEraseColor(erase_color.r,", "        HSD_CObjEndCurrent();",
+         "        notice_clear(erase_color);\n")])
+    adapt(base / "fog.c", [
+        ("            GXGetViewportv(v);\n            fog->type", '            OSPanic(__FILE__, __LINE__, "missing fog descriptor");\n            fog->type'),
+        ("            GXGetViewportv(v);\n            adj->width", '            OSPanic(__FILE__, __LINE__, "missing fog adjustment");\n            adj->width')])
+    adapt(base / "hsd_3910.c", [
+        ("    HSD_LObj_803668EC(gobj->hsd_obj);", "\n}", '    OSPanic(__FILE__, __LINE__, "title light drawing not linked");'),
+        ("    HSD_FogSet(gobj->hsd_obj);", '    OSPanic(__FILE__, __LINE__, "title fog drawing not linked");')])
+    adapt(base / "sobjlib.c", [
+        ("    Mtx viewmtx;\n\n    if (HSD_CObjSetCurrent(GET_COBJ(gobj))) {", "        HSD_GObj_80390ED0(gobj, 1);",
+         "    if (HSD_CObjSetCurrent(GET_COBJ(gobj))) {\n"),
+        ("    HSD_StateInvalidate(-1);\n    HSD_StateSetZMode(1, 3, 1);\n}\n\nvoid HSD_SObjLib_803A55DC",
+         "}\n\nvoid HSD_SObjLib_803A55DC")])
     adapt(root / "src/melee/if/textdraw.c", [("        HSD_FogSet(NULL);", "")])
     adapt(root / "src/melee/lb/lb_0195.c", [
         ("        VISetBlack(1);\n        VIFlush();", "        notice_black();"),
@@ -685,6 +699,7 @@ int test_group(int bank, int entry, int first, int count, int bytes)
             if dispatch:
                 sources.append(Path("src/melee/gr/stage.c"))
                 if direct:
+                    sources.append(Path("src/melee/lb/lbspdisplay.c"))
                     sources.extend(Path("src/melee/gm") / f"{name}.c" for name in (
                         "gmmenu", "gmopening", "gmtitle"))
                 sources.extend(Path("src/melee/gm") / f"{name}.c" for name in (

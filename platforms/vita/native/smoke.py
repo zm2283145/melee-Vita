@@ -358,6 +358,7 @@ def stage_boot_disc(iso, data):
         ("SdMsgBox.usd", 2876, "d0932b41a12b73197d0333f1c1fc3f6134469ef7439221fac68d8943b561cf04"),
         ("LbMcGame.usd", 20158, "8d4607f6c1eaa7161572bd9d8692526a14f5b93bc4aa728b5e92063c582abfcc"),
         ("NtMemAc.usd", 4159, "b6497007b31440bb69152fabea66694e5f8c0c5e0656fc82c10eeabb2984bb9c"),
+        ("GmTtAll.usd", 276257, "d9e385cc09fc8783334f897eed2a1bbf241ce6c2c439af9b4cb1f95ba5d24851"),
         ("MnMaAll.usd", 2155311, "6f0e758044170a5110d0602a1a6ff1d1f6599606e02d36fb7732c78800dcdb26"),
         ("SdMenu.usd", 87557, "a5990aa3caa1644c96ad7b1443ac543924959ca4d19eaa18e84ad34c0b9c4589"),
         ("SdToy.dat", 37096, "b85848efe459c9f4a6fa2eafbdcb0fbc562d0b9843ac9b378ace9faa37ed3cf4"),

@@ -7,6 +7,7 @@
 void notice_init(void);
 extern int card_route;
 void notice_black(void);
+void notice_clear(GXColor color);
 enum { NoticeDisplayModes = 1 };
 void vita_input_schedule(s64 period, void (*sample)(void));
 void notice_begin(void);

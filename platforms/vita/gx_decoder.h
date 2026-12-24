@@ -23,3 +23,12 @@ int melee_vita_gx_extract_positions(const unsigned char* pobj,
                                     float* texture_coordinates,
                                     uint8_t* position_matrix_indices,
                                     uint32_t capacity, uint32_t* count);
+
+// Optional source records follow the same triangle expansion as positions.
+int melee_vita_gx_extract_mesh(const unsigned char* pobj,
+                               const unsigned char* archive_data,
+                               uint32_t archive_size, float* positions,
+                               float* texture_coordinates,
+                               uint8_t* position_matrix_indices,
+                               const unsigned char** records,
+                               uint32_t capacity, uint32_t* count);

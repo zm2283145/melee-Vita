@@ -176,6 +176,19 @@ int melee_vita_gx_extract_positions(const unsigned char* pobj,
                                     uint8_t* position_matrix_indices,
                                     uint32_t capacity, uint32_t* count)
 {
+    return melee_vita_gx_extract_mesh(
+        pobj, archive_data, archive_size, positions, texture_coordinates,
+        position_matrix_indices, NULL, capacity, count);
+}
+
+int melee_vita_gx_extract_mesh(const unsigned char* pobj,
+                               const unsigned char* archive_data,
+                               uint32_t archive_size, float* positions,
+                               float* texture_coordinates,
+                               uint8_t* position_matrix_indices,
+                               const unsigned char** records,
+                               uint32_t capacity, uint32_t* count)
+{
     void* descriptors_ptr = NULL;
     void* display_ptr = NULL;
     memcpy(&descriptors_ptr, pobj + 8u, sizeof(descriptors_ptr));
@@ -303,9 +316,11 @@ int melee_vita_gx_extract_positions(const unsigned char* pobj,
                 }
             }
         }
+        const unsigned char* batch_start = dl + cursor;
         cursor += n * vertex_size;
 #define EMIT_VERTEX(V) do { \
             if (*count >= capacity) return -7; \
+            if (records != NULL) records[*count] = batch_start + (V) * vertex_size; \
             memcpy(positions + (*count) * 3u, batch[(V)], 3u * sizeof(float)); \
             if (texture_coordinates != NULL) \
                 memcpy(texture_coordinates + (*count) * 2u, \

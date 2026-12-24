@@ -12,6 +12,7 @@ and a local decomp checkout:
 .\platforms\vita\build-native.ps1 -Decomp D:\Claude\melee
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --timeout 30
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --timeout 30
+python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --textured --timeout 30
 ```
 
 `MLNAT0001` builds `C_MTXMultVec`, `C_MTXCopy`, `C_MTXConcat`, `HSD_MtxSRT`
@@ -24,10 +25,18 @@ temporary profile. The guest verifies the exact archive digest before
 relocating pointers (`-12` means a digest mismatch). It follows `map_head`
 to Battlefield foreground model 6, applies the static joint transforms and
 expands the indexed polygon data once. The 7,920 triangles use a fixed
-camera and diagnostic depth colors, not retail textures, animation or gameplay.
+camera and default to diagnostic depth colors.
 Vita2D submits the triangles to GXM without replaying GX commands. Neither
 the ISO nor the archive goes into the VPK. Other targets retain their original
 512-vertex decoder limit; the native target needs 516 for one quad batch.
+
+`--textured` decodes 15 distinct CMPR, I4 and C8/RGB565 image/palette pairs
+once. Of 54 foreground materials, 35 use explicit UVs, two generate reflection
+coordinates from normals, and 17 use colors without textures. The four
+dual-layer materials use only their base map. The probe uses native depth
+testing and separate opaque and translucent passes, not the full GameCube
+lighting, vertex modulation or texture combiner. Backgrounds, animation and
+gameplay are not part of this probe.
 
 The Windows runner uses stock Vita3K's **windowed** SDL frontend (build 4221)
 and Vulkan. It copies the runtime into a temporary directory, creates a fresh
@@ -35,7 +44,8 @@ portable profile and removes it on exit. The probe reads each displayed
 buffer during warm-up so Vita3K synchronizes it for CPU access. On frame 60
 it checks foreground and background samples, then exports the display buffer
 as RGBA. The runner checks the exact triangle rows or the full Battlefield
-frame digest recorded at 1x resolution. Different rasterizers may produce
+frame digest recorded at 1x resolution. Textured mode also checks seven
+material samples on each raised platform. Different rasterizers may produce
 different digests. This checks the guest display surface, not a screenshot of
 the host window. A timeout, missing marker or nonzero exit also fails.
 

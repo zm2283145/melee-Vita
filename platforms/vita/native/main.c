@@ -1,4 +1,5 @@
 #include <dolphin/mtx.h>
+#include <errno.h>
 #include <psp2/display.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/kernel/processmgr.h>
@@ -18,23 +19,14 @@ static int report(const char* message)
     return sceIoClose(fd) < 0 || written != length || newline != 1;
 }
 
-static int draw_fixture(const vita2d_color_vertex* stage, unsigned count, int verify)
+static int draw_flat(const vita2d_color_vertex* stage, unsigned count, unsigned ink)
 {
     Vec points[] = { { -3, -1, 0 }, { 3, -1, 0 }, { 0, 2, 0 } };
     Mtx44 screen = { { 100, 0, 0, 480 }, { 0, -100, 0, 272 },
                      { 0, 0, 1, 0 }, { 0, 0, 0, 1 } };
-    const unsigned int ink = RGBA8(32, 208, 176, 255);
-    const unsigned int background = RGBA8(12, 18, 32, 255);
-    vita2d_set_clear_color(background);
-    vita2d_start_drawing();
-    vita2d_clear_screen();
     if (!stage) count = ARRAY_SIZE(points);
     vita2d_color_vertex* vertices = vita2d_pool_memalign(sizeof(*vertices) * count, 16);
-    if (!vertices) {
-        vita2d_end_drawing();
-        report("NATIVE FAIL allocation");
-        return 1;
-    }
+    if (!vertices) return 1;
     if (stage) {
         memcpy(vertices, stage, sizeof(*vertices) * count);
     } else {
@@ -45,7 +37,23 @@ static int draw_fixture(const vita2d_color_vertex* stage, unsigned count, int ve
         }
     }
     vita2d_draw_array(SCE_GXM_PRIMITIVE_TRIANGLES, vertices, count);
+    return 0;
+}
+
+static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
+                        int textured, int verify)
+{
+    const unsigned int ink = RGBA8(32, 208, 176, 255);
+    const unsigned int background = RGBA8(12, 18, 32, 255);
+    vita2d_set_clear_color(background);
+    vita2d_start_drawing();
+    vita2d_clear_screen();
+    int result = textured ? draw_textured_battlefield() : draw_flat(stage, count, ink);
     vita2d_end_drawing();
+    if (result) {
+        report("NATIVE FAIL allocation");
+        return 1;
+    }
     vita2d_wait_rendering_done();
     vita2d_swap_buffers();
     SceDisplayFrameBuf fb = { .size = sizeof(fb) };
@@ -60,7 +68,8 @@ static int draw_fixture(const vita2d_color_vertex* stage, unsigned count, int ve
     unsigned sample = pixels[(stage ? 330 : 272) * fb.pitch + 480];
     unsigned corner = pixels[16 * fb.pitch + 16];
     if (!verify) return 0;
-    unsigned expected = stage ? RGBA8(102, 180, 192, 255) : ink;
+    unsigned expected = textured ? RGBA8(248, 246, 251, 255) :
+                        stage ? RGBA8(102, 180, 192, 255) : ink;
     if (sample != expected || corner != background ||
         (stage && pixels[272 * fb.pitch + 480] != background)) {
         char message[96];
@@ -93,26 +102,33 @@ static int draw_fixture(const vita2d_color_vertex* stage, unsigned count, int ve
 int main(void)
 {
     if (report("NATIVE START")) return 1;
-    const vita2d_color_vertex* stage = NULL;
-    int count = load_battlefield(&stage);
-    if (count < 0) {
-        char message[64];
-        snprintf(message, sizeof(message), "NATIVE FAIL Battlefield %d", count);
-        report(message);
+    FILE* mode = fopen("ux0:data/MLNAT0001.textured", "rb");
+    int textured = mode != NULL;
+    if ((mode && fclose(mode)) || (!textured && errno != ENOENT)) {
+        report("NATIVE FAIL mode");
         return 1;
     }
     if (!vita2d_init_advanced(1024 * 1024)) {
         report("NATIVE FAIL init");
         return 1;
     }
+    const vita2d_color_vertex* stage = NULL;
+    int count = load_battlefield(&stage, textured);
+    if (count < 0 || (textured && !count)) {
+        char message[64];
+        snprintf(message, sizeof(message), "NATIVE FAIL Battlefield %d", count);
+        report(message);
+        return 1;
+    }
     int result = 0;
     for (int frame = 1; frame <= 60 && !result; ++frame) {
-        result = draw_fixture(stage, count, frame == 60);
+        result = draw_fixture(stage, count, textured, frame == 60);
     }
     // The queue is drained. Let process exit reclaim this one-shot context;
     // vita2d_fini hangs on stock Vita3K 4221 after framebuffer readback.
     if (!result)
-        result = report(stage ? "NATIVE PASS Battlefield" : "NATIVE PASS pixels");
+        result = report(textured ? "NATIVE PASS textured" :
+                        stage ? "NATIVE PASS Battlefield" : "NATIVE PASS pixels");
     sceKernelExitProcess(result);
     return result;
 }

@@ -16,12 +16,30 @@ python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native
 ```
 
 `-BootDependencies` is a bounded, nonvisual test. It runs the beginning of
-`gmmain.c` in source order through the four `HSD_SetInitParameter` calls,
-stopping before `db_SetupCrashHandler`. The Vita adapters provide an arena,
+`gmmain.c` in source order through `HSD_GXSetFifoObj`, then runs the
+`HSD_OSInit` prefix of `HSD_InitComponent`, stopping before `HSD_VIInit`.
+The Vita adapters provide an arena,
 clock, vblank waits, built-in controller input, a read-only disc and an
 isolated card directory/probe. Alarms use Dolphin's queue and cooperative
 delivery on retrace and interrupt restoration, not hardware interrupts.
+`VIWaitForRetrace` calls the registered pre/post callbacks on the game
+thread with the same Vita vblank count. It does not emulate interrupts
+between waits.
 Card mounting, save transfers and asynchronous disc reads are not implemented.
+
+The original `db_SetupCrashHandler` installs the HSD report buffer and
+registers 12 handlers, including index 15 (one past the SDK table). The
+adapter reserves 16 slots and routes explicit newlib `SIGILL` and `SIGSEGV`
+signals. ARM diagnostics replace the PowerPC crash display. This does not
+catch kernel faults or provide resumable PowerPC contexts. The guest checks
+the registration mask, software signal delivery and HSD report line count.
+
+HSD reserves two 640x480 framebuffers and a 256 KiB FIFO. `GXInit` creates
+a native GXM context using whole pages inside the FIFO for its command ring.
+This does not implement GX drawing or display copies. The guest checks the
+arena footprint and allocates and frees memory on the original audio and
+main heaps. It drains the display queue and exits without submitting a
+scene; stock Vita3K hangs in `sceGxmDestroyContext` on this unused context.
 
 The runner verifies five Rev 2 archive hashes and copies the ISO to a fresh
 Vita3K profile (allow 1.5 GB of temporary space). The guest uses the original
@@ -36,7 +54,8 @@ executable link**. `build-vita\native\scenes` contains the partial ARM object,
 `compile.log`, the pre-SDK `unresolved.txt`, the SDK `link.log` and distinct
 undefined references in `missing.txt`. The partial object includes the mode
 registry, scene dispatch, Player, HSD scheduling, menus and results. The next
-startup dependencies are crash-handler registration and graphics setup.
+startup dependencies are draw-done callbacks, display configuration and
+the first `HSD_VICopyEFB2XFBPtr` display copy.
 The DOL-backed font units and MSL-specific debug output are not linked.
 The game uses 32-bit enums; VitaSDK reports a different enum ABI in its
 libraries. Do not assume cross-library structure compatibility.

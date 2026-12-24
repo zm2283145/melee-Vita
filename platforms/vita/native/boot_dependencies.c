@@ -3,13 +3,20 @@
 #include <melee/lb/lbarchive.h>
 #include <sysdolphin/baselib/archive.h>
 #include <dolphin/card.h>
+#include <dolphin/os/OSError.h>
 #include <dolphin/pad.h>
 #include <dolphin/vi.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/gxm.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sysdolphin/baselib/synth.h>
+#include <sysdolphin/baselib/hsd_393C.h>
+
+void test_component_prefix(void);
 #include <melee/gm/startup.inc>
 
 static void report(const char* message)
@@ -81,6 +88,63 @@ static void check_archive(const char* path, const char* const* names, unsigned c
 }
 
 static unsigned fired;
+static unsigned callbacks;
+static u32 retrace_id;
+
+static void before_retrace(u32 count)
+{
+    if (callbacks % 2 || count == retrace_id) fail("pre-retrace order");
+    retrace_id = count;
+    ++callbacks;
+}
+
+static void after_retrace(u32 count)
+{
+    if (!(callbacks % 2) || count != retrace_id) fail("post-retrace order");
+    ++callbacks;
+}
+
+static volatile sig_atomic_t received;
+static void observe_error(OSError error, OSContext* ctx, ...)
+{
+    if (ctx && ctx->lr && ctx->gpr[13]) received = error;
+}
+
+static void check_startup(void)
+{
+    void *lo, *hi;
+    HSD_GetNextArena(&lo, &hi);
+    u32 used = arena_size - ((uintptr_t) hi - (uintptr_t) lo);
+    u32 reserved = 0x2000 + 2 * 640 * 480 * 2 + 0x40000 + HSD_DEFAULT_AUDIO_SIZE;
+    // Four 12-byte release heap descriptors, rounded up to 32-byte alignment.
+    if (used != reserved + 64 || OSGetArenaLo() != hi)
+        fail("XFB/FIFO/heap allocation");
+    int audio = HSD_Synth_804D6018, main_heap = HSD_GetHeap();
+    if (audio < 0 || main_heap < 0 || audio == main_heap || main_heap != __OSCurrHeap)
+        fail("heap handles");
+    long free_audio = OSCheckHeap(audio), free_main = OSCheckHeap(main_heap);
+    void* a = OSAllocFromHeap(audio, 256);
+    void* b = OSAlloc(1024);
+    if (!a || !b || (uintptr_t) a >= (uintptr_t) lo || (uintptr_t) b < (uintptr_t) lo ||
+        (uintptr_t) b >= (uintptr_t) hi || OSCheckHeap(audio) >= free_audio ||
+        OSCheckHeap(main_heap) >= free_main) fail("heap isolation");
+    OSFree(b);
+    OSFreeToHeap(audio, a);
+    if (OSCheckHeap(audio) != free_audio || OSCheckHeap(main_heap) != free_main)
+        fail("heap release");
+    for (int i = 0; i < 16; ++i) {
+        OSErrorHandler old = OSSetErrorHandler(i, observe_error);
+        if (!!old != (i != 4 && i != 7 && i != 8 && i != 9)) fail("error registration");
+        if (i == OS_ERROR_PROGRAM && (raise(SIGILL) || received != i)) fail("signal routing");
+        if (OSSetErrorHandler(i, old) != observe_error) fail("error restore");
+    }
+    s32 before, after;
+    hsd_80393E34(NULL, &before);
+    OSReport("GXM context ready\n");
+    hsd_80393E34(NULL, &after);
+    if (after != before + 1) fail("HSD report buffer");
+}
+
 static void alarm_fired(OSAlarm* alarm, OSContext* context)
 {
     ++fired;
@@ -90,14 +154,19 @@ int main(void)
 {
     report("NATIVE START");
     startup();
+    check_startup();
     if (DbLevel != DbLKind_Master || !arena_size) fail("launch settings");
     OSAlarm alarm;
     OSCreateAlarm(&alarm);
     OSSetAlarm(&alarm, OSMillisecondsToTicks(1), alarm_fired);
     OSTime before = OSGetTime();
     u32 retrace = VIGetRetraceCount();
+    if (VISetPreRetraceCallback(before_retrace) || VISetPostRetraceCallback(after_retrace))
+        fail("initial retrace callbacks");
     VIWaitForRetrace();
     VIWaitForRetrace();
+    if (callbacks != 4 || VISetPreRetraceCallback(NULL) != before_retrace ||
+        VISetPostRetraceCallback(NULL) != after_retrace) fail("retrace callbacks");
     if (fired != 1) fail("alarm");
     PADStatus pads[PAD_MAX_CONTROLLERS];
     PADRead(pads);
@@ -105,7 +174,7 @@ int main(void)
     if (OSGetTime() <= before || VIGetRetraceCount() == retrace || pads[0].err ||
         !CARDProbe(0) || CARDProbe(1) || DVDConvertPathToEntrynum("/usa.ini") < 0 ||
         DVDConvertPathToEntrynum("/develop.ini") >= 0) fail("startup services");
-    report("NATIVE STARTUP HSD parameters");
+    report("NATIVE STARTUP crash XFB GXM heaps");
     // Invoke the actual callback in isolation, not a substitute scene registry.
     struct loadData data;
     GameModeState state = { .info.enter_data = &data };
@@ -125,6 +194,10 @@ int main(void)
     check_archive("MnMaAll.usd", menu, sizeof(menu) / sizeof(*menu));
     check_archive("SdMenu.usd", (const char*[]){"SIS_MenuData"}, 1);
     check_archive("SdToy.dat", (const char*[]){"SIS_ToyData"}, 1);
+    report("NATIVE ARCHIVES ready");
+    // No scenes submitted. Stock Vita3K hangs destroying an unused context;
+    // drain the queue and let process exit reclaim the process-wide GXM state.
+    if (sceGxmDisplayQueueFinish() < 0) fail("display queue");
     report("NATIVE PASS boot-dependencies");
     sceKernelExitProcess(0);
     return 0;

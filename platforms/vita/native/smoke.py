@@ -413,13 +413,13 @@ def run(args, root):
                         print(lines.pop(1))
                     expected = ["NATIVE START"]
                     if args.boot_dependencies:
-                        expected.append("NATIVE STARTUP HSD parameters")
+                        expected.extend(["NATIVE STARTUP crash XFB GXM heaps", "NATIVE ARCHIVES ready"])
                     if status == 0 and lines == [*expected, f"NATIVE PASS {target}"]:
                         if args.boot_dependencies:
                             if not (data / "MLNAT0001-card").is_dir() or (data / "melee").exists():
                                 reason = "card isolation"
                                 break
-                            print("NATIVE PASS boot-dependencies: startup through HSD parameters, "
+                            print("NATIVE PASS boot-dependencies: crash registration, XFB, GXM context, HSD heaps, "
                                   "isolated bootOnLoad (both branches), "
                                   "5 archives, 87 roots; no scene dispatch or rendering")
                             return 0

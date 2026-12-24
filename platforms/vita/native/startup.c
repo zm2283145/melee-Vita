@@ -1,5 +1,6 @@
 #include <dolphin.h>
 #include <dolphin/card.h>
+#include <dolphin/db.h>
 #include <dolphin/os.h>
 #include <dolphin/os/OSAlarm.h>
 #include <dolphin/pad.h>
@@ -13,21 +14,15 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <db.inc>
 
+DBInterface* __DBInterface;
 enum { MemSize = 24 * 1024 * 1024, DiscSize = 1459978240 };
 u8* vita_mem1;
 static OSTime epoch;
 static u32 first_vblank;
 static FILE* disc;
 static const char card_dir[] = "ux0:data/MLNAT0001-card";
-
-void OSReport(char* format, ...)
-{
-    va_list args;
-    va_start(args, format);
-    vfprintf(stderr, format, args);
-    va_end(args);
-}
 
 void OSPanic(const char* file, int line, const char* format, ...)
 {
@@ -42,11 +37,6 @@ void OSPanic(const char* file, int line, const char* format, ...)
     }
     va_end(args);
     exit(1);
-}
-
-void HSD_VitaAssert(const char* file, u32 line, const char* expr)
-{
-    OSPanic(file, line, "%s", expr);
 }
 
 static OSTime elapsed(void)
@@ -64,6 +54,7 @@ void OSInit(void)
         OSPanic(__FILE__, __LINE__, "MEM1 allocation");
     vita_mem1 = base;
     memset(base, 0, MemSize);
+    __DBInterface = (DBInterface*) (vita_mem1 + OS_DBINTERFACE_ADDR);
     OSBootInfo* info = base;
     info->memorySize = MemSize;
     info->arenaLo = vita_mem1 + 0x3100;
@@ -128,11 +119,15 @@ BOOL OSRestoreInterrupts(BOOL level)
     return previous;
 }
 
+static VIRetraceCallback PreCB, PostCB;
+#include <retrace.inc>
+
 void VIInit(void)
 {
     int count = sceDisplayGetVcount();
     if (count < 0) OSPanic(__FILE__, __LINE__, "display counter");
     first_vblank = count;
+    PreCB = PostCB = NULL;
 }
 
 u32 VIGetRetraceCount(void)
@@ -145,7 +140,11 @@ u32 VIGetRetraceCount(void)
 void VIWaitForRetrace(void)
 {
     if (sceDisplayWaitVblankStart() < 0) OSPanic(__FILE__, __LINE__, "vblank");
-    poll_alarms();
+    u32 count = VIGetRetraceCount();
+    BOOL previous = OSDisableInterrupts();
+    if (PreCB) PreCB(count);
+    if (PostCB) PostCB(count);
+    OSRestoreInterrupts(previous);
 }
 
 void __DVDFSInit(void);

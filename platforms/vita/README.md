@@ -62,12 +62,20 @@ must reach the original warning decision with the default counter. Both reads
 must leave the payload and directory entry unchanged. Only the direct test's
 single game slot persists between these launches, not between smoke commands.
 The direct routes run `bootOnLeave`, opening preload, fog, light, camera and
-movie sprite setup, and the opening music request. The bounded guest decodes
-the first `MvOpen.mth` packet with VitaSDK TurboJPEG and invokes the original
-movie draw callback directly once, using a native GXM texture. `ROUTE` includes
-that transition (`first_movie_interval_us`); it is not playback FPS. This
-does not exercise the movie scheduler, sustained audio, title rendering or
-the transition to demos. The corrupt route stops at the warning decision.
+movie sprite setup, and the opening music request. The bounded guest advances
+the original rate table once per game tick and decodes sequential `MvOpen.mth`
+packets with VitaSDK TurboJPEG. HSD schedules the movie and `TitleMark` draws.
+It stops at tick 950 before `gmTitle_801A12C4`, not at the end of the movie.
+The corrupt route stops at the warning decision. Skip, animated title models,
+world lighting and fog shading, and demos are not linked on this route.
+
+`ROUTE` includes the transition (`first_movie_interval_us`). `MOVIE` measures
+presentation intervals separately. `AUDIO` counts successful 10 ms stereo
+outputs during the movie, not host speaker playback. `STREAM` counts individual
+channel transitions. For untimed captures use `--card-route yes --movie-image
+video` or `--movie-image mark`. The foreground fits all active Rev 2 rows
+19–462 at uniform scale, with dimmed video behind the sides. The FPS panel
+is drawn last with depth comparison disabled.
 
 Optional `--cpu3` on a timed or live route requests the fourth core for
 the PCM output worker only. It requires successful affinity readback;

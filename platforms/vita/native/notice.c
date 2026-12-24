@@ -1,6 +1,8 @@
 #include "notice.h"
 #include <sysdolphin/baselib/archive.h>
 #include <sysdolphin/baselib/displayfunc.h>
+#include <sysdolphin/baselib/fog.h>
+#include <sysdolphin/baselib/lobj.h>
 #include <sysdolphin/baselib/dobj.h>
 #include <sysdolphin/baselib/jobj.h>
 #include <sysdolphin/baselib/mobj.h>
@@ -305,8 +307,31 @@ void notice_glyph(Mtx view, GXColor color, unsigned glyph, float l, float t, flo
     ++glyphs;
 }
 
+// Lighting and fog apply to the title's world pass, not the movie quad.
+static HSD_CObj* world_camera;
+static HSD_Fog* world_fog;
+static HSD_LObj* world_lights;
+
+void notice_fog(HSD_CObj* camera, HSD_Fog* fog)
+{
+    CHECK(camera && fog && fog->type == GX_FOG_LIN && fog->end > fog->start && !fog->fog_adj);
+    CHECK(!world_camera || world_camera == camera);
+    world_camera = camera;
+    world_fog = fog;
+}
+
+void notice_lights(HSD_CObj* camera, HSD_LObj* lights)
+{
+    CHECK(camera && lights && (!world_camera || world_camera == camera));
+    world_camera = camera;
+    world_lights = lights;
+}
+
 void notice_begin(void)
 {
+    world_camera = NULL;
+    world_fog = NULL;
+    world_lights = NULL;
     started = sceKernelGetProcessTimeWide();
     objects = glyphs = 0;
     vita2d_start_drawing();
@@ -319,23 +344,69 @@ void notice_clear(GXColor color)
 }
 
 static vita2d_texture* movie_frame;
+// Rev 2 MvOpen has encoded matte outside source rows 19..462 inclusive.
+enum { MovieTop = 19, MovieHeight = 444 };
+static const float movie_scale = 544.0f / MovieHeight;
+static const float movie_left = (960 - 640 * (544.0f / MovieHeight)) / 2;
+static vita2d_texture* mark_texture;
+unsigned mark_draws;
 unsigned movie_draws;
+static DVDFileInfo movie_file;
+static unsigned packet_offset, packet_size;
+static tjhandle decoder;
+unsigned movie_packets;
+
+void notice_mark_load(HSD_ImageDesc* image)
+{
+    unsigned w = image->width, h = image->height;
+    mark_texture = vita2d_create_empty_texture(w, h);
+    CHECK(mark_texture && vita2d_texture_get_stride(mark_texture) == w * 4);
+    unsigned* pixels = vita2d_texture_get_datap(mark_texture);
+    for (unsigned y = 0; y < h; ++y)
+        for (unsigned x = 0; x < w; ++x)
+            pixels[y*w+x] = RGBA8(255,255,255,intensity(image->image_ptr, w, x, y));
+    vita2d_texture_set_filters(mark_texture, SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
+}
+
+void notice_mark(HSD_SObj* s)
+{
+    CHECK(mark_texture && s->x34 == 192 && s->x36 == 128 && !s->x18 && !s->x40);
+    CHECK(ink(s->x38_u.x38_color) == 0xffffffff && ink(s->x3C_u.x3C_color) == 0xffffffff);
+    // The secondary opening camera crops 28 source pixels from each side.
+    const float x = movie_scale * 640 / 584;
+    vita2d_draw_texture_scale(mark_texture, movie_left + (s->x10 - 28) * x, (s->x14 - MovieTop) * movie_scale,
+                              s->x1C * x, s->x20 * movie_scale);
+    ++mark_draws;
+}
 
 void notice_movie_load(int entry, void* header)
 {
-    DVDFileInfo file;
     u32 h[16];
-    CHECK(entry >= 0 && DVDFastOpen(entry, &file));
-    CHECK(DVDReadPrio(&file, h, sizeof(h), 0, 1) == sizeof(h));
+    CHECK(entry >= 0 && DVDFastOpen(entry, &movie_file));
+    CHECK(DVDReadPrio(&movie_file, h, sizeof(h), 0, 1) == sizeof(h));
     CHECK(!memcmp(h, "MTHP", 4));
     for (int i = 2; i < 16; ++i) h[i] = __builtin_bswap32(h[i]);
     CHECK(h[2] == 2 && h[4] == 640 && h[5] == 480 && h[6] == 30 && h[7] == 3036);
     memcpy(header, h, sizeof(h));
+    CHECK(h[8] == sizeof(h) && !movie_frame);
+    packet_offset = h[8];
+    packet_size = h[10];
+    decoder = tjInitDecompress();
+    movie_frame = vita2d_create_empty_texture(h[4], h[5]);
+    CHECK(decoder && movie_frame);
+    vita2d_texture_set_filters(movie_frame, SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
+    notice_movie_next(0);
+}
+
+void notice_movie_next(unsigned index)
+{
     static u8 packet[65536], jpeg[2 * sizeof(packet)];
-    unsigned size = h[10];
-    CHECK(h[8] == sizeof(h) && file.length >= h[8] && size >= 12 &&
-          size <= sizeof(packet) && size <= file.length - h[8]);
-    CHECK(DVDReadPrio(&file, packet, size, h[8], 1) == (long)size && DVDClose(&file));
+    unsigned size = packet_size;
+    CHECK(index == movie_packets && packet_offset <= movie_file.length && size >= 12 &&
+          size <= sizeof(packet) && size <= movie_file.length - packet_offset);
+    CHECK(DVDReadPrio(&movie_file, packet, size, packet_offset, 1) == (long)size);
+    packet_offset += size;
+    packet_size = word(packet) << 16 | word(packet + 2);
     // MTH prefixes the JPEG with the next packet size and omits byte
     // stuffing in the entropy scan. Do not escape the marker segments.
     CHECK(packet[4] == 0xff && packet[5] == 0xd8);
@@ -357,14 +428,20 @@ void notice_movie_load(int entry, void* header)
     }
     jpeg[n++] = 0xff;
     jpeg[n++] = 0xd9;
-    tjhandle decoder = tjInitDecompress();
     int w, height, sampling, color;
     CHECK(decoder && !tjDecompressHeader3(decoder, jpeg, n, &w, &height, &sampling, &color));
-    CHECK(w == 640 && height == 480 && !movie_frame);
-    movie_frame = vita2d_create_empty_texture(w, height);
+    CHECK(w == 640 && height == 480);
     CHECK(movie_frame && !tjDecompress2(decoder, jpeg, n, vita2d_texture_get_datap(movie_frame),
           w, vita2d_texture_get_stride(movie_frame), height, TJPF_RGBA, TJFLAG_STOPONWARNING));
-    CHECK(!tjDestroy(decoder));
+    ++movie_packets;
+}
+
+void notice_movie_close(void)
+{
+    CHECK(DVDClose(&movie_file) && !tjDestroy(decoder));
+    vita2d_free_texture(movie_frame);
+    vita2d_free_texture(mark_texture);
+    movie_frame = NULL;
 }
 
 void notice_movie(HSD_SObj* s)
@@ -372,10 +449,11 @@ void notice_movie(HSD_SObj* s)
     CHECK(s && !s->next && (s->x40 & 0x10));
     if (s->x40 & 1) return;
     CHECK(movie_frame && s->x40 == 0x10 && !s->x18);
-    const float x = 724.0f / 640, y = 544.0f / 480;
-    vita2d_draw_texture_scale(movie_frame, 118 + s->x10 * x, s->x14 * y,
-                              s->x34 * s->x1C * x / vita2d_texture_get_width(movie_frame),
-                              s->x36 * s->x20 * y / vita2d_texture_get_height(movie_frame));
+    // Only the dim backdrop crops active pixels.
+    sceGxmSetFrontDepthFunc(vita2d_get_context(), SCE_GXM_DEPTH_FUNC_ALWAYS);
+    vita2d_draw_texture_tint_scale(movie_frame, 0, -88, 1.5f, 1.5f, RGBA8(80,80,80,255));
+    vita2d_draw_texture_part_scale(movie_frame, movie_left + s->x10 * movie_scale, s->x14 * movie_scale,
+                                   0, MovieTop, 640, MovieHeight, s->x1C * movie_scale, s->x20 * movie_scale);
     ++movie_draws;
 }
 
@@ -391,10 +469,16 @@ void notice_black(void)
 void notice_present(void)
 {
     CHECK(!used);
+    if (movie_frame) {
+        CHECK(world_camera && world_fog);
+        CHECK(world_lights);
+    }
     if (!card_route && frames >= 31) CHECK(objects && glyphs && loaded == COUNT(meshes));
     MARK(panel);
     CHARGE(draw, started);
     if (card_route || frames < 272) panel_time = started;
+    // vita2d texture quads otherwise occlude the z=0 HUD despite submission order.
+    sceGxmSetFrontDepthFunc(vita2d_get_context(), SCE_GXM_DEPTH_FUNC_ALWAYS);
     CHECK(!draw_overlay(panel_time));
     CHARGE(overlay, panel);
     MARK(fence);

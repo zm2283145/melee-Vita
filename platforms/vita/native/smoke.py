@@ -464,6 +464,8 @@ def launch(args, root, data, command, env, mode, route):
     marker.unlink(missing_ok=True)
     if args.boot_dispatch:
         image_id = {"yes": 7, "no": 19, "error": 8}[route] if args.card_images else 0
+        if args.movie_image:
+            image_id = 20 if args.movie_image == "video" else 21
         (data / "MLNAT0001.route").write_bytes(bytes([CARD_ROUTES.index(route), image_id, args.cpu3]))
     target = ("Battlefield" if args.iso else "pixels", "textured", "reflections",
               "background", "animated", "giga-bowser", "giga-idle", "giga-walk", "match")[mode]
@@ -486,9 +488,11 @@ def launch(args, root, data, command, env, mode, route):
                         print(*lines, sep="\n")
                         files = list((data / "MLNAT0001-card").iterdir())
                         expected = ("NATIVE PASS card image" if args.card_images else
-                                    "NATIVE PASS GM_OPENING_MV GS_MOVIE_OPENING MvOpen first frame")
+                                    "NATIVE PASS GM_OPENING_MV GS_MOVIE_OPENING MvOpen tick 950")
                         if route == "corrupt":
                             expected = "NATIVE PASS corrupt warning"
+                        if args.movie_image:
+                            expected = "NATIVE PASS movie image"
                         if (status or not lines or lines[-1] != expected
                                 or (route in ("no", "error") and files)
                                 or (route in ("yes", "seed") and (
@@ -496,13 +500,22 @@ def launch(args, root, data, command, env, mode, route):
                                     len(set((data / "MLNAT0001-card" / "game.bin").read_bytes())) < 2))):
                             reason = "card route or file outcome"
                             break
-                        if not args.card_images:
+                        if not image_id:
                             return 0
                         image = data / f"card-{image_id}-0.rgba"
+                        if args.movie_image and image.is_file():
+                            save_scanout(args.vpk.with_name(f"opening-{args.movie_image}.png"), image.read_bytes())
                         reason = check_overlay(image)
                         if reason:
                             break
-                        save_scanout(args.vpk.with_name(f"card-{args.card_route}.png"), image.read_bytes())
+                        if args.movie_image == "video":
+                            pixels = image.read_bytes()
+                            if any(not any(pixels[i:i + 3]) for i in
+                                   (0, 959 * 4, 543 * 960 * 4, len(pixels) - 4)):
+                                reason = "empty opening backdrop corner"
+                                break
+                        if not args.movie_image:
+                            save_scanout(args.vpk.with_name(f"card-{args.card_route}.png"), image.read_bytes())
                         return 0
                     if args.match and args.interactive and len(lines) == 3 and lines[1].startswith("MATCH "):
                         print(lines.pop(1))
@@ -620,10 +633,13 @@ if __name__ == "__main__":
     parser.add_argument("--timeout", type=int)
     parser.add_argument("--card-route", choices=(*CARD_ROUTES[:5], "restart"), default="capture")
     parser.add_argument("--card-images", action="store_true", help="separate untimed Yes/No/error capture run")
+    parser.add_argument("--movie-image", choices=("video", "mark"), help="untimed opening capture")
     parser.add_argument("--cpu3", action="store_true", help="request CPU3 for the native PCM worker if available")
     args = parser.parse_args()
     args.boot_dependencies |= args.boot_dispatch
-    if args.cpu3 and (args.card_route == "capture" or args.card_images):
+    if args.movie_image and (args.card_route != "yes" or args.card_images):
+        parser.error("--movie-image requires --card-route yes without --card-images")
+    if args.cpu3 and (args.card_route == "capture" or args.card_images or args.movie_image):
         parser.error("--cpu3 requires a live or timed card route")
     if args.card_images and args.card_route not in ("yes", "no", "error"):
         parser.error("--card-images requires a scripted card route")

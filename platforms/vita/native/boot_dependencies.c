@@ -460,7 +460,7 @@ unsigned card_buttons;
 static int decision = -1, choice = -1;
 static unsigned since, visited, confirmations;
 static uint64_t route_first, route_last, route_max;
-static uint64_t movie_interval;
+static uint64_t movie_interval, movie_first, movie_max;
 static unsigned route_slow, route_peak;
 static uint64_t recent[30], slow_window;
 static unsigned window_end;
@@ -504,7 +504,12 @@ void test_save_time(int done)
 
 static void capture_choice(unsigned age)
 {
-    if (age < 32 || age > 38 || decision != route_capture || choice) return;
+    if (route_capture >= 20) {
+        static unsigned reads;
+        if (route_capture == 20 ? movie_packets < 130 : !mark_draws) return;
+        age = 32 + reads++;
+    } else if (decision != route_capture || choice) return;
+    if (age < 32 || age > 38) return;
     SceDisplayFrameBuf fb = { .size = sizeof(fb) };
     if (sceDisplayGetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME) < 0 ||
         !fb.base || fb.width != 960 || fb.height != 544 || fb.pitch != 960)
@@ -512,12 +517,12 @@ static void capture_choice(unsigned age)
     (void)*(volatile unsigned*)fb.base;
     if (age != 38) return;
     char path[64];
-    snprintf(path, sizeof(path), "ux0:data/card-%d-%d.rgba", decision, choice);
+    snprintf(path, sizeof(path), "ux0:data/card-%d-0.rgba", route_capture);
     FILE* out = fopen(path, "wb");
     if (!out || fwrite(fb.base, 960 * 544 * 4, 1, out) != 1 || fclose(out))
         fail("choice capture");
     AIReset();
-    report("NATIVE PASS card image");
+    report(route_capture >= 20 ? "NATIVE PASS movie image" : "NATIVE PASS card image");
     sceKernelExitProcess(0);
 }
 
@@ -546,8 +551,10 @@ void test_decision(int next, int selected)
 
 __attribute__((noreturn)) void test_opening(HSD_Archive* archive)
 {
-    if (HSD_SynthSFXGetPendingLoadCount() || movie_draws != 1 || !movie_interval)
+    if (HSD_SynthSFXGetPendingLoadCount() || movie_draws < 2 || !mark_draws ||
+        movie_packets != 476 || !movie_interval)
         fail("opening sound bank or movie draw");
+    notice_movie_close();
     if (!archive || !HSD_ArchiveGetPublicAddress(archive, "TtlMoji_Top_joint") ||
         !HSD_ArchiveGetPublicAddress(archive, "ScTitle_cam_int1_camera") ||
         !HSD_ArchiveGetPublicAddress(archive, "TitleMark_sobjdesc") ||
@@ -567,6 +574,21 @@ __attribute__((noreturn)) void test_opening(HSD_Archive* archive)
     AIReset();
     for (unsigned i = 0; i < event_count; ++i) report(route_events[i]);
     report(line);
+    snprintf(line, sizeof(line), "MOVIE packets=%u mark_draws=%u intervals=%u us=%llu max_us=%llu",
+             movie_packets, mark_draws, movie_draws - 1, (unsigned long long)(route_last - movie_first),
+             (unsigned long long)movie_max);
+    report(line);
+    snprintf(line, sizeof(line), "AUDIO blocks=%u nonzero=%u silence_max=%u gap_us=%u span_us=%llu tail_us=%llu",
+             movie_audio.blocks, movie_audio.nonzero, movie_audio.longest_silence, movie_audio.max_gap_us,
+             (unsigned long long)(movie_audio.last - movie_audio.first),
+             (unsigned long long)(movie_audio.last - movie_audio.last_nonzero));
+    report(line);
+    extern unsigned stream_wraps, stream_stops;
+    snprintf(line, sizeof(line), "STREAM wraps=%u stops=%u", stream_wraps, stream_stops);
+    report(line);
+    if (stream_stops || stream_wraps < 16 || movie_audio.nonzero < 1500 ||
+        movie_audio.longest_silence > 10 || movie_audio.last - movie_audio.first < 15000000)
+        fail("opening audio discontinuity");
     if (window_end) {
         snprintf(line, sizeof(line), "WINDOW intervals=30 us=%llu end_frame=%u",
                  (unsigned long long)slow_window, window_end);
@@ -591,7 +613,7 @@ __attribute__((noreturn)) void test_opening(HSD_Archive* archive)
     snprintf(line, sizeof(line), "PCM cpu3_requested=%d setter=%08x read=%08x mask=%08x",
              vita_cpu3, vita_pcm_set, vita_pcm_read, vita_pcm_mask);
     report(line);
-    report("NATIVE PASS GM_OPENING_MV GS_MOVIE_OPENING MvOpen first frame");
+    report("NATIVE PASS GM_OPENING_MV GS_MOVIE_OPENING MvOpen tick 950");
     sceKernelExitProcess(0);
     __builtin_unreachable();
 }
@@ -608,7 +630,10 @@ void test_presented(uint64_t now)
         } else {
             if (now <= route_last) fail("route presentation clock");
             uint64_t delta = now - route_last;
-            if (movie_draws == 1) movie_interval = delta;
+            if (movie_draws == 1) {
+                movie_interval = delta;
+                movie_first = now;
+            } else if (movie_draws > 1 && delta > movie_max) movie_max = delta;
             if (delta > route_max) {
                 route_max = delta;
                 route_peak = presents;
@@ -672,6 +697,9 @@ int test_card_update(void);
 
 void check_card_model(int frame)
 {
+#ifdef DIRECT_NOTICE
+    if (gm_GetCurrentGameMode() == GM_OPENING_MV) return;
+#endif
     HSD_GObj* object = HSD_GObjPLinkHead[HSD_GOBJ_PLINK_MEMCARD];
     HSD_JObj* root = NULL;
     HSD_CObj* camera = NULL;
@@ -788,7 +816,8 @@ int main(int argc, char** argv)
         card_route = fgetc(route);
         route_capture = fgetc(route);
         vita_cpu3 = fgetc(route) == 1;
-        if (route_capture != 0 && route_capture != 7 && route_capture != 8 && route_capture != 19)
+        if (route_capture != 0 && route_capture != 7 && route_capture != 8 &&
+            route_capture != 19 && route_capture != 20 && route_capture != 21)
             fail("card image route");
         if (card_route < 0 || card_route > 7 || fclose(route)) fail("card route");
     }

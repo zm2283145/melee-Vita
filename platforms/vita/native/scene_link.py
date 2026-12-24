@@ -58,7 +58,7 @@ def bound_dispatch(root, direct):
         if len(fields) != 5:
             raise ValueError(fields)
         if direct and fields[0] == "GS_MOVIE_OPENING":
-            return "    { GS_MOVIE_OPENING, .on_enter = %s }," % fields[2]
+            return "    { GS_MOVIE_OPENING, .on_frame = %s, .on_enter = %s }," % (fields[1], fields[2])
         if fields[0] == "GS_MEMCARD":
             if direct:
                 return match[0]
@@ -92,18 +92,25 @@ def bound_dispatch(root, direct):
         entry = gm / "gmopening.c"
         source = entry.read_text(encoding="utf-8")
         start = source.index("    gmTitle_801A1AC0();", source.index("void gm_Scene_Opening_OnEnter("))
-        stop = source.index("    gm_804D6724 = fn_801AA0E8;", start)
-        entry.write_text('#include "notice.h"\n' + source[:start] + "    HSD_Archive* title = " + source[start:stop].lstrip() + """
+        stop = source.index("\n}", start)
+        frame = source.index("    if (lbLang_IsSettingUS()", stop)
+        mark = source.index("    if (gm_804D67D4 == NULL", frame)
+        model = source.index("    if ((gm_804D67D8 == NULL)", mark)
+        entry.write_text('#include "notice.h"\nstatic HSD_Archive* opening_title;\n' +
+                         source[:start] + "    opening_title = " + source[start:stop].lstrip() + """
     HSD_SObj* sprite = temp_r3_3->hsd_obj;
     if (!sprite || sprite->gobj != temp_r3_3 || sprite->x34 != 640 ||
         sprite->x36 != 480 || sprite->x40 != 0x10)
         OSPanic(__FILE__, __LINE__, "opening sprite");
-    notice_begin();
-    lbMthp_8001F67C(temp_r3_3, 0);
-    notice_present();
-    extern void test_opening(HSD_Archive*) __attribute__((noreturn));
-    test_opening(title);
-""" + source[source.index("\n}", start):], encoding="utf-8")
+""" + source[stop:frame] + source[mark:model] + """
+    if (gm_804D67EC == 0x3B6) {
+        extern void test_opening(HSD_Archive*) __attribute__((noreturn));
+        test_opening(opening_title);
+    }
+    if (gmMainLib_8046B0F0.xC ||
+        (gm_GetButtonsTriggered(PAD_MAX_CONTROLLERS) & (HSD_PAD_START | HSD_PAD_A)))
+        OSPanic(__FILE__, __LINE__, "opening skip not linked");
+""" + source[source.index("\n}", frame):], encoding="utf-8")
         text = text.replace("    gm_801A4D34(scene->on_frame, info);", """    gm_801A4D34(scene->on_frame, info);
     extern int card_route;
     extern void test_scene(GameMode*, GameModeState*, GameScene*) __attribute__((noreturn));
@@ -257,13 +264,16 @@ def direct_notice(root, main):
         ("            GXGetViewportv(v);\n            fog->type", '            OSPanic(__FILE__, __LINE__, "missing fog descriptor");\n            fog->type'),
         ("            GXGetViewportv(v);\n            adj->width", '            OSPanic(__FILE__, __LINE__, "missing fog adjustment");\n            adj->width')])
     adapt(base / "hsd_3910.c", [
-        ("    HSD_LObj_803668EC(gobj->hsd_obj);", "\n}", '    OSPanic(__FILE__, __LINE__, "title light drawing not linked");'),
-        ("    HSD_FogSet(gobj->hsd_obj);", '    OSPanic(__FILE__, __LINE__, "title fog drawing not linked");')])
+        ("    HSD_LObj_803668EC(gobj->hsd_obj);", "\n}",
+         "    notice_lights(HSD_CObjGetCurrent(), gobj->hsd_obj);"),
+        ("    HSD_FogSet(gobj->hsd_obj);", "    notice_fog(HSD_CObjGetCurrent(), gobj->hsd_obj);")])
     adapt(base / "sobjlib.c", [
         ("    if (tlut != NULL) {\n        GXInitTlutObj(&sobj->x70_tlutobj", "    sobj->x0 = NULL;",
-         """    if (tlut || use_secondary || image->image_ptr || !image->width || !image->height)
-        OSPanic(__FILE__, __LINE__, "unsupported non-movie sprite");
+         """    if (tlut || use_secondary || (image->image_ptr && image->format != GX_TF_I4) ||
+        !image->width || !image->height)
+        OSPanic(__FILE__, __LINE__, "unsupported opening sprite");
 """),
+        ("    HSD_SObjLib_803A4A68(sobj);", "    notice_mark(sobj);"),
         ("GXGetTexObjWidth(&sobj->x50_texobj)", "image->width"),
         ("GXGetTexObjHeight(&sobj->x50_texobj)", "image->height"),
         ("    Mtx viewmtx;\n\n    if (HSD_CObjSetCurrent(GET_COBJ(gobj))) {", "        HSD_GObj_80390ED0(gobj, 1);",
@@ -271,6 +281,15 @@ def direct_notice(root, main):
         ("    HSD_StateInvalidate(-1);\n    HSD_StateSetZMode(1, 3, 1);\n}\n\nvoid HSD_SObjLib_803A55DC",
          "}\n\nvoid HSD_SObjLib_803A55DC")])
     adapt(root / "src/melee/lb/lbmthp.c", [
+        ("        fn_8001F06C(lbMthp_GetDecoder(streamPlayer));",
+         """        notice_movie_next(frame);
+        streamPlayer->unk_78 = frame;"""),
+        ("    intr = OSDisableInterrupts();\n    MoviePlayer.unk_90",
+         """    static bool started;
+    if (started) fn_8001F2A4(NULL, NULL);
+    started = true;
+    intr = OSDisableInterrupts();
+    MoviePlayer.unk_90"""),
         ("    THPInit();\n    data->file_entrynum", "    data->file_entrynum"),
         ("    lbFile_800161C4(data->file_entrynum, 0, (uintptr_t) data, 0x40, 0x21, 1);",
          "    notice_movie_load(data->file_entrynum, data);"),
@@ -506,6 +525,13 @@ static inline long DVDGetDriveStatus(void) { return vita_dvd_pending() ? 1 : 0; 
             upload, "    vita_ax_bind(&task);"), encoding="utf-8")
         voices = ax_dir / "AXVPB.c"
         text = voices.read_text(encoding="utf-8")
+        if direct:
+            # Synchronous Vita reads can finish the first HPS block before the
+            # next mixer tick. Its address edits must not mask the full header.
+            text = text.replace("    if (sync & (AX_SYNC_FLAG_COPYLOOP | AX_SYNC_FLAG_COPYLOOPADDR |",
+                                "    if (!(sync & AX_SYNC_FLAG_COPYADDR) && (sync & (AX_SYNC_FLAG_COPYLOOP | AX_SYNC_FLAG_COPYLOOPADDR |")
+            text = text.replace("AX_SYNC_FLAG_COPYENDADDR | AX_SYNC_FLAG_COPYCURADDR))\n    {",
+                                "AX_SYNC_FLAG_COPYENDADDR | AX_SYNC_FLAG_COPYCURADDR)))\n    {")
         # The two packed gain/predictor writes in AXSetVoiceAddr target big-endian u16 pairs.
         for word in ("0x08000000", "0x01000000"):
             if text.count(f"*(dst) = {word};") != 1:
@@ -558,7 +584,10 @@ static inline long DVDGetDriveStatus(void) { return vita_dvd_pending() ? 1 : 0; 
                                 "        vita_hps_header(entry);\n        node->voice_count = entry[3];")
             for callback in ("HSD_SynthPStreamFirstHakoHeaderCallback", "HSD_SynthPStreamHakoHeaderCallback"):
                 start = text.index("    HSD_DevComRequest(", text.index("void " + callback + "("))
-                text = text[:start] + "    vita_hps_block(&pstHakoHeader[HSD_Synth_804D7768]);\n" + text[start:]
+                text = text[:start] + """    vita_hps_block(&pstHakoHeader[HSD_Synth_804D7768]);
+    vita_stream_packet(HSD_Synth_804D7780, HSD_Synth_804D7768,
+                       pstHakoHeader[HSD_Synth_804D7768].x0, pstHakoHeader[HSD_Synth_804D7768].x4);
+""" + text[start:]
         text = text.replace("        HSD_ASSERTREPORT(0xCD,", """        vita_ssm_header(hsd_SynthSFXLoadBuf, hsd_SynthSFXBankHead[bankID + 1] - hsd_SynthSFXBank[bankID]);
         HSD_ASSERTREPORT(0xCD,""")
         text = text.replace("        bankID = HSD_Synth_804C2A60[0].bankID;", """        vita_ssm_records(HSD_Synth_804D7734, hsd_SynthSFXLoadBuf);

@@ -1,5 +1,6 @@
 #pragma once
 #include <dolphin.h>
+void vita_stream_packet(u32 base, u32 index, u32 bytes, u32 end);
 
 // Convert metadata only. The encoded ADPCM samples stay in disc byte order.
 static inline void vita_hps_pairs(u16* fields, unsigned count)

@@ -33,6 +33,33 @@ static s16 packet[PortSamples * 2];
 static unsigned filled;
 #ifdef DIRECT_NOTICE
 unsigned bank_pairs;
+unsigned stream_wraps, stream_stops;
+static u32 stream_base;
+static struct { u32 stride, end; } stream_blocks[3];
+
+void vita_stream_packet(u32 base, u32 index, u32 bytes, u32 end)
+{
+    if (index >= 3 || base > ARGetSize() - 0x30000 || end >= bytes)
+        OSPanic(__FILE__, __LINE__, "stereo HPS packet bounds");
+    stream_base = base * 2;
+    stream_blocks[index].stride = bytes;
+    stream_blocks[index].end = end;
+}
+
+static int stream_address(u32 pos)
+{
+    return stream_base && pos - stream_base < 0x60000;
+}
+
+static u32 stream_end(u32 pos)
+{
+    u32 index = (pos - stream_base) >> 17;
+    u32 start = stream_base + (index << 17);
+    u32 stride = stream_blocks[index].stride;
+    if (!stride || pos - start >= 2 * stride)
+        OSPanic(__FILE__, __LINE__, "HPS channel bounds");
+    return start + (pos - start >= stride ? stride : 0) + stream_blocks[index].end;
+}
 #endif
 
 static u32 pair(u16 hi, u16 lo) { return ((u32) hi << 16) | lo; }
@@ -42,15 +69,15 @@ static s16 clip(int value)
     return value < -32768 ? -32768 : value > 32767 ? 32767 : value;
 }
 
-static s16 bank_sample(AXPB* pb, const u8* data, u32* pos, u32 end, u32 loop)
+static s16 bank_sample(AXPB* pb, const u8* data, u32* pos, u32* end, u32 loop)
 {
     AXPBADPCM* decoder = &pb->adpcm;
     if (!(*pos & 15)) {
         decoder->pred_scale = data[*pos >> 1];
         *pos += 2;
     }
-    if (*pos > end || (*pos & 15) < 2 || decoder->pred_scale >= 128)
-        OSPanic(__FILE__, __LINE__, "invalid bank frame %x/%x scale=%x", *pos, end, decoder->pred_scale);
+    if (*pos > *end || (*pos & 15) < 2 || decoder->pred_scale >= 128)
+        OSPanic(__FILE__, __LINE__, "invalid bank frame %x/%x scale=%x", *pos, *end, decoder->pred_scale);
     unsigned predictor = decoder->pred_scale >> 4;
     int scale = 1 << (decoder->pred_scale & 15);
     u8 byte = data[*pos >> 1];
@@ -62,7 +89,16 @@ static s16 bank_sample(AXPB* pb, const u8* data, u32* pos, u32 end, u32 loop)
     s16 sample = clip(value >> 11);
     decoder->yn2 = decoder->yn1;
     decoder->yn1 = sample;
-    if ((*pos)++ == end) {
+    if ((*pos)++ == *end) {
+#ifdef DIRECT_NOTICE
+        if (stream_address(*end)) {
+            ++stream_wraps;
+            stream_stops += !pb->addr.loopFlag;
+            // A 5 ms mix block can straddle a ring transition before the
+            // original master clock has updated the voice's end address.
+            if (pb->addr.loopFlag && stream_address(loop)) *end = stream_end(loop);
+        }
+#endif
         *pos = loop;
         if (!pb->addr.loopFlag) {
             pb->state = 0;
@@ -93,6 +129,9 @@ static void mix(AXPB* pb, s32* stereo, long* aux[2])
     u32 end = pair(a->endAddressHi, a->endAddressLo);
     u32 loop = pair(a->loopAddressHi, a->loopAddressLo);
     u32 ratio = pair(pb->src.ratioHi, pb->src.ratioLo);
+#ifdef DIRECT_NOTICE
+    if (bank && stream_address(pos)) end = stream_end(pos);
+#endif
     if (pos > end || end >= (bank ? ARGetSize() * 2 : ARGetSize() / 2) ||
         (a->loopFlag && (bank ? loop >= ARGetSize() * 2 : loop > end)) ||
         (bank && (!ratio || ratio > 0x40000)))
@@ -110,7 +149,7 @@ static void mix(AXPB* pb, s32* stereo, long* aux[2])
             u16* history = pb->src.last_samples;
             while (phase >= 65536 && pb->state) {
                 history[0] = history[1];
-                history[1] = bank_sample(pb, data, &pos, end, loop);
+                history[1] = bank_sample(pb, data, &pos, &end, loop);
                 phase -= 65536;
             }
             pb->src.currentAddressFrac = phase;

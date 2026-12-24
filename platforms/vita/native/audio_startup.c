@@ -7,7 +7,12 @@
 #include <psp2/kernel/sysmem.h>
 #ifdef VITA_MIXER
 #include <psp2/kernel/cpu.h>
+#include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
+#ifdef DIRECT_NOTICE
+#include "notice.h"
+struct MovieAudio movie_audio;
+#endif
 #endif
 #include <string.h>
 
@@ -144,7 +149,7 @@ enum { QueueSize = 4 };
 static struct {
     SceUID thread, free, ready;
     unsigned write, queued;
-    struct { s16 pcm[VitaPacket * 2]; int stop; } slots[QueueSize];
+    struct { s16 pcm[VitaPacket * 2]; int stop, movie; } slots[QueueSize];
 } output;
 
 int vita_audio_full(void)
@@ -158,9 +163,27 @@ static int output_thread(SceSize size, void* args)
         if (sceKernelWaitSema(output.ready, 1, NULL) < 0)
             OSPanic(__FILE__, __LINE__, "audio queue wait");
         if (output.slots[i].stop) return 0;
-        if (sceAudioOutOutput(dsp, output.slots[i].pcm) < 0 ||
-            sceKernelSignalSema(output.free, 1) < 0)
+        if (sceAudioOutOutput(dsp, output.slots[i].pcm) < 0)
             OSPanic(__FILE__, __LINE__, "Vita PCM output");
+#ifdef DIRECT_NOTICE
+        if (output.slots[i].movie) {
+            struct MovieAudio* a = &movie_audio;
+            u64 now = sceKernelGetProcessTimeWide();
+            if (!a->blocks) a->first = now;
+            else if (now - a->last > a->max_gap_us) a->max_gap_us = now - a->last;
+            ++a->blocks;
+            a->last = now;
+            unsigned j = 0;
+            while (j < VitaPacket * 2 && !output.slots[i].pcm[j]) ++j;
+            if (j < VitaPacket * 2) {
+                ++a->nonzero;
+                a->last_nonzero = now;
+                a->silent = 0;
+            } else if (++a->silent > a->longest_silence) a->longest_silence = a->silent;
+        }
+#endif
+        if (sceKernelSignalSema(output.free, 1) < 0)
+            OSPanic(__FILE__, __LINE__, "audio queue release");
         __atomic_sub_fetch(&output.queued, 1, __ATOMIC_RELEASE);
     }
 
@@ -199,6 +222,9 @@ static void enqueue(const s16* samples)
     unsigned i = output.write;
     output.slots[i].stop = !samples;
     if (samples) {
+#ifdef DIRECT_NOTICE
+        output.slots[i].movie = movie_draws != 0;
+#endif
         memcpy(output.slots[i].pcm, samples, sizeof(output.slots[i].pcm));
         __atomic_add_fetch(&output.queued, 1, __ATOMIC_RELEASE);
     }

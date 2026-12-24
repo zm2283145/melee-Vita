@@ -13,6 +13,7 @@
 #include <sysdolphin/baselib/jobj.h>
 #include <sysdolphin/baselib/pobj.h>
 #include <sysdolphin/baselib/tobj.h>
+#include <sysdolphin/baselib/sobjlib.h>
 
 // Convert metadata and pointer slots before HSD relocates them.
 void vita_prepare_archive(u32* words, size_t size)
@@ -355,6 +356,20 @@ static void title_scene(HSD_Archive* archive, HSD_CameraDescPerspective* camera)
     if (archive->header.file_size != 276257 || archive->header.data_size != 0x41660)
         OSPanic(__FILE__, __LINE__, "unexpected title revision");
     perspective(archive, camera);
+#ifdef DIRECT_NOTICE
+    HSD_SObjDesc* mark = HSD_ArchiveGetPublicAddress(archive, "TitleMark_sobjdesc");
+    require_range(archive, mark, sizeof(*mark));
+    HSD_ImageDesc* image = mark->image;
+    require_range(archive, image, sizeof(*image));
+    image->width = __builtin_bswap16(image->width);
+    image->height = __builtin_bswap16(image->height);
+    swap_words(&image->format, 4);
+    if (mark->tlut || image->format != GX_TF_I4 || image->mipmap ||
+        image->width != 192 || image->height != 128)
+        OSPanic(__FILE__, __LINE__, "unexpected opening mark");
+    require_range(archive, image->image_ptr, image->width * image->height / 2);
+    notice_mark_load(image);
+#endif
     HSD_FogDesc* fog = HSD_ArchiveGetPublicAddress(archive, "ScTitle_fog");
     require_range(archive, fog, sizeof(*fog));
     swap_words(&fog->type, 1);

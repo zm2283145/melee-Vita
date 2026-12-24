@@ -311,6 +311,9 @@ def check_overlay(path):
 
 def stage_boot_disc(iso, data):
     for name, size, digest in (
+        ("LbRb.dat", 1045, "b4d2241deb42f29ffda94dc421641cd58afe290dc49740fcaf5cd7d4c4ce7936"),
+        ("NtMsgWin.dat", 11887, "591b35bad75b7b852a4a4bb4187a8476f0538b8f13ed3431d5b3493cad535cdd"),
+        ("SdMsgBox.usd", 2876, "d0932b41a12b73197d0333f1c1fc3f6134469ef7439221fac68d8943b561cf04"),
         ("LbMcGame.usd", 20158, "8d4607f6c1eaa7161572bd9d8692526a14f5b93bc4aa728b5e92063c582abfcc"),
         ("NtMemAc.usd", 4159, "b6497007b31440bb69152fabea66694e5f8c0c5e0656fc82c10eeabb2984bb9c"),
         ("MnMaAll.usd", 2155311, "6f0e758044170a5110d0602a1a6ff1d1f6599606e02d36fb7732c78800dcdb26"),
@@ -399,7 +402,7 @@ def run(args, root):
     if args.jab:
         target = "jab"
     if args.boot_dependencies:
-        target = "boot-dependencies"
+        target = "boot-dispatch" if args.boot_dispatch else "boot-dependencies"
     deadline = time.monotonic() + args.timeout
     with subprocess.Popen(command, cwd=root, env=env) as process:
         try:
@@ -413,7 +416,9 @@ def run(args, root):
                     if args.match and args.interactive and len(lines) == 3 and lines[1].startswith("MATCH "):
                         print(lines.pop(1))
                     expected = ["NATIVE START"]
-                    if args.boot_dependencies:
+                    if args.boot_dispatch:
+                        expected.append("NATIVE GM 25 initializers GM_BOOT bootOnLoad GS_MEMCARD OnEnter GObj SIS camera")
+                    elif args.boot_dependencies:
                         timing = re.fullmatch(r"NATIVE AX PCM16 reverb delay 80 callbacks in (\d+) us",
                                               lines[1] if len(lines) > 1 else "")
                         if not timing or not 300000 <= int(timing[1]) <= 800000:
@@ -428,6 +433,9 @@ def run(args, root):
                             if not (data / "MLNAT0001-card").is_dir() or (data / "melee").exists():
                                 reason = "card isolation"
                                 break
+                            if args.boot_dispatch:
+                                print("NATIVE PASS boot-dispatch:", expected[-1], "before frame loop")
+                                return 0
                             print("NATIVE PASS boot-dependencies: HSD components, XFB copy and swap, "
                                   "ARAM transfers, three banks, 96 AX driver entries, AX stereo output, "
                                   "pad queue, card roundtrip, GM defaults, SIS heap, 5 SSM payloads, "
@@ -479,6 +487,7 @@ if __name__ == "__main__":
     parser.add_argument("vpk", type=Path)
     parser.add_argument("--iso", type=Path, help="GALE01 Rev 2 ISO")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--boot-dispatch", action="store_true", help="test connected cold boot dispatch")
     modes.add_argument("--boot-dependencies", action="store_true",
                        help="test original boot callback and HSD archives, not a playable boot")
     modes.add_argument("--textured", action="store_true", help="map Battlefield materials")
@@ -495,8 +504,9 @@ if __name__ == "__main__":
                         help="show guest FPS and frame time for 1-255 seconds (default 30)")
     parser.add_argument("--timeout", type=int)
     args = parser.parse_args()
+    args.boot_dependencies |= args.boot_dispatch
     if args.boot_dependencies and (not args.iso or args.interactive is not None or args.replay):
-        parser.error("--boot-dependencies requires --iso and is not interactive")
+        parser.error("boot tests require --iso and are not interactive")
     args.giga_walk |= args.jab or args.match
     if args.interactive is not None and not 1 <= args.interactive <= 255:
         parser.error("--interactive requires 1-255 seconds")

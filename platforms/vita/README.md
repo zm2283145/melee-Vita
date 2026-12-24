@@ -12,8 +12,27 @@ compile working-tree edits or use the hybrid game units.
 ```powershell
 .\platforms\vita\build-native.ps1 -Decomp D:\Claude\melee -BootDependencies
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\boot\native.vpk --boot-dependencies --iso D:\Claude\Vita3K\GALE01.iso --timeout 45
+.\platforms\vita\build-native.ps1 -Decomp D:\Claude\melee -BootDispatch
+python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\dispatch\native.vpk --boot-dispatch --iso D:\Claude\Vita3K\GALE01.iso --timeout 45
 .\platforms\vita\build-native.ps1 -Decomp D:\Claude\melee -SceneLink
 ```
+
+`-BootDispatch` runs a separate cold launch through `gm_801A4510`. The
+bounded build keeps all mode and scene IDs in `gmscdata.c` order, all 25
+mode initializer calls, the original boot state table and the memory-card
+entry callback. It omits registry fields that are not read before the stop,
+including unrelated modes' state tables and scene frame/exit callbacks.
+Unexpected routes, stage/fighter/effect preloads and drawing fail the test.
+The full `-SceneLink` build does not apply these test restrictions.
+
+The original dispatcher selects `GM_BOOT` on the NTSC interlaced VI path.
+The progressive preference is process-local. The guest checks mode defaults,
+the opening-movie destination from `bootOnLoad`, GObj initialization, and
+the result of `gm_Scene_MemCard_OnEnter`. It verifies the card icon and scene
+roots, message SIS slot 3 and the `NtMsgWin.dat` camera on the original
+message-window object. It stops **before `gm_801A4D34`**, not after a
+rendered frame. `lbCardGame_InitScene` still needs the card model and
+animation descriptors converted for ARM. No card prompt or menu is drawn.
 
 `-BootDependencies` is a bounded startup test, not a playable build. It runs
 the beginning of `gmmain.c` in source order through `HSD_InitComponent`,
@@ -103,22 +122,21 @@ surround, and additional voice modes are unsupported. The bounded guest
 rejects chorus and high reverb explicitly; their original references remain
 unresolved in the full graph. The guest stops DMA and releases the ports.
 
-The runner verifies five Rev 2 archive hashes and copies the ISO to a fresh
-Vita3K profile (allow 1.5 GB of temporary space). The guest uses the original
-DVD filesystem lookup. No game files go in the VPK. After the startup check,
-the test invokes `bootOnLoad` separately and resolves 87 public symbols via
-the original LB/HSD archive code. Only metadata and pointer slots are endian
-converted, not the typed UI payloads. This does **not** enter `GM_BOOT`, run
-`GS_MEMCARD` or draw a menu.
+Both boot tests verify eight Rev 2 archive hashes and copy the ISO to a fresh
+Vita3K profile (allow 1.5 GB of temporary space). No game files go in the VPK.
+The LB loader converts archive metadata and pointer slots before HSD relocation,
+then converts the static perspective cameras in `NtMemAc` and `NtMsgWin`.
+The message table has a one-past-end pointer in its first slot; the loader
+accepts that slot only and does not read it as glyph data. `-BootDependencies`
+still invokes `bootOnLoad` in isolation and checks 87 roots across five archives.
 
 `-SceneLink` starts at the complete original `main` and **currently fails the
 executable link**. `build-vita\native\scenes` contains the partial ARM object,
 `compile.log`, the pre-SDK `unresolved.txt`, the SDK `link.log` and distinct
 undefined references in `missing.txt`. The partial object includes the mode
 registry, scene dispatch, Player, HSD scheduling, menus and results.
-`gm_801A4510` runs the registered mode initializers before it selects the
-boot or progressive-scan path. `VIGetDTVStatus`, `OSGetProgressiveMode`,
-GX viewport operations and the DOL-backed SIS font atlas remain unresolved.
+GX viewport operations, debug drawing and the DOL-backed SIS font atlas
+remain unresolved in that build.
 The game uses 32-bit enums; VitaSDK reports a different enum ABI in its
 libraries. Do not assume cross-library structure compatibility.
 

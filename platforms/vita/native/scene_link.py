@@ -10,7 +10,112 @@ import tarfile
 import tempfile
 
 
-def build(repo, sdk, revision, output, test):
+def scalar_math(root):
+    mtx = root / "libs/dolphin/src/dolphin/mtx"
+    parts = ["#include <dolphin.h>\n#include <math.h>\n#include <dolphin/mtx.h>"]
+    for unit, names in (
+            ("mtx", "Identity Copy Concat RotAxisRad Scale Quat LookAt"),
+            ("mtxvec", "MultVec MultVecSR"),
+            ("vec", "Add Subtract Scale Normalize SquareMag Mag DotProduct CrossProduct")):
+        source = (mtx / (unit + ".c")).read_text(encoding="utf-8")
+        for name in names.split():
+            symbol = ("C_VEC" if unit == "vec" else "C_MTX") + name
+            body = re.search(rf"^(?:void|f32) {symbol}\(.*?^}}", source, re.M | re.S)
+            if not body:
+                raise ValueError(symbol)
+            parts.append(body[0])
+            if name != "LookAt":
+                parts.append(f'extern __typeof__({symbol}) PS{symbol[2:]} __attribute__((alias("{symbol}")));')
+    parts.append("""
+void PSMTXTrans(Mtx m, f32 x, f32 y, f32 z)
+{
+    PSMTXIdentity(m);
+    m[0][3] = x;
+    m[1][3] = y;
+    m[2][3] = z;
+}
+""")
+    (root / "scalar_math.c").write_text("\n".join(parts), encoding="utf-8")
+
+
+def bound_dispatch(root):
+    gm = root / "src/melee/gm"
+    # Only the test ELF slices off references beyond its stopping point.
+    # Keep every kind in order, every initializer and the entire boot row.
+    registry = gm / "gmscdata.c"
+    text = registry.read_text(encoding="utf-8")
+    start = text.index("static GameMode modes[]")
+    rows = re.compile(r"    \{\n((?:        \w+,\n)+)    \},")
+
+    def project(match):
+        fields = re.findall(r"(\w+),", match[1])
+        if len(fields) == 6:
+            if fields[1] == "GM_BOOT":
+                return match[0]
+            return "    { %s, %s, .on_init = %s }," % (fields[0], fields[1], fields[4])
+        if len(fields) != 5:
+            raise ValueError(fields)
+        if fields[0] == "GS_MEMCARD":
+            return "    { GS_MEMCARD, .on_enter = %s }," % fields[2]
+        return "    { %s }," % fields[0]
+
+    scenes, ns = rows.subn(project, text[:start])
+    modes, nm = rows.subn(project, text[start:])
+    if (nm != 46 or ns != 45 or "gm_Mode_Boot_States" not in modes or
+            "gm_Scene_MemCard_OnEnter" not in scenes):
+        raise ValueError(f"unexpected registry layout: {nm} modes, {ns} scenes")
+    registry.write_text(scenes + modes, encoding="utf-8")
+    dispatch = gm / "gm_1A3F.c"
+    text = dispatch.read_text(encoding="utf-8")
+    start = text.index("    gm_801A4D34(scene->on_frame, info);")
+    end = text.index("\n}", start)
+    text = text[:start] + """
+    extern void test_scene(GameMode*, GameModeState*, GameScene*) __attribute__((noreturn));
+    test_scene(mode, state, scene);
+""" + text[end:]
+    text = text.replace("    mode = findMode(mode_kind);", """
+    if (mode_kind != GM_BOOT) OSPanic(__FILE__, __LINE__, "unexpected cold boot mode");
+    mode = findMode(mode_kind);""")
+    text = text.replace("            modes[i].on_init();", """            modes[i].on_init();
+            extern unsigned test_init_count;
+            ++test_init_count;""")
+    dispatch.write_text(text, encoding="utf-8")
+    with (gm / "gmscmemcard.c").open("a", encoding="utf-8") as unit:
+        unit.write("""
+int test_card_enter(void)
+{
+    return !enter_data.unk0.chan && enter_data.decision == tickDecision_0 &&
+           enter_data.unk8.mode_id == GM_OPENING_MV && !gm_804D6870 && gm_804D6872 == 6;
+}
+""")
+    with (root / "src/melee/lb/lbcardgame.c").open("a", encoding="utf-8") as unit:
+        unit.write("""
+int test_card_archives(void)
+{
+    return state.enable && state.icon_data && state.scene_data && state.jobj_translate_idx == 0;
+}
+""")
+    dvd = root / "src/melee/lb/lbdvd.c"
+    text = dvd.read_text(encoding="utf-8")
+    for name in ("Stage_802251B4", "Player_80031CB0", "Player_80031D2C",
+                 "efAsync_OnLoad", "grDatFiles_801C5FC0"):
+        text, n = re.subn(rf"\b{name}\([^;]*\);",
+                          f'OSPanic(__FILE__, __LINE__, "unexpected cold preload: {name}");', text)
+        if not n:
+            raise ValueError(name)
+    dvd.write_text(text, encoding="utf-8")
+    # Registration is live. No render pass may run inside this pre-frame guest.
+    for unit, call in (("melee/if/textdraw.c", "HSD_FogSet(NULL);"),
+                       ("sysdolphin/baselib/hsd_3910.c", "if (HSD_CObjSetCurrent(gobj->hsd_obj))")):
+        path = root / "src" / unit
+        text = path.read_text(encoding="utf-8")
+        if text.count(call) != 1:
+            raise ValueError(call)
+        path.write_text(text.replace(call, 'OSPanic(__FILE__, __LINE__, "unexpected draw during setup");\n        ' + call),
+                        encoding="utf-8")
+
+
+def build(repo, sdk, revision, output, test, dispatch=False):
     output.mkdir(parents=True, exist_ok=True)
     graph = output / "scenes.o"
     unresolved = output / "unresolved.txt"
@@ -32,11 +137,13 @@ def build(repo, sdk, revision, output, test):
                         "libs/dolphin/src/dolphin/ar",
                         "libs/dolphin/src/dolphin/ax",
                         "libs/dolphin/src/dolphin/axfx",
+                        "libs/dolphin/src/dolphin/mtx",
                         "libs/dolphin/src/dolphin/gx/GXFrameBuf.c",
                         "libs/dolphin/src/dolphin/gx/GXFifo.c",
                         "libs/dolphin/src/dolphin/gx/GXLight.c",
                         "libs/dolphin/src/dolphin/gx/GXAttr.c",
                         "libs/dolphin/src/dolphin/gx/GXMisc.c",
+                        "libs/dolphin/src/dolphin/gx/GXTexture.c",
                         "libs/dolphin/src/dolphin/gx/__gx.h",
                         "libs/dolphin/src/dolphin/vi/vi.c",
                         "libs/dolphin/src/dolphin/dvd",
@@ -120,11 +227,25 @@ static inline long DVDGetDriveStatus(void) { return vita_dvd_pending() ? 1 : 0; 
                            (attr, "GXClearVtxDesc"), (misc, "GXSetMisc")):
             start = unit.index(f"void {name}(")
             scalar.append(unit[start:unit.index("\n}", start) + 2])
+        texture = (gx / "GXTexture.c").read_text(encoding="utf-8")
+        scalar.append(texture[texture.index("static void __GXGetTexTileShift("):
+                              texture.index("void __GetImageTileCount(")].replace(
+                                  "__cntlzw(", "__builtin_clz("))
         (root / "gx_scalar.inc").write_text("\n".join(scalar), encoding="utf-8")
         native = Path(__file__).resolve().parent
+        scalar_math(root)
+        archive = root / "src/melee/lb/lbarchive.c"
+        text = archive.read_text(encoding="utf-8")
+        archive.write_text(text.replace("    if (HSD_ArchiveParse(archive, data, length)",
+            "    extern void vita_prepare_archive(u32*, size_t);\n"
+            "    vita_prepare_archive(data, length);\n"
+            "    if (HSD_ArchiveParse(archive, data, length)").replace(
+            "    while (true) {\n        symbol = HSD_ArchiveGetExtern",
+            "    extern void vita_notice_camera(HSD_Archive*);\n    vita_notice_camera(archive);\n"
+            "    while (true) {\n        symbol = HSD_ArchiveGetExtern"), encoding="utf-8")
         for name in ("startup.c", "crash.c", "gx_startup.c", "display_copy.c", "display_copy.h",
                      "audio_startup.c", "audio_startup.h", "ax_native.c", "reverb_std.h",
-                     "toy_storage.h", "sound_data.h", "card_storage.c"):
+                     "toy_storage.h", "sound_data.h", "card_storage.c", "archive_data.c"):
             shutil.copyfile(native / name, root / name)
         toy = root / "src/melee/ty/toy.c"
         text = toy.read_text(encoding="utf-8")
@@ -232,6 +353,9 @@ static inline long DVDGetDriveStatus(void) { return vita_dvd_pending() ? 1 : 0; 
         if main.count("int main(void)") != 1:
             raise ValueError("unexpected original entry")
         if test:
+            if dispatch:
+                bound_dispatch(root)
+                flags.append("-DTEST_DISPATCH")
             # Keep the ELF within the Windows vita-elf-create converter's limits.
             flags.append("-flto")
             prefix, boundary, _ = main.partition("    gm_801A4510();")
@@ -242,7 +366,8 @@ static inline long DVDGetDriveStatus(void) { return vita_dvd_pending() ? 1 : 0; 
             end = prefix.index("    db_InitScreenshot();", start)
             prefix = prefix[:start] + ')\n        OSPanic(__FILE__, __LINE__, "EXI debugger requested");\n\n' + prefix[end:]
             (root / "src/melee/gm/startup.inc").write_text(
-                prefix.replace("int main(void)", "static void startup(void)") + "}\n", encoding="utf-8")
+                prefix.replace("int main(void)", "static void startup(void)") +
+                (boundary if dispatch else "") + "\n}\n", encoding="utf-8")
             source = driver.read_text(encoding="utf-8")
             # Only the bounded guest excludes the unported PowerPC effects.
             start = source.index("int AXDriverSetupAux(")
@@ -328,13 +453,25 @@ int test_group(int bank, int entry, int first, int count, int bytes)
                 "libs/dolphin/src/dolphin/os/OSAlloc.c")]
             sources.extend(Path("src/sysdolphin/baselib") / f"{name}.c" for name in (
                 "aobj", "axdriver", "card", "controller", "crypt", "devcom", "displayfunc", "fobj", "id",
-                "list", "lobj", "memory", "mtx", "rumble", "sislib",
+                "class", "list", "lobj", "memory", "mtx", "rumble", "sislib",
                 "pobj", "random", "robj", "shadow", "tev"))
             sources.extend(Path("src/melee/lb") / f"{name}.c" for name in (
                 "lb_0195", "lbarq", "lbcardgame", "lbcardnew", "lbdvd", "lbheap", "lbmemory", "lbsnap",
-                "lbtime", "lbmthp", "lblanguage", "lb_00B0", "lb_0192"))
+                "lbtime", "lbmthp", "lblanguage", "lb_00B0", "lb_0192", "lbfile"))
             sources.extend(map(Path, ("src/melee/gm/gm_1601.c", "src/melee/gm/gmvs.c",
                                       "src/melee/mn/mnname.c", "src/melee/mn/mnnamenew.c")))
+            if dispatch:
+                sources.extend(Path("src/melee/gm") / f"{name}.c" for name in (
+                    "gm_16F1", "gm_1884", "gmscdata", "gmscene", "gm_1A36", "gmvsmelee", "gm_1ADD",
+                    "gmscmemcard", "gmclassic", "gmadventure", "gmallstar", "gmcameramode",
+                    "gmevent", "gmfixedcamera", "gmgiant", "gmhomerun", "gminvisible",
+                    "gmlightning", "gmmultiman", "gmsinglebutton", "gmslomo", "gmstamina",
+                    "gmsupersudden", "gmtiny", "gmtrainingmode"))
+                sources.extend(map(Path, ("src/sysdolphin/baselib/hsd_3A76.c", "src/melee/lb/lb_013B.c")))
+                sources.extend(Path("src/sysdolphin/baselib") / f"{name}.c" for name in (
+                    "gobj", "gobjinit", "gobjproc", "gobjgxlink", "gobjobject", "gobjplink",
+                    "gobjuserdata", "hsd_3910", "hsd_3924", "sobjlib", "cobj", "wobj", "fog",
+                    "jobj", "dobj", "mobj", "tobj", "object", "bytecode", "util", "hash", "spline"))
         else:
             entry.write_text(main.replace("int main(void)", "static int game_main(void)") + """
 void vita_launch(int argc, char** argv);
@@ -344,8 +481,13 @@ int main(int argc, char** argv)
     return game_main();
 }
 """, encoding="utf-8")
-        sources.extend(map(Path, ("src/melee/db/dbitem.c", "src/melee/db/dbscreenshot.c")))
-        sources.extend((toy.relative_to(root), Path("calendar.c"), Path("card_storage.c")))
+        if not test or dispatch:
+            sources.extend(Path("src/melee/if") / f"{name}.c" for name in (
+                "if_2FF2", "textdraw", "textlib_1"))
+        sources.extend(map(Path, ("src/melee/db/dbitem.c", "src/melee/db/dbscreenshot.c",
+                                  "scalar_math.c", "libs/dolphin/src/dolphin/mtx/mtx44.c")))
+        sources.extend((toy.relative_to(root), Path("src/melee/ty/tydisplay.c"),
+                        Path("calendar.c"), Path("card_storage.c"), Path("archive_data.c")))
         sources.extend(sorted(path.relative_to(root) for path in ax_dir.glob("AX*.c")))
         sources.extend((fx / name).relative_to(root) for name in ("axfx.c", "delay.c", "reverb_std.c"))
         sources.extend(map(Path, ("startup.c", "crash.c", "gx_startup.c", "display_copy.c", "ax_native.c",
@@ -406,6 +548,7 @@ if __name__ == "__main__":
     parser.add_argument("revision")
     parser.add_argument("output", type=Path)
     parser.add_argument("--boot-dependencies", action="store_true")
+    parser.add_argument("--boot-dispatch", action="store_true")
     args = parser.parse_args()
     build(args.repo.resolve(), args.sdk.resolve(), args.revision, args.output.resolve(),
-          args.boot_dependencies)
+          args.boot_dependencies or args.boot_dispatch, args.boot_dispatch)

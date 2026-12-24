@@ -52,32 +52,6 @@ _Static_assert(sizeof(GameModeState) == 0x18, "state ABI");
 _Static_assert(sizeof(struct gmMainLib_8046B0F0_t) == 0x18, "GM ABI");
 _Static_assert(sizeof(HSD_Archive) == 0x44, "archive ABI");
 
-// Convert only archive metadata and pointer slots. Typed payloads remain BE.
-static void prepare_archive(u32* words, size_t size)
-{
-    for (unsigned i = 0; i < 5; ++i) words[i] = __builtin_bswap32(words[i]);
-    u32 bytes = words[1], reloc = words[2], roots = words[3];
-    uint64_t end = 32ULL + bytes + 4ULL * reloc + 8ULL * roots;
-    if (words[0] != size || bytes < 4 || bytes % 4 || words[4] || end >= size)
-        fail("archive header");
-    u32* data = words + 8;
-    u32* table = data + bytes / 4;
-    for (unsigned i = 0; i < reloc + 2 * roots; ++i)
-        table[i] = __builtin_bswap32(table[i]);
-    for (unsigned i = 0; i < reloc; ++i) {
-        if (table[i] % 4 || table[i] > bytes - 4) fail("relocation offset");
-        u32* slot = data + table[i] / 4;
-        *slot = __builtin_bswap32(*slot);
-        if (*slot >= bytes) fail("relocation target");
-    }
-    for (unsigned i = 0; i < roots; ++i) {
-        u32* entry = table + reloc + 2 * i;
-        if (entry[0] >= bytes || entry[1] >= size - end ||
-            !memchr((u8*) words + end + entry[1], 0, size - end - entry[1]))
-            fail("public symbol");
-    }
-}
-
 static DVDFileInfo* completed_read;
 
 static void archive_read(s32 bytes, DVDFileInfo* file)
@@ -100,7 +74,6 @@ static void check_archive(const char* path, const char* const* names, unsigned c
     OSRestoreInterrupts(level);
     if (completed_read != &file) fail("DVD completion order");
     completed_read = NULL;
-    prepare_archive(buffer, size);
     HSD_Archive archive;
     lbArchive_InitializeDAT(&archive, buffer, size);
     for (unsigned i = 0; i < archive.header.nb_reloc; ++i) {
@@ -457,14 +430,61 @@ static void check_defaults(void)
     vita_toy = saved;
 }
 
+#ifdef TEST_DISPATCH
+#include <melee/gm/gmscmemcard.h>
+#include <sysdolphin/baselib/cobj.h>
+#include <sysdolphin/baselib/gobj.h>
+unsigned test_init_count;
+int test_card_archives(void);
+int test_card_enter(void);
+
+__attribute__((noreturn)) void test_scene(GameMode* mode, GameModeState* state, GameScene* scene)
+{
+    if (test_init_count != 25 || gm_GetCurrentGameMode() != GM_BOOT ||
+        !(*(u16*) gmMainLib_GetTrophyCategoryFlags() & 4) ||
+        gmMainLib_8015CDC8()->stocks != 3 || gmMainLib_8015CDE0()->stocks != 1 ||
+        gm_GetPreviousGameMode() != GM_COUNT || mode->states != gm_Mode_Boot_States ||
+        state != mode->states || state->on_enter != bootOnLoad || state->on_exit != bootOnLeave ||
+        state->info.enter_data != &load_data || load_data.mode_id != GM_OPENING_MV ||
+        load_data.x0 || load_data.x4 || !scene || scene->kind != GS_MEMCARD ||
+        scene->on_enter != gm_Scene_MemCard_OnEnter || !test_card_enter() || !test_card_archives() ||
+        HSD_GObjLibInitData.gproc_pri_max != 24 || !HSD_GObjPLinkHead[0] ||
+        !HSD_GObj_GObjProcHead[0])
+        fail("boot dispatch");
+    HSD_GObj* window = HSD_GObjPLinkHead[21];
+    if (!window || window->classifier != 20 || window->obj_kind != HSD_GObj_CameraKind ||
+        !window->hsd_obj || window->gxlink_prios != 0x4000 || !HSD_GObjPLinkHead[17] ||
+        !HSD_SisLib_804D1124[3] || !HSD_SisLib_804D797C || HSD_SisLib_804D797C->xA != 3)
+        fail("message window");
+    HSD_CObj* camera = window->hsd_obj;
+    Vec3 eye;
+    HSD_CObjGetEyePosition(camera, &eye);
+    if (eye.z != 64 || HSD_CObjGetNear(camera) != 10 || HSD_CObjGetFar(camera) != 5000 ||
+        HSD_CObjGetFov(camera) != 41.539f || HSD_CObjGetAspect(camera) != 1.18f)
+        fail("message camera");
+    report("NATIVE GM 25 initializers GM_BOOT bootOnLoad GS_MEMCARD OnEnter GObj SIS camera");
+    if (sceGxmDisplayQueueFinish() < 0) fail("display queue");
+    AIReset();
+    report("NATIVE PASS boot-dispatch");
+    sceKernelExitProcess(0);
+    __builtin_unreachable();
+}
+#endif
+
 int main(int argc, char** argv)
 {
-    extern int db_ScreenshotNumber;
-    extern unsigned int db_ScreenshotPending;
     report("NATIVE START");
     vita_launch(argc, argv);
+#ifndef TEST_DISPATCH
+    extern int db_ScreenshotNumber;
+    extern unsigned int db_ScreenshotPending;
     db_ScreenshotNumber = db_ScreenshotPending = 1;
+#endif
     startup();
+#ifdef TEST_DISPATCH
+    fail("dispatch returned");
+    return 1;
+#else
     if (!db_AreItemSpawnsEnabled() || db_ScreenshotPending || db_ScreenshotNumber)
         fail("pre-dispatch settings");
     if (gmMainLib_8046B0F0.skip_intro || !gmMainLib_8046B0F0.x10 ||
@@ -535,4 +555,5 @@ int main(int argc, char** argv)
     report("NATIVE PASS boot-dependencies");
     sceKernelExitProcess(0);
     return 0;
+#endif
 }

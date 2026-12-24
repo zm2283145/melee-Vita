@@ -27,6 +27,15 @@ static u32 first_vblank;
 static FILE* disc;
 static const char card_dir[] = "ux0:data/MLNAT0001-card";
 static unsigned long reset_code;
+static u32 progressive;
+
+u32 OSGetProgressiveMode(void) { return progressive; }
+
+void OSSetProgressiveMode(u32 mode)
+{
+    if (mode > 1) OSPanic(__FILE__, __LINE__, "invalid progressive preference");
+    progressive = mode;
+}
 
 void vita_launch(int argc, char** argv)
 {

@@ -71,6 +71,12 @@ void VIConfigure(GXRenderModeObj* mode)
 }
 
 u32 VIGetTvFormat(void) { return pending.mode.viTVmode >> 2; }
+u32 VIGetDTVStatus(void)
+{
+    // Report the emulated VI output path, not the panel's scanout format.
+    if (!pending.mode.viWidth) OSPanic(__FILE__, __LINE__, "VI not configured");
+    return pending.mode.viTVmode == VI_TVMODE_NTSC_PROG;
+}
 void VISetBlack(BOOL black) { pending.black = black; }
 void VISetNextFrameBuffer(void* buffer) { pending.xfb = buffer; }
 

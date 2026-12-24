@@ -14,18 +14,20 @@ def scalar_math(root):
     mtx = root / "libs/dolphin/src/dolphin/mtx"
     parts = ["#include <dolphin.h>\n#include <math.h>\n#include <dolphin/mtx.h>"]
     for unit, names in (
-            ("mtx", "Identity Copy Concat RotAxisRad Scale Quat LookAt"),
+            ("mtx", "Identity Copy Concat Inverse RotTrig RotAxisRad Scale Quat LookAt"),
             ("mtxvec", "MultVec MultVecSR"),
             ("vec", "Add Subtract Scale Normalize SquareMag Mag DotProduct CrossProduct")):
         source = (mtx / (unit + ".c")).read_text(encoding="utf-8")
         for name in names.split():
             symbol = ("C_VEC" if unit == "vec" else "C_MTX") + name
-            body = re.search(rf"^(?:void|f32) {symbol}\(.*?^}}", source, re.M | re.S)
+            body = re.search(rf"^(?:void|f32|u32) {symbol}\(.*?^}}", source, re.M | re.S)
             if not body:
                 raise ValueError(symbol)
             parts.append(body[0])
             if name != "LookAt":
                 parts.append(f'extern __typeof__({symbol}) PS{symbol[2:]} __attribute__((alias("{symbol}")));')
+        if unit == "mtx":
+            parts.append(source[source.index("void MTXRotRad("):source.index("void PSMTXRotTrig(")])
     parts.append("""
 void PSMTXTrans(Mtx m, f32 x, f32 y, f32 z)
 {
@@ -56,7 +58,7 @@ def bound_dispatch(root):
         if len(fields) != 5:
             raise ValueError(fields)
         if fields[0] == "GS_MEMCARD":
-            return "    { GS_MEMCARD, .on_enter = %s }," % fields[2]
+            return "    { GS_MEMCARD, .on_frame = %s, .on_enter = %s }," % (fields[1], fields[2])
         return "    { %s }," % fields[0]
 
     scenes, ns = rows.subn(project, text[:start])
@@ -69,7 +71,7 @@ def bound_dispatch(root):
     text = dispatch.read_text(encoding="utf-8")
     start = text.index("    gm_801A4D34(scene->on_frame, info);")
     end = text.index("\n}", start)
-    text = text[:start] + """
+    text = text[:start] + """    gm_801A4D34(scene->on_frame, info);
     extern void test_scene(GameMode*, GameModeState*, GameScene*) __attribute__((noreturn));
     test_scene(mode, state, scene);
 """ + text[end:]
@@ -80,11 +82,44 @@ def bound_dispatch(root):
             extern unsigned test_init_count;
             ++test_init_count;""")
     dispatch.write_text(text, encoding="utf-8")
-    with (gm / "gmscmemcard.c").open("a", encoding="utf-8") as unit:
+    scene = gm / "gmscene.c"
+    text = scene.read_text(encoding="utf-8")
+    start = text.index("            HSD_PerfSetCPUTime();", text.index("void gm_801A4D34("))
+    text = text[:start] + """            HSD_PerfSetCPUTime();
+            if (temp_r25->unk_0 != 1 || temp_r25->unk_8 != 1)
+                OSPanic(__FILE__, __LINE__, "unexpected tick counters");
+            return;
+        }
+    }
+    OSPanic(__FILE__, __LINE__, "no card update");
+""" + text[text.index("\n}", start):]
+    text = text.replace("    lbCardGame_InitScene();", """    lbCardGame_InitScene();
+    extern void check_card_model(int);
+    check_card_model(0);""")
+    for call in ("gm_801A4970(&temp_r25->unk_10.db_input);", "db_CheckScreenshot();"):
+        text = text.replace(call, 'OSPanic(__FILE__, __LINE__, "unexpected debug tick");')
+    scene.write_text(text, encoding="utf-8")
+    card = gm / "gmscmemcard.c"
+    text = card.read_text(encoding="utf-8")
+    start = text.index("        if (HSD_PadCopyStatus->trigger", text.index("void gm_Scene_MemCard_OnFrame"))
+    text = text[:start] + '        OSPanic(__FILE__, __LINE__, "unexpected card debug input");\n' + text[start:]
+    start = text.index("    case 1:", text.index("    switch (enter_data.decision)"))
+    text = text[:start] + """    default:
+        OSPanic(__FILE__, __LINE__, "unexpected initial card decision");
+    }
+""" + text[text.index("\n}", start):]
+    result = "        gmMainLib_8015FA34(temp_r29);"
+    if text.count(result) != 1:
+        raise ValueError("card result check")
+    card.write_text(text.replace(result, """
+        gmMainLib_8015FA34(temp_r29);
+        if (temp_r29 != LbCardResult_NoFile)
+            OSPanic(__FILE__, __LINE__, "unexpected card result %d", temp_r29);"""), encoding="utf-8")
+    with card.open("a", encoding="utf-8") as unit:
         unit.write("""
-int test_card_enter(void)
+int test_card_update(void)
 {
-    return !enter_data.unk0.chan && enter_data.decision == tickDecision_0 &&
+    return !enter_data.unk0.chan && enter_data.decision == tickDecision_1 &&
            enter_data.unk8.mode_id == GM_OPENING_MV && !gm_804D6870 && gm_804D6872 == 6;
 }
 """)
@@ -95,6 +130,13 @@ int test_card_archives(void)
     return state.enable && state.icon_data && state.scene_data && state.jobj_translate_idx == 0;
 }
 """)
+    for name, guard in (("hsd_392C", "        head = hsd_804D789C + 1;"),
+                        ("hsd_3933", "        type = base[hsd_804D78B8].x0;")):
+        path = root / f"src/sysdolphin/baselib/{name}.c"
+        text = path.read_text(encoding="utf-8")
+        start = text.index(guard)
+        path.write_text(text[:start] + '        OSPanic(__FILE__, __LINE__, "unexpected host packet");\n' +
+                        text[start:], encoding="utf-8")
     dvd = root / "src/melee/lb/lbdvd.c"
     text = dvd.read_text(encoding="utf-8")
     for name in ("Stage_802251B4", "Player_80031CB0", "Player_80031D2C",
@@ -104,7 +146,15 @@ int test_card_archives(void)
         if not n:
             raise ValueError(name)
     dvd.write_text(text, encoding="utf-8")
-    # Registration is live. No render pass may run inside this pre-frame guest.
+    # Registration and simulation are live. Stop before the first render pass.
+    for unit, methods in (("mobj", ("MObjSetupTev", "HSD_MObjSetup")),
+                          ("pobj", ("PObjSetupMtx", "HSD_PObjDisp"))):
+        path = root / f"src/sysdolphin/baselib/{unit}.c"
+        text = path.read_text(encoding="utf-8")
+        for method in methods:
+            start = text.index("\n{", text.index(f"void {method}(")) + 2
+            text = text[:start] + f'\n    OSPanic(__FILE__, __LINE__, "unexpected draw: {method}");' + text[start:]
+        path.write_text(text, encoding="utf-8")
     for unit, call in (("melee/if/textdraw.c", "HSD_FogSet(NULL);"),
                        ("sysdolphin/baselib/hsd_3910.c", "if (HSD_CObjSetCurrent(gobj->hsd_obj))")):
         path = root / "src" / unit
@@ -461,8 +511,9 @@ int test_group(int bank, int entry, int first, int count, int bytes)
             sources.extend(map(Path, ("src/melee/gm/gm_1601.c", "src/melee/gm/gmvs.c",
                                       "src/melee/mn/mnname.c", "src/melee/mn/mnnamenew.c")))
             if dispatch:
+                sources.append(Path("src/melee/gr/stage.c"))
                 sources.extend(Path("src/melee/gm") / f"{name}.c" for name in (
-                    "gm_16F1", "gm_1884", "gmscdata", "gmscene", "gm_1A36", "gmvsmelee", "gm_1ADD",
+                    "gm_16F1", "gm_1736", "gm_1884", "gmscdata", "gmscene", "gm_1A36", "gmvsmelee", "gm_1ADD",
                     "gmscmemcard", "gmclassic", "gmadventure", "gmallstar", "gmcameramode",
                     "gmevent", "gmfixedcamera", "gmgiant", "gmhomerun", "gminvisible",
                     "gmlightning", "gmmultiman", "gmsinglebutton", "gmslomo", "gmstamina",
@@ -471,7 +522,8 @@ int test_group(int bank, int entry, int first, int count, int bytes)
                 sources.extend(Path("src/sysdolphin/baselib") / f"{name}.c" for name in (
                     "gobj", "gobjinit", "gobjproc", "gobjgxlink", "gobjobject", "gobjplink",
                     "gobjuserdata", "hsd_3910", "hsd_3924", "sobjlib", "cobj", "wobj", "fog",
-                    "jobj", "dobj", "mobj", "tobj", "object", "bytecode", "util", "hash", "spline"))
+                    "jobj", "dobj", "mobj", "tobj", "object", "bytecode", "util", "hash", "spline",
+                    "texp", "texpdag", "perf", "hsd_392C", "hsd_3933"))
         else:
             entry.write_text(main.replace("int main(void)", "static int game_main(void)") + """
 void vita_launch(int argc, char** argv);

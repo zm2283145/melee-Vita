@@ -433,10 +433,59 @@ static void check_defaults(void)
 #ifdef TEST_DISPATCH
 #include <melee/gm/gmscmemcard.h>
 #include <sysdolphin/baselib/cobj.h>
+#include <sysdolphin/baselib/dobj.h>
 #include <sysdolphin/baselib/gobj.h>
+#include <sysdolphin/baselib/jobj.h>
+#include <sysdolphin/baselib/pobj.h>
+#include <sysdolphin/baselib/tobj.h>
+#include <sysdolphin/baselib/aobj.h>
+#include <sysdolphin/baselib/fobj.h>
 unsigned test_init_count;
 int test_card_archives(void);
-int test_card_enter(void);
+int test_card_update(void);
+
+void check_card_model(int frame)
+{
+    HSD_GObj* object = HSD_GObjPLinkHead[HSD_GOBJ_PLINK_MEMCARD];
+    HSD_JObj* root = NULL;
+    HSD_CObj* camera = NULL;
+    for (; object; object = object->next) {
+        if (object->classifier != HSD_GOBJ_CLASS_MEMCARD) continue;
+        if (object->obj_kind == HSD_GObj_CameraKind && object->gxlink_prios == (1 << 19))
+            camera = object->hsd_obj;
+        if (object->obj_kind == HSD_GObj_JObjKind && object->gx_link == 19 &&
+            object->proc && object->render_cb == HSD_GObj_JObjCallback)
+            root = object->hsd_obj;
+    }
+    if (!camera || HSD_CObjGetNear(camera) != 10 || HSD_CObjGetFar(camera) != 5000 ||
+        !root || root->translate.x != 21.5f || root->translate.y != 16.5f ||
+        !root->child || root->child->parent != root || root->child->child)
+        fail("card camera or joint");
+    HSD_DObj* draw = root->child->u.dobj;
+    for (int i = 0; i < 4; ++i, draw = draw->next) {
+        if (!draw || !draw->pobj || !draw->mobj || !draw->mobj->tevdesc ||
+            draw->pobj->n_display != 1 || !draw->pobj->display || !draw->pobj->verts ||
+            draw->pobj->display[0] != 0x98 ||
+            draw->pobj->verts[0].stride != 6 || draw->pobj->verts[0].frac != 12)
+            fail("card polygon or TEV");
+        HSD_TObj* texture = draw->mobj->tobj;
+        if ((texture != NULL) != (i % 2)) fail("card material order");
+        if (texture && (!texture->imagedesc || texture->imagedesc->width != (i == 1 ? 56 : 48) ||
+                        texture->imagedesc->height != (i == 1 ? 64 : 8)))
+            fail("card texture");
+        if (i == 1) {
+            HSD_AObj* anim = draw->mobj->aobj;
+            if (!anim || anim->end_frame != 20 || anim->curr_frame != frame ||
+                !(anim->flags & AOBJ_LOOP)) fail("card animation");
+            HSD_FObj* track = anim->fobj;
+            for (int j = 0; j < 3; ++j, track = track->next)
+                if (!track || track->obj_type != HSD_A_M_DIFFUSE_R + j ||
+                    track->length != (j ? 10 : 7)) fail("card color track");
+            if (track) fail("extra card color track");
+        }
+    }
+    if (draw) fail("extra card material");
+}
 
 __attribute__((noreturn)) void test_scene(GameMode* mode, GameModeState* state, GameScene* scene)
 {
@@ -447,7 +496,8 @@ __attribute__((noreturn)) void test_scene(GameMode* mode, GameModeState* state, 
         state != mode->states || state->on_enter != bootOnLoad || state->on_exit != bootOnLeave ||
         state->info.enter_data != &load_data || load_data.mode_id != GM_OPENING_MV ||
         load_data.x0 || load_data.x4 || !scene || scene->kind != GS_MEMCARD ||
-        scene->on_enter != gm_Scene_MemCard_OnEnter || !test_card_enter() || !test_card_archives() ||
+        scene->on_enter != gm_Scene_MemCard_OnEnter || scene->on_frame != gm_Scene_MemCard_OnFrame ||
+        !test_card_update() || !test_card_archives() ||
         HSD_GObjLibInitData.gproc_pri_max != 24 || !HSD_GObjPLinkHead[0] ||
         !HSD_GObj_GObjProcHead[0])
         fail("boot dispatch");
@@ -462,7 +512,8 @@ __attribute__((noreturn)) void test_scene(GameMode* mode, GameModeState* state, 
     if (eye.z != 64 || HSD_CObjGetNear(camera) != 10 || HSD_CObjGetFar(camera) != 5000 ||
         HSD_CObjGetFov(camera) != 41.539f || HSD_CObjGetAspect(camera) != 1.18f)
         fail("message camera");
-    report("NATIVE GM 25 initializers GM_BOOT bootOnLoad GS_MEMCARD OnEnter GObj SIS camera");
+    check_card_model(1);
+    report("NATIVE GM 25 initializers GM_BOOT GS_MEMCARD NoFile decision 1 GObj animation 0->1");
     if (sceGxmDisplayQueueFinish() < 0) fail("display queue");
     AIReset();
     report("NATIVE PASS boot-dispatch");

@@ -417,7 +417,7 @@ def run(args, root):
                         print(lines.pop(1))
                     expected = ["NATIVE START"]
                     if args.boot_dispatch:
-                        expected.append("NATIVE GM 25 initializers GM_BOOT bootOnLoad GS_MEMCARD OnEnter GObj SIS camera")
+                        expected.append("NATIVE GM 25 initializers GM_BOOT GS_MEMCARD NoFile decision 1 GObj animation 0->1")
                     elif args.boot_dependencies:
                         timing = re.fullmatch(r"NATIVE AX PCM16 reverb delay 80 callbacks in (\d+) us",
                                               lines[1] if len(lines) > 1 else "")
@@ -434,7 +434,7 @@ def run(args, root):
                                 reason = "card isolation"
                                 break
                             if args.boot_dispatch:
-                                print("NATIVE PASS boot-dispatch:", expected[-1], "before frame loop")
+                                print("NATIVE PASS boot-dispatch:", expected[-1], "before rendering")
                                 return 0
                             print("NATIVE PASS boot-dependencies: HSD components, XFB copy and swap, "
                                   "ARAM transfers, three banks, 96 AX driver entries, AX stereo output, "

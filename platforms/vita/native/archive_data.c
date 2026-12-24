@@ -5,6 +5,12 @@
 #include <sysdolphin/baselib/archive.h>
 #include <sysdolphin/baselib/cobj.h>
 #include <sysdolphin/baselib/wobj.h>
+#include <sysdolphin/baselib/aobj.h>
+#include <sysdolphin/baselib/dobj.h>
+#include <sysdolphin/baselib/fobj.h>
+#include <sysdolphin/baselib/jobj.h>
+#include <sysdolphin/baselib/pobj.h>
+#include <sysdolphin/baselib/tobj.h>
 
 // Convert metadata and pointer slots before HSD relocates them.
 void vita_prepare_archive(u32* words, size_t size)
@@ -47,7 +53,7 @@ static void require_range(HSD_Archive* archive, const void* ptr, size_t size)
         OSPanic(__FILE__, __LINE__, "scene descriptor outside archive");
 }
 
-static void swap_floats(void* data, unsigned count)
+static void swap_words(void* data, unsigned count)
 {
     u8* p = data;
     for (unsigned i = 0; i < count; ++i, p += 4) {
@@ -56,6 +62,119 @@ static void swap_floats(void* data, unsigned count)
         word = __builtin_bswap32(word);
         memcpy(p, &word, 4);
     }
+}
+
+static void card_texture(HSD_Archive* archive, HSD_TObjDesc* tex)
+{
+    require_range(archive, tex, sizeof(*tex));
+    if (tex->class_name || tex->next || tex->tlutdesc || tex->lod)
+        OSPanic(__FILE__, __LINE__, "unsupported card texture");
+    swap_words(&tex->id, 13);
+    swap_words(&tex->blend_flags, 3);
+    if (tex->tev) {
+        require_range(archive, tex->tev, sizeof(*tex->tev));
+        swap_words(&tex->tev->active, 1);
+    }
+    HSD_ImageDesc* image = tex->imagedesc;
+    require_range(archive, image, sizeof(*image));
+    image->width = __builtin_bswap16(image->width);
+    image->height = __builtin_bswap16(image->height);
+    swap_words(&image->format, 4);
+    if (image->format != GX_TF_I4 || image->mipmap || !image->width || !image->height ||
+        image->width > 1024 || image->height > 1024)
+        OSPanic(__FILE__, __LINE__, "invalid card image");
+    require_range(archive, image->image_ptr,
+                  GXGetTexBufferSize(image->width, image->height, image->format, 0, 1));
+}
+
+static void card_animation(HSD_Archive* archive, HSD_MatAnimJoint** animations)
+{
+    require_range(archive, animations, 2 * sizeof(*animations));
+    HSD_MatAnimJoint* root = animations[0];
+    require_range(archive, root, sizeof(*root));
+    require_range(archive, root->child, sizeof(*root));
+    if (animations[1] || root->next || root->matanim || root->child->next || root->child->child)
+        OSPanic(__FILE__, __LINE__, "unsupported card animation hierarchy");
+    HSD_MatAnim* mat = root->child->matanim;
+    HSD_AObjDesc* anim = NULL;
+    for (unsigned i = 0; mat; ++i, mat = mat->next) {
+        require_range(archive, mat, sizeof(*mat));
+        if (i >= 4 || mat->texanim || mat->renderanim || (i != 1 && mat->aobjdesc))
+            OSPanic(__FILE__, __LINE__, "unsupported card material animation");
+        if (i == 1) anim = mat->aobjdesc;
+    }
+    require_range(archive, anim, sizeof(*anim));
+    swap_words(&anim->flags, 2);
+    HSD_FObjDesc* track = anim->fobjdesc;
+    for (unsigned i = 0; i < 3; ++i, track = track->next) {
+        require_range(archive, track, sizeof(*track));
+        swap_words(&track->length, 2);
+        // The FObj interpreter already reads the packed key stream low byte first.
+        if (track->type != 4 + i || !track->length)
+            OSPanic(__FILE__, __LINE__, "unexpected card color track");
+        require_range(archive, track->ad, track->length);
+    }
+    if (track) OSPanic(__FILE__, __LINE__, "extra card tracks");
+}
+
+static void card_model(HSD_Archive* archive, SceneDesc* scene)
+{
+    _Static_assert(sizeof(HSD_Joint) == 64 && sizeof(HSD_VtxDescList) == 24 &&
+                   sizeof(HSD_TObjDesc) == 92 && sizeof(HSD_FObjDesc) == 20, "card model ABI");
+    require_range(archive, scene->models, 2 * sizeof(*scene->models));
+    DynamicModelDesc* model = scene->models[0];
+    require_range(archive, model, sizeof(*model));
+    if (scene->models[1] || model->anims || model->shapeanims)
+        OSPanic(__FILE__, __LINE__, "unsupported card model");
+    HSD_Joint* joint = model->joint;
+    for (int i = 0; i < 2; ++i) {
+        require_range(archive, joint, sizeof(*joint));
+        swap_words(&joint->flags, 1);
+        swap_words(&joint->rotation, 9);
+        if (joint->class_name || joint->next || joint->mtx || joint->robjdesc ||
+            (joint->flags & (JOBJ_PTCL | JOBJ_SPLINE)))
+            OSPanic(__FILE__, __LINE__, "unsupported card joint");
+        if (!i) {
+            if (joint->u.dobjdesc) OSPanic(__FILE__, __LINE__, "unexpected card root geometry");
+            joint = joint->child;
+        }
+    }
+    if (joint->child) OSPanic(__FILE__, __LINE__, "extra card joint");
+    HSD_DObjDesc* draw = joint->u.dobjdesc;
+    HSD_VtxDescList* tables[2] = { NULL, NULL };
+    for (int i = 0; i < 4; ++i, draw = draw->next) {
+        require_range(archive, draw, sizeof(*draw));
+        HSD_MObjDesc* material = draw->mobjdesc;
+        HSD_PObjDesc* poly = draw->pobjdesc;
+        require_range(archive, material, sizeof(*material));
+        require_range(archive, poly, sizeof(*poly));
+        require_range(archive, material->mat, sizeof(*material->mat));
+        swap_words(&material->rendermode, 1);
+        swap_words(&material->mat->alpha, 2);
+        if (material->texdesc) card_texture(archive, material->texdesc);
+        poly->flags = __builtin_bswap16(poly->flags);
+        poly->n_display = __builtin_bswap16(poly->n_display);
+        if (draw->class_name || material->class_name || material->renderdesc || material->pedesc ||
+            poly->class_name || poly->next || poly->u.joint || poly->n_display != 1)
+            OSPanic(__FILE__, __LINE__, "unsupported card polygon");
+        require_range(archive, poly->display, poly->n_display * 32);
+        // Both textured polygons share one table; both solid polygons share the other.
+        int textured = material->texdesc != NULL;
+        if (tables[textured] && tables[textured] == poly->verts) continue;
+        if (tables[textured]) OSPanic(__FILE__, __LINE__, "unexpected card vertex table");
+        tables[textured] = poly->verts;
+        require_range(archive, poly->verts, (2 + textured) * sizeof(*poly->verts));
+        for (int j = 0; j <= 1 + textured; ++j) {
+            HSD_VtxDescList* v = &poly->verts[j];
+            swap_words(&v->attr, 4);
+            v->stride = __builtin_bswap16(v->stride);
+            if (v->attr != (j == 0 ? GX_VA_POS : j <= textured ? GX_VA_TEX0 : GX_VA_NULL))
+                OSPanic(__FILE__, __LINE__, "card vertex attribute");
+            if (v->attr != GX_VA_NULL) require_range(archive, v->vertex, v->stride);
+        }
+    }
+    if (draw || !tables[0] || !tables[1]) OSPanic(__FILE__, __LINE__, "card draw list");
+    card_animation(archive, model->matanims);
 }
 
 // NtMemAc and NtMsgWin use a perspective camera and two static world points.
@@ -79,13 +198,15 @@ void vita_notice_camera(HSD_Archive* archive)
         word = __builtin_bswap16(word);
         memcpy((u8*) camera + i, &word, 2);
     }
-    swap_floats(&camera->roll, 1);
-    swap_floats(&camera->nnear, 4);
+    swap_words(&camera->roll, 1);
+    swap_words(&camera->nnear, 4);
     HSD_WObjDesc* points[] = { camera->eyepos, camera->interest };
     for (unsigned i = 0; i < 2; ++i) {
         require_range(archive, points[i], sizeof(*points[i]));
         if (points[i]->class_name || points[i]->robjdesc)
             OSPanic(__FILE__, __LINE__, "unsupported notice camera point");
-        swap_floats(&points[i]->pos, 3);
+        swap_words(&points[i]->pos, 3);
     }
+    if (archive->header.file_size == 4159 && archive->header.data_size == 3820)
+        card_model(archive, scene);
 }

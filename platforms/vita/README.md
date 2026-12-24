@@ -20,9 +20,10 @@ python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native
 `-BootDispatch` runs a separate cold launch through `gm_801A4510`. The
 bounded build keeps all mode and scene IDs in `gmscdata.c` order, all 25
 mode initializer calls, the original boot state table and the memory-card
-entry callback. It omits registry fields that are not read before the stop,
-including unrelated modes' state tables and scene frame/exit callbacks.
-Unexpected routes, stage/fighter/effect preloads and drawing fail the test.
+entry and frame callbacks. It omits registry fields not read in the first
+tick, including unrelated modes' state tables and scene exit callbacks.
+Unexpected routes, debug input, host packets, stage/fighter/effect preloads
+and drawing fail the test.
 The full `-SceneLink` build does not apply these test restrictions.
 
 The original dispatcher selects `GM_BOOT` on the NTSC interlaced VI path.
@@ -30,9 +31,15 @@ The progressive preference is process-local. The guest checks mode defaults,
 the opening-movie destination from `bootOnLoad`, GObj initialization, and
 the result of `gm_Scene_MemCard_OnEnter`. It verifies the card icon and scene
 roots, message SIS slot 3 and the `NtMsgWin.dat` camera on the original
-message-window object. It stops **before `gm_801A4D34`**, not after a
-rendered frame. `lbCardGame_InitScene` still needs the card model and
-animation descriptors converted for ARM. No card prompt or menu is drawn.
+message-window object. Inside `gm_801A4D34`, `lbCardGame_InitScene` loads
+the Rev 2 `NtMemAc.usd` model. The guest checks both joints, four materials,
+two I4 textures and three color tracks. The first controller tick runs
+`gm_Scene_MemCard_OnFrame`: the isolated card returns `LbCardResult_NoFile`,
+`gmMainLib_8015FA34` applies defaults and the scene selects decision 1.
+`HSD_GObj_RunProcs` advances the material animation from frame 0 to 1.
+The test stops at `HSD_PerfSetCPUTime`, **before rendering**. It does not
+run the next decision, force the save icon on, or display a prompt. The
+original GX draw operations and SIS font atlas are still required.
 
 `-BootDependencies` is a bounded startup test, not a playable build. It runs
 the beginning of `gmmain.c` in source order through `HSD_InitComponent`,

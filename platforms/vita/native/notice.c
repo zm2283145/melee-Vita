@@ -6,8 +6,11 @@
 #include <sysdolphin/baselib/mobj.h>
 #include <sysdolphin/baselib/pobj.h>
 #include <sysdolphin/baselib/sislib_font.h>
+#include <sysdolphin/baselib/sobjlib.h>
 #include <sysdolphin/baselib/tobj.h>
 #include <dolphin/os.h>
+#include <dolphin/dvd.h>
+#include <turbojpeg.h>
 #include <dolphin/vi.h>
 #include <psp2/display.h>
 #include <vita2d.h>
@@ -313,6 +316,67 @@ void notice_begin(void)
 void notice_clear(GXColor color)
 {
     vita2d_draw_rectangle(118, 0, 724, 544, RGBA8(color.r, color.g, color.b, 255));
+}
+
+static vita2d_texture* movie_frame;
+unsigned movie_draws;
+
+void notice_movie_load(int entry, void* header)
+{
+    DVDFileInfo file;
+    u32 h[16];
+    CHECK(entry >= 0 && DVDFastOpen(entry, &file));
+    CHECK(DVDReadPrio(&file, h, sizeof(h), 0, 1) == sizeof(h));
+    CHECK(!memcmp(h, "MTHP", 4));
+    for (int i = 2; i < 16; ++i) h[i] = __builtin_bswap32(h[i]);
+    CHECK(h[2] == 2 && h[4] == 640 && h[5] == 480 && h[6] == 30 && h[7] == 3036);
+    memcpy(header, h, sizeof(h));
+    static u8 packet[65536], jpeg[2 * sizeof(packet)];
+    unsigned size = h[10];
+    CHECK(h[8] == sizeof(h) && file.length >= h[8] && size >= 12 &&
+          size <= sizeof(packet) && size <= file.length - h[8]);
+    CHECK(DVDReadPrio(&file, packet, size, h[8], 1) == (long)size && DVDClose(&file));
+    // MTH prefixes the JPEG with the next packet size and omits byte
+    // stuffing in the entropy scan. Do not escape the marker segments.
+    CHECK(packet[4] == 0xff && packet[5] == 0xd8);
+    unsigned scan = 6;
+    for (;;) {
+        CHECK(scan + 4 <= size && packet[scan] == 0xff);
+        unsigned marker = packet[scan + 1], length = word(packet + scan + 2);
+        CHECK(marker != 0xdd && length >= 2 && length <= size - scan - 2);
+        scan += 2 + length;
+        if (marker == 0xda) break;
+    }
+    while (size >= scan + 2 && word(packet + size - 2) != 0xffd9) --size;
+    CHECK(size > scan + 2);
+    unsigned n = scan - 4;
+    memcpy(jpeg, packet + 4, n);
+    for (unsigned i = scan; i < size - 2; ++i) {
+        jpeg[n++] = packet[i];
+        if (packet[i] == 0xff) jpeg[n++] = 0;
+    }
+    jpeg[n++] = 0xff;
+    jpeg[n++] = 0xd9;
+    tjhandle decoder = tjInitDecompress();
+    int w, height, sampling, color;
+    CHECK(decoder && !tjDecompressHeader3(decoder, jpeg, n, &w, &height, &sampling, &color));
+    CHECK(w == 640 && height == 480 && !movie_frame);
+    movie_frame = vita2d_create_empty_texture(w, height);
+    CHECK(movie_frame && !tjDecompress2(decoder, jpeg, n, vita2d_texture_get_datap(movie_frame),
+          w, vita2d_texture_get_stride(movie_frame), height, TJPF_RGBA, TJFLAG_STOPONWARNING));
+    CHECK(!tjDestroy(decoder));
+}
+
+void notice_movie(HSD_SObj* s)
+{
+    CHECK(s && !s->next && (s->x40 & 0x10));
+    if (s->x40 & 1) return;
+    CHECK(movie_frame && s->x40 == 0x10 && !s->x18);
+    const float x = 724.0f / 640, y = 544.0f / 480;
+    vita2d_draw_texture_scale(movie_frame, 118 + s->x10 * x, s->x14 * y,
+                              s->x34 * s->x1C * x / vita2d_texture_get_width(movie_frame),
+                              s->x36 * s->x20 * y / vita2d_texture_get_height(movie_frame));
+    ++movie_draws;
 }
 
 void notice_black(void)

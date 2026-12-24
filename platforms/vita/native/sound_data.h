@@ -2,6 +2,30 @@
 #include <dolphin.h>
 
 // Convert metadata only. The encoded ADPCM samples stay in disc byte order.
+static inline void vita_hps_pairs(u16* fields, unsigned count)
+{
+    for (unsigned i = 0; i < count; ++i) fields[i] = __builtin_bswap16(fields[i]);
+}
+
+static inline void vita_hps_header(u32* words)
+{
+    words[2] = __builtin_bswap32(words[2]);
+    words[3] = __builtin_bswap32(words[3]);
+    if (!words[2] || !words[3] || words[3] > 2)
+        OSPanic(__FILE__, __LINE__, "invalid HPS channels");
+    // AX consumes address halves in high/low order, not as native u32s.
+    vita_hps_pairs((u16*)(words + 4), words[3] * 28);
+}
+
+static inline void vita_hps_block(void* header)
+{
+    u32* words = header;
+    for (int i = 0; i < 3; ++i) words[i] = __builtin_bswap32(words[i]);
+    if (!words[0] || words[0] > 0x10000 || (words[0] & 31) || words[1] >= words[0] * 2)
+        OSPanic(__FILE__, __LINE__, "invalid HPS packet");
+    vita_hps_pairs((u16*)(words + 3), 8);
+}
+
 static inline void vita_ssm_header(u32* header, u32 available)
 {
     for (int i = 0; i < 4; ++i) header[i] = __builtin_bswap32(header[i]);

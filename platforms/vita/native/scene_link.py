@@ -92,8 +92,15 @@ def bound_dispatch(root, direct):
         entry = gm / "gmopening.c"
         source = entry.read_text(encoding="utf-8")
         start = source.index("    gmTitle_801A1AC0();", source.index("void gm_Scene_Opening_OnEnter("))
-        stop = source.index("    temp_r3_3 = GObj_Create(", start)
-        entry.write_text(source[:start] + "    HSD_Archive* title = " + source[start:stop].lstrip() + """
+        stop = source.index("    gm_804D6724 = fn_801AA0E8;", start)
+        entry.write_text('#include "notice.h"\n' + source[:start] + "    HSD_Archive* title = " + source[start:stop].lstrip() + """
+    HSD_SObj* sprite = temp_r3_3->hsd_obj;
+    if (!sprite || sprite->gobj != temp_r3_3 || sprite->x34 != 640 ||
+        sprite->x36 != 480 || sprite->x40 != 0x10)
+        OSPanic(__FILE__, __LINE__, "opening sprite");
+    notice_begin();
+    lbMthp_8001F67C(temp_r3_3, 0);
+    notice_present();
     extern void test_opening(HSD_Archive*) __attribute__((noreturn));
     test_opening(title);
 """ + source[source.index("\n}", start):], encoding="utf-8")
@@ -253,10 +260,24 @@ def direct_notice(root, main):
         ("    HSD_LObj_803668EC(gobj->hsd_obj);", "\n}", '    OSPanic(__FILE__, __LINE__, "title light drawing not linked");'),
         ("    HSD_FogSet(gobj->hsd_obj);", '    OSPanic(__FILE__, __LINE__, "title fog drawing not linked");')])
     adapt(base / "sobjlib.c", [
+        ("    if (tlut != NULL) {\n        GXInitTlutObj(&sobj->x70_tlutobj", "    sobj->x0 = NULL;",
+         """    if (tlut || use_secondary || image->image_ptr || !image->width || !image->height)
+        OSPanic(__FILE__, __LINE__, "unsupported non-movie sprite");
+"""),
+        ("GXGetTexObjWidth(&sobj->x50_texobj)", "image->width"),
+        ("GXGetTexObjHeight(&sobj->x50_texobj)", "image->height"),
         ("    Mtx viewmtx;\n\n    if (HSD_CObjSetCurrent(GET_COBJ(gobj))) {", "        HSD_GObj_80390ED0(gobj, 1);",
          "    if (HSD_CObjSetCurrent(GET_COBJ(gobj))) {\n"),
         ("    HSD_StateInvalidate(-1);\n    HSD_StateSetZMode(1, 3, 1);\n}\n\nvoid HSD_SObjLib_803A55DC",
          "}\n\nvoid HSD_SObjLib_803A55DC")])
+    adapt(root / "src/melee/lb/lbmthp.c", [
+        ("    THPInit();\n    data->file_entrynum", "    data->file_entrynum"),
+        ("    lbFile_800161C4(data->file_entrynum, 0, (uintptr_t) data, 0x40, 0x21, 1);",
+         "    notice_movie_load(data->file_entrynum, data);"),
+        ("    memoryRequired = fn_8001EBF0(&MoviePlayer);", "\n}",
+         "    MoviePlayer.unk_148 = 1;"),
+        ("    fn_8001EF5C(streamPlayer);\n    if (streamPlayer->unk_148", "\n}",
+         "    if (streamPlayer->unk_148) notice_movie(gobj->hsd_obj);")])
     adapt(root / "src/melee/if/textdraw.c", [("        HSD_FogSet(NULL);", "")])
     adapt(root / "src/melee/lb/lb_0195.c", [
         ("        VISetBlack(1);\n        VIFlush();", "        notice_black();"),
@@ -519,6 +540,25 @@ static inline long DVDGetDriveStatus(void) { return vita_dvd_pending() ? 1 : 0; 
                 addr.loopAddressLo = hi;
                 AXSetVoiceAddr(voices[voice_idx], &addr);""")
         text = text.replace("static u32 hsd_SynthSFXLoadBuf[", "static _Alignas(32) u32 hsd_SynthSFXLoadBuf[")
+        if direct:
+            text = text.replace("static struct pstHakoHeader_t {", "static _Alignas(32) struct pstHakoHeader_t {")
+            text = text.replace("*(u32*) ((u8*) node->voice[0] + 0x1B2)",
+                                "((u32)node->voice[0]->pb.addr.currentAddressHi << 16 | node->voice[0]->pb.addr.currentAddressLo)")
+            text = text.replace("    if (pos != HSD_Synth_804D7774) {",
+                                '    if (pos >= 3) OSPanic(__FILE__, __LINE__, "HPS buffer index");\n'
+                                "    if (pos != HSD_Synth_804D7774) {")
+            text = text.replace("                *(u32*) &HSD_Synth_80407FD8.ratioHi =\n                    (u32) (65536.0F *",
+                                "                u32 pitch = (u32) (65536.0F *")
+            text = text.replace("            }\n            AXSetVoiceSrc(node->voice[i], &HSD_Synth_80407FD8);",
+                                """                HSD_Synth_80407FD8.ratioHi = pitch >> 16;
+                HSD_Synth_80407FD8.ratioLo = pitch;
+            }
+            AXSetVoiceSrc(node->voice[i], &HSD_Synth_80407FD8);""")
+            text = text.replace("        node->voice_count = entry[3];",
+                                "        vita_hps_header(entry);\n        node->voice_count = entry[3];")
+            for callback in ("HSD_SynthPStreamFirstHakoHeaderCallback", "HSD_SynthPStreamHakoHeaderCallback"):
+                start = text.index("    HSD_DevComRequest(", text.index("void " + callback + "("))
+                text = text[:start] + "    vita_hps_block(&pstHakoHeader[HSD_Synth_804D7768]);\n" + text[start:]
         text = text.replace("        HSD_ASSERTREPORT(0xCD,", """        vita_ssm_header(hsd_SynthSFXLoadBuf, hsd_SynthSFXBankHead[bankID + 1] - hsd_SynthSFXBank[bankID]);
         HSD_ASSERTREPORT(0xCD,""")
         text = text.replace("        bankID = HSD_Synth_804C2A60[0].bankID;", """        vita_ssm_records(HSD_Synth_804D7734, hsd_SynthSFXLoadBuf);
@@ -765,6 +805,8 @@ int main(int argc, char** argv)
         libs = ["-lvita2d", "-lm", "-lSceLibKernel_stub", "-lSceSysmem_stub", "-lSceProcessmgr_stub",
                 "-lSceDisplay_stub", "-lSceCtrl_stub", "-lSceIofilemgr_stub", "-lSceGxm_stub",
                 "-lSceAudio_stub", "-lSceAppMgr_stub", "-lSceCommonDialog_stub"]
+        if direct:
+            libs.insert(0, "-lturbojpeg")
         link = [gcc, "-fno-short-enums", "-Wl,--gc-sections", "-Wl,-q",
                 "-Wl,-z,max-page-size=4096", "-Wl,-z,nocopyreloc"]
         if test:

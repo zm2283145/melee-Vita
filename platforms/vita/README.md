@@ -61,9 +61,13 @@ that value without the creation prompt. The third reads a zeroed payload and
 must reach the original warning decision with the default counter. Both reads
 must leave the payload and directory entry unchanged. Only the direct test's
 single game slot persists between these launches, not between smoke commands.
-The direct routes run `bootOnLeave`, the opening mode preload and the start
-of `gm_Scene_Opening_OnEnter` through fog, light and camera setup. They check
-the title archive roots, not title rendering or movie playback.
+The direct routes run `bootOnLeave`, opening preload, fog, light, camera and
+movie sprite setup, and the opening music request. The bounded guest decodes
+the first `MvOpen.mth` packet with VitaSDK TurboJPEG and invokes the original
+movie draw callback directly once, using a native GXM texture. `ROUTE` includes
+that transition (`first_movie_interval_us`); it is not playback FPS. This
+does not exercise the movie scheduler, sustained audio, title rendering or
+the transition to demos. The corrupt route stops at the warning decision.
 
 Optional `--cpu3` on a timed or live route requests the fourth core for
 the PCM output worker only. It requires successful affinity readback;

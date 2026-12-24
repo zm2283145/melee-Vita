@@ -94,7 +94,8 @@ static void mix(AXPB* pb, s32* stereo, long* aux[2])
     u32 loop = pair(a->loopAddressHi, a->loopAddressLo);
     u32 ratio = pair(pb->src.ratioHi, pb->src.ratioLo);
     if (pos > end || end >= (bank ? ARGetSize() * 2 : ARGetSize() / 2) ||
-        (a->loopFlag && loop > end) || (bank && (!ratio || ratio > 0x40000)))
+        (a->loopFlag && (bank ? loop >= ARGetSize() * 2 : loop > end)) ||
+        (bank && (!ratio || ratio > 0x40000)))
         OSPanic(__FILE__, __LINE__, "voice range %x/%x ratio=%x", pos, end, ratio);
     const u8* data = vita_aram();
     AXPBITDBUFFER* delay = (AXPBITDBUFFER*)pair(itd->bufferHi, itd->bufferLo);

@@ -486,7 +486,7 @@ def launch(args, root, data, command, env, mode, route):
                         print(*lines, sep="\n")
                         files = list((data / "MLNAT0001-card").iterdir())
                         expected = ("NATIVE PASS card image" if args.card_images else
-                                    "NATIVE PASS GM_OPENING_MV GS_MOVIE_OPENING GmTtAll roots")
+                                    "NATIVE PASS GM_OPENING_MV GS_MOVIE_OPENING MvOpen first frame")
                         if route == "corrupt":
                             expected = "NATIVE PASS corrupt warning"
                         if (status or not lines or lines[-1] != expected

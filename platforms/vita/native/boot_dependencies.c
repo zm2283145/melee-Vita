@@ -23,6 +23,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sysdolphin/baselib/synth.h>
+#ifdef DIRECT_NOTICE
+#include "notice.h"
+#endif
 #include <sysdolphin/baselib/hsd_393C.h>
 #include <sysdolphin/baselib/id.h>
 
@@ -457,6 +460,7 @@ unsigned card_buttons;
 static int decision = -1, choice = -1;
 static unsigned since, visited, confirmations;
 static uint64_t route_first, route_last, route_max;
+static uint64_t movie_interval;
 static unsigned route_slow, route_peak;
 static uint64_t recent[30], slow_window;
 static unsigned window_end;
@@ -542,6 +546,8 @@ void test_decision(int next, int selected)
 
 __attribute__((noreturn)) void test_opening(HSD_Archive* archive)
 {
+    if (HSD_SynthSFXGetPendingLoadCount() || movie_draws != 1 || !movie_interval)
+        fail("opening sound bank or movie draw");
     if (!archive || !HSD_ArchiveGetPublicAddress(archive, "TtlMoji_Top_joint") ||
         !HSD_ArchiveGetPublicAddress(archive, "ScTitle_cam_int1_camera") ||
         !HSD_ArchiveGetPublicAddress(archive, "TitleMark_sobjdesc") ||
@@ -555,15 +561,17 @@ __attribute__((noreturn)) void test_opening(HSD_Archive* archive)
         (card_route == 4 && (!(visited & (1u << 8)) || !confirmations || leave_data.x0)))
         fail("boot leave");
     char line[160];
-    snprintf(line, sizeof(line), "ROUTE intervals=%u us=%llu max_us=%llu peak_frame=%u over20=%u last_to_entry_us=%llu",
+    snprintf(line, sizeof(line), "ROUTE intervals=%u us=%llu max_us=%llu peak_frame=%u over20=%u first_movie_interval_us=%llu",
              presents ? presents - 1 : 0, (unsigned long long)(route_last - route_first), (unsigned long long)route_max,
-             route_peak, route_slow, (unsigned long long)(sceKernelGetProcessTimeWide() - route_last));
+             route_peak, route_slow, (unsigned long long)movie_interval);
     AIReset();
     for (unsigned i = 0; i < event_count; ++i) report(route_events[i]);
     report(line);
-    snprintf(line, sizeof(line), "WINDOW intervals=30 us=%llu end_frame=%u",
-             (unsigned long long)slow_window, window_end);
-    report(line);
+    if (window_end) {
+        snprintf(line, sizeof(line), "WINDOW intervals=30 us=%llu end_frame=%u",
+                 (unsigned long long)slow_window, window_end);
+        report(line);
+    }
     for (unsigned i = 0; i < route_slow && i < 16; ++i) {
         snprintf(line, sizeof(line), "STALL frame=%u us=%u", stalls[i].frame, stalls[i].us);
         report(line);
@@ -583,7 +591,7 @@ __attribute__((noreturn)) void test_opening(HSD_Archive* archive)
     snprintf(line, sizeof(line), "PCM cpu3_requested=%d setter=%08x read=%08x mask=%08x",
              vita_cpu3, vita_pcm_set, vita_pcm_read, vita_pcm_mask);
     report(line);
-    report("NATIVE PASS GM_OPENING_MV GS_MOVIE_OPENING GmTtAll roots");
+    report("NATIVE PASS GM_OPENING_MV GS_MOVIE_OPENING MvOpen first frame");
     sceKernelExitProcess(0);
     __builtin_unreachable();
 }
@@ -600,6 +608,7 @@ void test_presented(uint64_t now)
         } else {
             if (now <= route_last) fail("route presentation clock");
             uint64_t delta = now - route_last;
+            if (movie_draws == 1) movie_interval = delta;
             if (delta > route_max) {
                 route_max = delta;
                 route_peak = presents;

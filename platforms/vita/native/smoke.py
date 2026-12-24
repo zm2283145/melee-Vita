@@ -308,6 +308,20 @@ def check_overlay(path):
     return None
 
 
+def stage_boot_disc(iso, data):
+    for name, size, digest in (
+        ("LbMcGame.usd", 20158, "8d4607f6c1eaa7161572bd9d8692526a14f5b93bc4aa728b5e92063c582abfcc"),
+        ("NtMemAc.usd", 4159, "b6497007b31440bb69152fabea66694e5f8c0c5e0656fc82c10eeabb2984bb9c"),
+        ("MnMaAll.usd", 2155311, "6f0e758044170a5110d0602a1a6ff1d1f6599606e02d36fb7732c78800dcdb26"),
+        ("SdMenu.usd", 87557, "a5990aa3caa1644c96ad7b1443ac543924959ca4d19eaa18e84ad34c0b9c4589"),
+        ("SdToy.dat", 37096, "b85848efe459c9f4a6fa2eafbdcb0fbc562d0b9843ac9b378ace9faa37ed3cf4"),
+    ):
+        archive = read_archive(iso, name, size)
+        if hashlib.sha256(archive).hexdigest() != digest:
+            raise ValueError(f"unexpected Rev 2 archive: {name}")
+    shutil.copyfile(iso, data / "GALE01.iso")
+
+
 def run(args, root):
     for file in [args.emulator / "Vita3K.exe", *args.emulator.glob("*.dll")]:
         shutil.copy2(file, root)
@@ -322,7 +336,9 @@ def run(args, root):
         (data / "MLNAT0001.replay").write_bytes(b"J")
     elif args.replay:
         (data / "MLNAT0001.replay").touch()
-    if args.iso:
+    if args.boot_dependencies:
+        stage_boot_disc(args.iso, data)
+    elif args.iso:
         (data / "GrNBa.dat").write_bytes(read_archive(args.iso, "GrNBa.dat", 452171))
     if args.match:
         (data / "PlCo.dat").write_bytes(read_archive(args.iso, "PlCo.dat", 149101))
@@ -381,6 +397,8 @@ def run(args, root):
               "background", "animated", "giga-bowser", "giga-idle", "giga-walk", "match")[mode]
     if args.jab:
         target = "jab"
+    if args.boot_dependencies:
+        target = "boot-dependencies"
     deadline = time.monotonic() + args.timeout
     with subprocess.Popen(command, cwd=root, env=env) as process:
         try:
@@ -393,7 +411,18 @@ def run(args, root):
                 if status is not None:
                     if args.match and args.interactive and len(lines) == 3 and lines[1].startswith("MATCH "):
                         print(lines.pop(1))
-                    if status == 0 and lines == ["NATIVE START", f"NATIVE PASS {target}"]:
+                    expected = ["NATIVE START"]
+                    if args.boot_dependencies:
+                        expected.append("NATIVE STARTUP HSD parameters")
+                    if status == 0 and lines == [*expected, f"NATIVE PASS {target}"]:
+                        if args.boot_dependencies:
+                            if not (data / "MLNAT0001-card").is_dir() or (data / "melee").exists():
+                                reason = "card isolation"
+                                break
+                            print("NATIVE PASS boot-dependencies: startup through HSD parameters, "
+                                  "isolated bootOnLoad (both branches), "
+                                  "5 archives, 87 roots; no scene dispatch or rendering")
+                            return 0
                         if args.interactive:
                             reason = check_overlay(data / "MLNAT0001.rgba")
                         elif args.match:
@@ -436,8 +465,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("emulator", type=Path)
     parser.add_argument("vpk", type=Path)
-    parser.add_argument("--iso", type=Path, help="GALE01 Rev 2 ISO for Battlefield")
+    parser.add_argument("--iso", type=Path, help="GALE01 Rev 2 ISO")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--boot-dependencies", action="store_true",
+                       help="test original boot callback and HSD archives, not a playable boot")
     modes.add_argument("--textured", action="store_true", help="map Battlefield materials")
     modes.add_argument("--reflections", action="store_true", help="include secondary layers")
     modes.add_argument("--background", action="store_true", help="include reflections and sky")
@@ -452,6 +483,8 @@ if __name__ == "__main__":
                         help="show guest FPS and frame time for 1-255 seconds (default 30)")
     parser.add_argument("--timeout", type=int)
     args = parser.parse_args()
+    if args.boot_dependencies and (not args.iso or args.interactive is not None or args.replay):
+        parser.error("--boot-dependencies requires --iso and is not interactive")
     args.giga_walk |= args.jab or args.match
     if args.interactive is not None and not 1 <= args.interactive <= 255:
         parser.error("--interactive requires 1-255 seconds")

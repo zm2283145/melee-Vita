@@ -1,11 +1,20 @@
 param(
     [Parameter(Mandatory)][string]$Decomp,
-    [string]$VitaSdk = $env:VITASDK
+    [string]$VitaSdk = $env:VITASDK,
+    [switch]$BootDependencies,
+    [switch]$SceneLink
 )
 
 $ErrorActionPreference = 'Stop'
 $revision = 'cf1955f4cc84b60289d83509cea5031749318946'
 $build = [IO.Path]::GetFullPath("$PSScriptRoot\..\..\build-vita\native")
+if ($SceneLink) {
+    if ($BootDependencies) { throw 'Select either -SceneLink or -BootDependencies' }
+    & python "$PSScriptRoot\native\scene_link.py" $Decomp $VitaSdk $revision "$build\scenes"
+    if ($LASTEXITCODE) { throw 'Original scene build incomplete' }
+    return
+}
+if ($BootDependencies) { $build = "$build\boot" }
 New-Item -ItemType Directory -Force "$build\include\dolphin" | Out-Null
 
 function Read-Source([string]$Path) {
@@ -19,6 +28,12 @@ function Invoke-Tool([string]$Name, [string[]]$Arguments) {
     if ($LASTEXITCODE) { throw "$Name failed with exit code $LASTEXITCODE" }
 }
 
+if ($BootDependencies) {
+    & python "$PSScriptRoot\native\scene_link.py" $Decomp $VitaSdk $revision $build --boot-dependencies
+    if ($LASTEXITCODE) { throw 'Boot dependency build failed' }
+    $title = 'Original Boot Dependency Test'
+} else {
+$title = 'Native Geometry Probe'
 foreach ($header in 'dolphin/mtx.h', 'dolphin/types.h', 'cmath.h') {
     [IO.File]::WriteAllText("$build\include\$header", (Read-Source "libs/dolphin/include/$header"))
 }
@@ -67,10 +82,11 @@ Invoke-Tool 'arm-vita-eabi-gcc' @(
     '-lSceSysmem_stub', '-lSceLibKernel_stub', '-lSceIofilemgr_stub', '-lSceProcessmgr_stub',
     '-o', "$build\native.elf"
 )
+}
 Invoke-Tool 'vita-elf-create' @("$build\native.elf", "$build\native.velf")
 Invoke-Tool 'vita-make-fself' @('-c', "$build\native.velf", "$build\eboot.bin")
 Invoke-Tool 'vita-mksfoex' @('-s', 'TITLE_ID=MLNAT0001', '-s', 'APP_VER=00.01',
-    'Native Geometry Probe', "$build\param.sfo")
+    $title, "$build\param.sfo")
 Invoke-Tool 'vita-pack-vpk' @('-s', "$build\param.sfo", '-b', "$build\eboot.bin",
     "$build\native.vpk")
 Write-Output "$build\native.vpk"

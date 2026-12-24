@@ -3,7 +3,47 @@
 For installation, controls, runtime requirements, and experimental status, see
 the [main Vita README](../../README.md).
 
-## Native match and rendering probes (separate target)
+## Original scene port (not playable)
+
+Use Python 3.12+, VitaSDK, Git and the local source checkout. The build reads
+`cf1955f4cc84b60289d83509cea5031749318946` with `git archive`; it does not
+compile working-tree edits or use the hybrid game units.
+
+```powershell
+.\platforms\vita\build-native.ps1 -Decomp D:\Claude\melee -BootDependencies
+python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\boot\native.vpk --boot-dependencies --iso D:\Claude\Vita3K\GALE01.iso --timeout 45
+.\platforms\vita\build-native.ps1 -Decomp D:\Claude\melee -SceneLink
+```
+
+`-BootDependencies` is a bounded, nonvisual test. It runs the beginning of
+`gmmain.c` in source order through the four `HSD_SetInitParameter` calls,
+stopping before `db_SetupCrashHandler`. The Vita adapters provide an arena,
+clock, vblank waits, built-in controller input, a read-only disc and an
+isolated card directory/probe. Alarms use Dolphin's queue and cooperative
+delivery on retrace and interrupt restoration, not hardware interrupts.
+Card mounting, save transfers and asynchronous disc reads are not implemented.
+
+The runner verifies five Rev 2 archive hashes and copies the ISO to a fresh
+Vita3K profile (allow 1.5 GB of temporary space). The guest uses the original
+DVD filesystem lookup. No game files go in the VPK. After the startup check,
+the test invokes `bootOnLoad` separately and resolves 87 public symbols via
+the original LB/HSD archive code. Only metadata and pointer slots are endian
+converted, not the typed UI payloads. This does **not** enter `GM_BOOT`, run
+`GS_MEMCARD` or draw a menu.
+
+`-SceneLink` starts at the complete original `main` and **currently fails the
+executable link**. `build-vita\native\scenes` contains the partial ARM object,
+`compile.log`, the pre-SDK `unresolved.txt`, the SDK `link.log` and distinct
+undefined references in `missing.txt`. The partial object includes the mode
+registry, scene dispatch, Player, HSD scheduling, menus and results. The next
+startup dependencies are crash-handler registration and graphics setup.
+The DOL-backed font units and MSL-specific debug output are not linked.
+The game uses 32-bit enums; VitaSDK reports a different enum ABI in its
+libraries. Do not assume cross-library structure compatibility.
+
+## Native match and rendering probes (diagnostics only)
+
+These use a separate diagnostic executable, not the original scene path.
 
 From the repository root, with VitaSDK (Vita2D and mbedTLS), Git, Python
 and a local decomp checkout:

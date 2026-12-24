@@ -39,7 +39,7 @@ def read_battlefield(iso):
     raise ValueError("missing GrNBa.dat")
 
 
-def check_frame(path, battlefield=False, textured=0):
+def check_frame(path, battlefield=False, textured=0, tick=0):
     if not path.is_file():
         return "missing display capture"
     frame = path.read_bytes()
@@ -70,17 +70,26 @@ def check_frame(path, battlefield=False, textured=0):
                 if frame[offset:offset + 3] != bytes((193, 151, 234)):
                     return "main platform reflection mismatch"
             if textured == 3:
-                for x, y, rgb in ((16, 16, (14, 19, 26)), (341, 0, (16, 20, 28)),
-                                  (480, 272, (17, 20, 29))):
+                sky = {
+                    0: ((14, 19, 26), (16, 20, 28)),
+                    100: ((17, 20, 29), (17, 20, 29)),
+                    200: ((14, 19, 29), (17, 20, 29)),
+                    300: ((17, 20, 29), (16, 20, 29)),
+                }
+                corner, edge = sky[tick]
+                for x, y, rgb in ((16, 16, corner), (341, 0, edge), (480, 272, (17, 20, 29))):
                     offset = (y * 960 + x) * 4
                     if frame[offset:offset + 3] != bytes(rgb):
                         return f"sky mismatch at ({x}, {y})"
             digests = {
-                1: "59df7dd1c35e483fe9a88ddb5e83e006b080ba4f5b0044b38d746130aaefc263",
-                2: "97ef79554050c94c916af4d9a50b8f2c3086ada3568b54f16c226df063dd9972",
-                3: "aeacfeee7df7465bd5b7191f35479d65c3349f19ea0d4557e1340af6d3195af0",
+                (1, 0): "59df7dd1c35e483fe9a88ddb5e83e006b080ba4f5b0044b38d746130aaefc263",
+                (2, 0): "97ef79554050c94c916af4d9a50b8f2c3086ada3568b54f16c226df063dd9972",
+                (3, 0): "aeacfeee7df7465bd5b7191f35479d65c3349f19ea0d4557e1340af6d3195af0",
+                (3, 100): "8b19b4cbfbff59f6b2433f0f31a1a8be28f72946371a5069ecf9e149e899a500",
+                (3, 200): "96eb704b69cd8f7a74b2b037c53a206a1fa5769f10b41d4baa53a32334cf55a7",
+                (3, 300): "68e6f387bb8633d03ec80da778d194ab5a404cf1622a703105320d791744a4c6",
             }
-            if digest != digests[textured]:
+            if digest != digests[textured, tick]:
                 return f"unexpected textured frame {digest}"
             return None
         if digest != "83749f07f4d7adcb61abaddb596cefbec926c0883e35d5438978522b0cb386af":
@@ -99,6 +108,14 @@ def check_frame(path, battlefield=False, textured=0):
     return None
 
 
+def check_animation(data):
+    for tick in range(0, 401, 100):
+        reason = check_frame(data / f"MLNAT0001-{tick}.rgba", True, 3, tick % 400)
+        if reason:
+            return f"tick {tick}: {reason}"
+    return None
+
+
 def run(args, root):
     for file in [args.emulator / "Vita3K.exe", *args.emulator.glob("*.dll")]:
         shutil.copy2(file, root)
@@ -110,7 +127,8 @@ def run(args, root):
     data.mkdir(parents=True)
     if args.iso:
         (data / "GrNBa.dat").write_bytes(read_battlefield(args.iso))
-    mode = 3 if args.background else 2 if args.reflections else int(args.textured)
+    mode = (4 if args.animated else 3 if args.background else
+            2 if args.reflections else int(args.textured))
     if mode:
         (data / "MLNAT0001.textured").write_bytes(bytes([mode]))
     app = profile / "ux0" / "app" / "MLNAT0001"
@@ -136,7 +154,8 @@ def run(args, root):
         "-B", "Vulkan", "-r", "MLNAT0001",
     ]
     marker = data / "MLNAT0001.txt"
-    target = ("Battlefield" if args.iso else "pixels", "textured", "reflections", "background")[mode]
+    target = ("Battlefield" if args.iso else "pixels", "textured", "reflections",
+              "background", "animated")[mode]
     deadline = time.monotonic() + args.timeout
     with subprocess.Popen(command, cwd=root, env=env) as process:
         try:
@@ -148,10 +167,13 @@ def run(args, root):
                     break
                 if status is not None:
                     if status == 0 and lines == ["NATIVE START", f"NATIVE PASS {target}"]:
-                        reason = check_frame(data / "MLNAT0001.rgba", bool(args.iso),
-                                             mode)
+                        if args.animated:
+                            reason = check_animation(data)
+                        else:
+                            reason = check_frame(data / "MLNAT0001.rgba", bool(args.iso), mode)
                         if reason is None:
-                            print(f"NATIVE PASS {target}: full 960x544 frame")
+                            detail = "5 frames, ticks 0-400" if args.animated else "full 960x544 frame"
+                            print(f"NATIVE PASS {target}: {detail}")
                             return 0
                         break
                     reason = f"exit {status}"
@@ -179,9 +201,12 @@ if __name__ == "__main__":
     modes.add_argument("--textured", action="store_true", help="map Battlefield materials")
     modes.add_argument("--reflections", action="store_true", help="include secondary layers")
     modes.add_argument("--background", action="store_true", help="include reflections and sky")
-    parser.add_argument("--timeout", type=int, default=20)
+    modes.add_argument("--animated", action="store_true", help="play the first sky rotation loop")
+    parser.add_argument("--timeout", type=int)
     args = parser.parse_args()
-    if (args.textured or args.reflections or args.background) and not args.iso:
+    if args.timeout is None:
+        args.timeout = 180 if args.animated else 20
+    if (args.textured or args.reflections or args.background or args.animated) and not args.iso:
         parser.error("Battlefield material modes require --iso")
     with tempfile.TemporaryDirectory(prefix="native-vita-") as temp:
         raise SystemExit(run(args, Path(temp)))

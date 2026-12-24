@@ -15,6 +15,7 @@ python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --textured --timeout 30
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --reflections --timeout 30
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --background --timeout 30
+python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --animated
 ```
 
 `MLNAT0001` builds `C_MTXMultVec`, `C_MTXCopy`, `C_MTXConcat`, `HSD_MtxSRT`
@@ -41,9 +42,16 @@ dual-layer materials use only their base map in this comparison mode.
 GXM multiplies the shared CMPR gradient into RGB at equal depth on 142
 triangles. `--background` also draws the initial model 1 sky strip (456
 triangles) using its RGB565 map and material opacity before the foreground.
-The fixed camera shows a subtle dark gradient. This is a static probe, not
-the full GameCube lighting or texture combiner, animated sky transitions,
-game boot or gameplay.
+The fixed camera shows a subtle dark gradient.
+
+`--animated` reads model 1's first joint animation and applies the drawable
+joint's linear Z rotation to the cached sky mesh and reflection coordinates.
+The two packed keys span 3,600 ticks, but the looping clip rewinds at 400.
+After warm-up the probe advances one tick per draw, not by wall-clock time.
+It checks full frames and sky samples at ticks 0, 100, 200, 300 and 400.
+The endpoints must match `--background` exactly. This mode defaults to a
+180-second timeout. It does not run the event track, sky transitions, full
+GameCube lighting or texture combiner, game boot or gameplay.
 
 The Windows runner uses stock Vita3K's **windowed** SDL frontend (build 4221)
 and Vulkan. It copies the runtime into a temporary directory, creates a fresh

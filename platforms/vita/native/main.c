@@ -41,14 +41,14 @@ static int draw_flat(const vita2d_color_vertex* stage, unsigned count, unsigned 
 }
 
 static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
-                        enum StageMode textured, int verify)
+                        enum StageMode textured, unsigned tick, int verify)
 {
     const unsigned int ink = RGBA8(32, 208, 176, 255);
     const unsigned int background = RGBA8(12, 18, 32, 255);
     vita2d_set_clear_color(background);
     vita2d_start_drawing();
     vita2d_clear_screen();
-    int result = textured ? draw_textured_battlefield() : draw_flat(stage, count, ink);
+    int result = textured ? draw_textured_battlefield(tick) : draw_flat(stage, count, ink);
     vita2d_end_drawing();
     if (result) {
         report("NATIVE FAIL draw");
@@ -71,8 +71,12 @@ static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
     unsigned expected = textured ? RGBA8(248, 246, 251, 255) :
                         stage ? RGBA8(102, 180, 192, 255) : ink;
     unsigned center = pixels[272 * fb.pitch + 480];
-    unsigned expected_corner = textured == Background ? RGBA8(14, 19, 26, 194) : background;
-    unsigned expected_center = textured == Background ? RGBA8(17, 20, 29, 194) : background;
+    unsigned expected_corner = textured >= Background ? RGBA8(14, 19, 26, 194) : background;
+    unsigned expected_center = textured >= Background ? RGBA8(17, 20, 29, 194) : background;
+    if (textured == Animated) {
+        if (tick == 100 || tick == 300) expected_corner = RGBA8(17, 20, 29, 194);
+        if (tick == 200) expected_corner = RGBA8(14, 19, 29, 194);
+    }
     if (sample != expected || corner != expected_corner ||
         (stage && center != expected_center)) {
         char message[96];
@@ -81,7 +85,10 @@ static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
         report(message);
         return 1;
     }
-    int fd = sceIoOpen("ux0:data/MLNAT0001.rgba",
+    char path[64] = "ux0:data/MLNAT0001.rgba";
+    if (textured == Animated)
+        snprintf(path, sizeof(path), "ux0:data/MLNAT0001-%u.rgba", tick);
+    int fd = sceIoOpen(path,
                        SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
     if (fd < 0) {
         report("NATIVE FAIL capture open");
@@ -110,7 +117,7 @@ int main(void)
     if (mode) {
         int value = fgetc(mode);
         if (value == EOF && feof(mode)) value = Textured;
-        if (fclose(mode) || value < Textured || value > Background) {
+        if (fclose(mode) || value < Textured || value > Animated) {
             report("NATIVE FAIL mode");
             return 1;
         }
@@ -133,12 +140,17 @@ int main(void)
     }
     int result = 0;
     for (int frame = 1; frame <= 60 && !result; ++frame) {
-        result = draw_fixture(stage, count, textured, frame == 60);
+        result = draw_fixture(stage, count, textured, 0, frame == 60);
+    }
+    if (textured == Animated) {
+        for (unsigned tick = 1; tick <= 400 && !result; ++tick)
+            result = draw_fixture(stage, count, textured, tick, tick % 100 == 0);
     }
     // The queue is drained. Let process exit reclaim this one-shot context;
     // vita2d_fini hangs on stock Vita3K 4221 after framebuffer readback.
     if (!result)
-        result = report(textured == Background ? "NATIVE PASS background" :
+        result = report(textured == Animated ? "NATIVE PASS animated" :
+                        textured == Background ? "NATIVE PASS background" :
                         textured == Reflections ? "NATIVE PASS reflections" :
                         textured ? "NATIVE PASS textured" :
                         stage ? "NATIVE PASS Battlefield" : "NATIVE PASS pixels");

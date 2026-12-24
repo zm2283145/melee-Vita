@@ -20,6 +20,15 @@ static float uv[ARRAY_SIZE(mesh) * 2];
 static const unsigned char* records[ARRAY_SIZE(mesh)];
 static vita2d_texture_vertex mapped[ARRAY_SIZE(mesh)];
 static vita2d_texture_vertex sky_vertices[456 * 3];
+static struct {
+    Mtx parent;
+    Vec scale, rotation, translation;
+    Vec points[ARRAY_SIZE(sky_vertices)];
+    const unsigned char* normals;
+    const unsigned char* records[ARRAY_SIZE(sky_vertices)];
+    float start, slope;
+    unsigned period;
+} sky_anim;
 static vita2d_texture_vertex reflected[142 * 3];
 static unsigned reflected_vertices;
 
@@ -204,6 +213,46 @@ static void sky_uv(const unsigned char* normals, const unsigned char* record,
     }
 }
 
+// grAnime_801C8138 selects animation zero. Follow the drawable branch,
+// not the sibling carrying the stage event track.
+static int load_sky_animation(const unsigned char* model)
+{
+    const unsigned char* root = link_at(link_at(model + 4));
+    const unsigned char* branch = link_at(link_at(link_at(root)) + 4);
+    const unsigned char* aobj = link_at(link_at(branch) + 8);
+    const unsigned char* track = link_at(aobj + 8);
+    const unsigned char* keys = link_at(track + 16);
+    // HSD_A_J_ROTZ, two HSD_A_OP_LIN keys, little-endian S16.9 values
+    // and a two-byte base-128 wait. Only this pinned track is supported.
+    if (!link_at(model + 0x28)[0] || scalar(aobj + 4) != 400 ||
+        word(track + 4) != 8 || scalar(track + 8) != 0 ||
+        track[12] != 3 || track[13] != 0x29 || keys[0] != 0x12 ||
+        !(keys[3] & 0x80) || (keys[4] & 0x80) || keys[7]) return -31;
+    unsigned wait = (keys[3] & 0x7f) | (keys[4] << 7);
+    sky_anim.period = (unsigned) scalar(aobj + 4);
+    if (wait < sky_anim.period) return -31;
+    sky_anim.start = (int16_t) (keys[1] | keys[2] << 8) / 512.0f;
+    float end = (int16_t) (keys[5] | keys[6] << 8) / 512.0f;
+    sky_anim.slope = (end - sky_anim.start) / wait;
+    return 0;
+}
+
+static void transform_sky(float angle)
+{
+    Mtx local;
+    Mtx44 world = { 0 };
+    sky_anim.rotation.z = angle;
+    HSD_MtxSRT(local, &sky_anim.scale, &sky_anim.rotation, &sky_anim.translation, NULL);
+    C_MTXConcat(sky_anim.parent, local, world);
+    for (unsigned i = 0; i < sky.count; ++i) {
+        Vec v;
+        float st[2];
+        C_MTXMultVec(world, &sky_anim.points[i], &v);
+        sky_uv(sky_anim.normals, sky_anim.records[i], world, st);
+        sky_vertices[i] = (vita2d_texture_vertex){ v.x, v.y, 0, st[0], st[1] };
+    }
+}
+
 static int draw_reflection(SceGxmContext* context, const struct Material* m)
 {
     size_t size = m->count * sizeof(*reflected);
@@ -223,10 +272,12 @@ static int draw_reflection(SceGxmContext* context, const struct Material* m)
     return failed ? -2 : 0;
 }
 
-int draw_textured_battlefield(void)
+int draw_textured_battlefield(unsigned tick)
 {
     SceGxmContext* context = vita2d_get_context();
     if (sky.texture) {
+        if (sky_anim.period)
+            transform_sky(sky_anim.start + sky_anim.slope * (tick % sky_anim.period));
         void* vertices = vita2d_pool_memalign(sizeof(sky_vertices), 16);
         if (!vertices) return -1;
         memcpy(vertices, sky_vertices, sizeof(sky_vertices));
@@ -299,6 +350,10 @@ static int visit(unsigned char* joint, Mtx parent, unsigned* count, enum StageMo
                 if (result) return result;
                 unsigned alpha = (unsigned) (scalar(link_at(m + 12) + 12) * 255 + 0.5f);
                 sky.color = RGBA8(255, 255, 255, alpha);
+                C_MTXCopy(parent, sky_anim.parent);
+                sky_anim.scale = scale;
+                sky_anim.rotation = rotation;
+                sky_anim.translation = translation;
                 material = &sky;
             } else if (mode != Geometry) {
                 int result = load_material(link_at(d + 8), *count, mode);
@@ -328,11 +383,9 @@ static int visit(unsigned char* joint, Mtx parent, unsigned* count, enum StageMo
                     if (material) {
                         ++material->count;
                         if (backdrop) {
-                            float st[2];
-                            sky_uv(normals, records[i], world, st);
-                            sky_vertices[index] = (vita2d_texture_vertex){
-                                v.x, v.y, 0, st[0], st[1]
-                            };
+                            sky_anim.points[index] = src;
+                            sky_anim.normals = normals;
+                            sky_anim.records[index] = records[i];
                             continue;
                         }
                         v.z = 0.5f + v.z / 128.0f;
@@ -421,11 +474,17 @@ int load_battlefield(const vita2d_color_vertex** vertices, enum StageMode mode)
                 if (reflected_vertices != ARRAY_SIZE(reflected)) return -29;
                 if (prepare_multiply() < 0) return -27;
             }
-            if (mode == Background) {
+            if (mode >= Background) {
                 unsigned sky_count = 0;
                 result = visit(link_at(models + 0x34), camera, &sky_count, mode, 1);
                 if (result) return result;
                 if (sky_count != ARRAY_SIZE(sky_vertices)) return -30;
+                if (mode == Animated) {
+                    result = load_sky_animation(models + 0x34);
+                    if (result) return result;
+                } else {
+                    transform_sky(sky_anim.rotation.z);
+                }
             }
             unsigned mapped_count = 0, reflected_count = 0;
             for (unsigned j = 0; j < material_count; ++j) {

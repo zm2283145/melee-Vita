@@ -270,7 +270,7 @@ int draw_textured_battlefield(unsigned tick)
                 vita2d_draw_array(SCE_GXM_PRIMITIVE_TRIANGLES, vertices, m->count);
             }
         }
-        if (!pass && draw_giga_bowser()) return -3;
+        if (!pass && draw_giga_bowser(tick)) return -3;
     }
     sceGxmSetFrontDepthFunc(context, SCE_GXM_DEPTH_FUNC_ALWAYS);
     sceGxmSetBackDepthFunc(context, SCE_GXM_DEPTH_FUNC_ALWAYS);
@@ -478,8 +478,8 @@ int load_battlefield(const vita2d_color_vertex** vertices, enum StageMode mode)
     if (material_count != ARRAY_SIZE(materials) || mapped_count != 5770 * 3 ||
         reflected_count != 424 * 3)
         return -25;
-    if (mode == GigaBowser) {
-        result = load_giga_bowser(camera);
+    if (mode == GigaBowser || mode == GigaIdle) {
+        result = load_giga_bowser(camera, mode == GigaIdle);
         if (result) return result;
     }
     return count;

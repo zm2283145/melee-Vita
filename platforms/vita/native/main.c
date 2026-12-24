@@ -81,8 +81,9 @@ static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
         if (tick == 200) expected_corner = RGBA8(14, 19, 29, 194);
     }
     if (textured == GigaBowser) expected_center = RGBA8(120, 106, 58, 255);
+    int wrong_center = textured == GigaIdle ? center == expected_center : center != expected_center;
     if (sample != expected || (!(overlay_time && textured == Animated) &&
-        (corner != expected_corner || (stage && center != expected_center)))) {
+        (corner != expected_corner || (stage && wrong_center)))) {
         char message[96];
         snprintf(message, sizeof(message), "NATIVE FAIL pixels %08x %08x %08x",
                  sample, corner, center);
@@ -90,7 +91,7 @@ static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
         return 1;
     }
     char path[64] = "ux0:data/MLNAT0001.rgba";
-    if (textured == Animated && !overlay_time)
+    if ((textured == Animated || textured == GigaIdle) && !overlay_time)
         snprintf(path, sizeof(path), "ux0:data/MLNAT0001-%u.rgba", tick);
     int fd = sceIoOpen(path,
                        SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
@@ -121,7 +122,7 @@ int main(void)
     if (mode) {
         int value = fgetc(mode);
         if (value == EOF && feof(mode)) value = Textured;
-        if (fclose(mode) || value < Textured || value > GigaBowser) {
+        if (fclose(mode) || value < Textured || value > GigaIdle) {
             report("NATIVE FAIL mode");
             return 1;
         }
@@ -166,15 +167,19 @@ int main(void)
     } else {
         for (int frame = 1; frame <= 60 && !result; ++frame)
             result = draw_fixture(stage, count, textured, 0, frame == 60, 0);
-        if (textured == Animated) {
-            for (unsigned tick = 1; tick <= 400 && !result; ++tick)
-                result = draw_fixture(stage, count, textured, tick, tick % 100 == 0, 0);
+        if (textured == Animated || textured == GigaIdle) {
+            unsigned end = textured == Animated ? 400 : 200;
+            for (unsigned tick = 1; tick <= end && !result; ++tick) {
+                int capture = tick % (end / 4) == 0 || (textured == GigaIdle && tick == 199);
+                result = draw_fixture(stage, count, textured, tick, capture, 0);
+            }
         }
     }
     // The queue is drained. Let process exit reclaim this one-shot context;
     // vita2d_fini hangs on stock Vita3K 4221 after framebuffer readback.
     if (!result)
-        result = report(textured == GigaBowser ? "NATIVE PASS giga-bowser" :
+        result = report(textured == GigaIdle ? "NATIVE PASS giga-idle" :
+                        textured == GigaBowser ? "NATIVE PASS giga-bowser" :
                         textured == Animated ? "NATIVE PASS animated" :
                         textured == Background ? "NATIVE PASS background" :
                         textured == Reflections ? "NATIVE PASS reflections" :

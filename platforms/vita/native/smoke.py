@@ -80,6 +80,16 @@ def check_frame(path, battlefield=False, textured=0, tick=0):
                     offset = (y * 960 + x) * 4
                     if frame[offset:offset + 3] != bytes(rgb):
                         return f"Giga Bowser placement mismatch at ({x}, {y})"
+            if textured == 6:
+                # Shell spikes rise and fall while the near foot stays planted.
+                top = next((y for y in range(180, 240)
+                            if frame[(y * 960 + 470) * 4:(y * 960 + 470) * 4 + 3]
+                            != bytes((17, 20, 29))), None)
+                if top != {0: 204, 50: 209, 100: 206, 150: 210, 199: 205}[tick]:
+                    return f"Wait1 shell height mismatch: {top}"
+                foot = (311 * 960 + 450) * 4
+                if frame[foot] < 180 or frame[foot + 1] < 180:
+                    return "Wait1 foot missing from platform"
             if textured == 3:
                 sky = {
                     0: ((14, 19, 26), (16, 20, 28)),
@@ -100,6 +110,11 @@ def check_frame(path, battlefield=False, textured=0, tick=0):
                 (3, 200): "96eb704b69cd8f7a74b2b037c53a206a1fa5769f10b41d4baa53a32334cf55a7",
                 (3, 300): "68e6f387bb8633d03ec80da778d194ab5a404cf1622a703105320d791744a4c6",
                 (5, 0): "a29ba8790a3771a0631f9aad802d4e52ed19a544157b248e6330aafb471852a6",
+                (6, 0): "d0c7e0bba2af6bdb06de5ac035714f975a32f16561d8d4e6e23c0a9c420c092c",
+                (6, 50): "3c6eb94f18e60575cda77954e96b1b7f1468f73b937a287de852285b2f9467a5",
+                (6, 100): "da8dfde4dff91f2e1b659eee6a401bd467c615878af85162da73e1b9084fe80f",
+                (6, 150): "712a80c0ee54b4bde0d73454dc61d5523aeac0f6e4c5bf296165cb7295fb981a",
+                (6, 199): "57743420487c7ee2362ed64e1009d4cf8f22d422a22db41f8f64f9f26799d9a2",
             }
             if digest != digests[textured, tick]:
                 return f"unexpected textured frame {digest}"
@@ -120,9 +135,11 @@ def check_frame(path, battlefield=False, textured=0, tick=0):
     return None
 
 
-def check_animation(data):
-    for tick in range(0, 401, 100):
-        reason = check_frame(data / f"MLNAT0001-{tick}.rgba", True, 3, tick % 400)
+def check_animation(data, idle=False):
+    ticks = (0, 50, 100, 150, 199, 200) if idle else (0, 100, 200, 300, 400)
+    for tick in ticks:
+        reason = check_frame(data / f"MLNAT0001-{tick}.rgba", True,
+                             6 if idle else 3, tick % ticks[-1])
         if reason:
             return f"tick {tick}: {reason}"
     return None
@@ -155,10 +172,18 @@ def run(args, root):
     (data / "MLNAT0001.duration").write_bytes(bytes([args.interactive]))
     if args.iso:
         (data / "GrNBa.dat").write_bytes(read_archive(args.iso, "GrNBa.dat", 452171))
-    if args.giga_bowser:
+    if args.giga_bowser or args.giga_idle:
         for filename, size in (("PlGk.dat", 197037), ("PlGkNr.dat", 515320)):
             (data / filename).write_bytes(read_archive(args.iso, filename, size))
-    mode = (5 if args.giga_bowser else 4 if args.animated else 3 if args.background else
+    if args.giga_idle:
+        animations = read_archive(args.iso, "PlGkAJ.dat", 1588576)
+        # Wait1 is the first standalone DAT in the pinned animation bank.
+        size = int.from_bytes(animations[:4], "big")
+        if size != 10984:
+            raise ValueError("unexpected Giga Bowser Wait1 length")
+        (data / "PlGkWait1.dat").write_bytes(animations[:size])
+    mode = (6 if args.giga_idle else 5 if args.giga_bowser else
+            4 if args.animated else 3 if args.background else
             2 if args.reflections else int(args.textured))
     if mode:
         (data / "MLNAT0001.textured").write_bytes(bytes([mode]))
@@ -186,7 +211,7 @@ def run(args, root):
     ]
     marker = data / "MLNAT0001.txt"
     target = ("Battlefield" if args.iso else "pixels", "textured", "reflections",
-              "background", "animated", "giga-bowser")[mode]
+              "background", "animated", "giga-bowser", "giga-idle")[mode]
     deadline = time.monotonic() + args.timeout
     with subprocess.Popen(command, cwd=root, env=env) as process:
         try:
@@ -200,12 +225,13 @@ def run(args, root):
                     if status == 0 and lines == ["NATIVE START", f"NATIVE PASS {target}"]:
                         if args.interactive:
                             reason = check_overlay(data / "MLNAT0001.rgba")
-                        elif args.animated:
-                            reason = check_animation(data)
+                        elif args.giga_idle or args.animated:
+                            reason = check_animation(data, args.giga_idle)
                         else:
                             reason = check_frame(data / "MLNAT0001.rgba", bool(args.iso), mode)
                         if reason is None:
                             detail = ("interactive FPS/MS overlay" if args.interactive else
+                                      "6 frames, ticks 0-200" if args.giga_idle else
                                       "5 frames, ticks 0-400" if args.animated else "full 960x544 frame")
                             print(f"NATIVE PASS {target}: {detail}")
                             return 0
@@ -237,6 +263,7 @@ if __name__ == "__main__":
     modes.add_argument("--background", action="store_true", help="include reflections and sky")
     modes.add_argument("--animated", action="store_true", help="play the first sky rotation loop")
     modes.add_argument("--giga-bowser", action="store_true", help="draw Giga Bowser in bind pose")
+    modes.add_argument("--giga-idle", action="store_true", help="play Giga Bowser's Wait1 clip")
     parser.add_argument("--interactive", type=int, nargs="?", const=30, metavar="SECONDS",
                         help="show guest FPS and frame time for 1-255 seconds (default 30)")
     parser.add_argument("--timeout", type=int)
@@ -245,9 +272,10 @@ if __name__ == "__main__":
         parser.error("--interactive requires 1-255 seconds")
     args.interactive = args.interactive or 0
     if args.timeout is None:
-        args.timeout = args.interactive + 20 if args.interactive else 180 if args.animated else 20
+        args.timeout = args.interactive + 20 if args.interactive else (
+            180 if args.animated or args.giga_idle else 20)
     if (args.textured or args.reflections or args.background or args.animated
-            or args.giga_bowser) and not args.iso:
+            or args.giga_bowser or args.giga_idle) and not args.iso:
         parser.error("Battlefield material modes require --iso")
     with tempfile.TemporaryDirectory(prefix="native-vita-") as temp:
         raise SystemExit(run(args, Path(temp)))

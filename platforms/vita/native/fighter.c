@@ -1,10 +1,15 @@
 #include "model.h"
 #include "../gx_decoder.h"
+#include "../figatree.h"
 
 #include <math.h>
 
 enum { JointCount = 76, ObjectCount = 124, VisibleCount = 50, TriangleCount = 5345 };
 static unsigned char fighter[197037], costume[515320];
+static unsigned char animation[10984], *wait_tree;
+static struct melee_vita_joint_pose poses[JointCount + 1];
+static Mtx44 view;
+static Mtx identity = { {1,0,0,0}, {0,1,0,0}, {0,0,1,0} };
 static struct {
     const unsigned char* joint;
     Mtx44 world;
@@ -13,8 +18,23 @@ static struct {
 static unsigned bone_count, batch_count, vertex_count;
 static struct Material batches[VisibleCount];
 static vita2d_texture_vertex vertices[TriangleCount * 3];
+static Vec sources[TriangleCount * 3];
+static uint8_t indices[TriangleCount * 3];
+static struct {
+    const unsigned char* envelopes;
+    unsigned bone, first, count;
+} polygons[76];
+static unsigned polygon_count;
 
-static int bind_joints(const unsigned char* joint, Mtx parent)
+static Vec apply_channels(Vec base, const float values[3], unsigned mask)
+{
+    if (mask & 1) base.x = values[0];
+    if (mask & 2) base.y = values[1];
+    if (mask & 4) base.z = values[2];
+    return base;
+}
+
+static int pose_joints(const unsigned char* joint, Mtx parent, Vec* parent_scale)
 {
     for (; joint; joint = link_at(joint + 12)) {
         if (bone_count == JointCount) return -41;
@@ -22,8 +42,12 @@ static int bind_joints(const unsigned char* joint, Mtx parent)
         bones[index].joint = joint;
         Vec rotation = vector(joint + 20), scale = vector(joint + 32);
         Vec translation = vector(joint + 44);
+        const struct melee_vita_joint_pose* pose = &poses[index];
+        rotation = apply_channels(rotation, pose->rotation, pose->value_mask);
+        translation = apply_channels(translation, pose->translation, pose->value_mask >> 4);
+        scale = apply_channels(scale, pose->scale, pose->value_mask >> 7);
         Mtx local;
-        HSD_MtxSRT(local, &scale, &rotation, &translation, NULL);
+        HSD_MtxSRT(local, &scale, &rotation, &translation, parent_scale);
         C_MTXConcat(parent, local, bones[index].world);
         const unsigned char* inverse = link_at(joint + 56);
         if (inverse) {
@@ -33,7 +57,13 @@ static int bind_joints(const unsigned char* joint, Mtx parent)
                     bind[r][c] = scalar(inverse + 4 * (4 * r + c));
             C_MTXConcat(bones[index].world, bind, bones[index].skin);
         }
-        int result = bind_joints(link_at(joint + 8), bones[index].world);
+        // Wait1 uses HSD's non-classical scale on this joint hierarchy.
+        if (parent_scale) {
+            scale.x *= parent_scale->x;
+            scale.y *= parent_scale->y;
+            scale.z *= parent_scale->z;
+        }
+        int result = pose_joints(link_at(joint + 8), bones[index].world, &scale);
         if (result) return result;
     }
     return 0;
@@ -67,21 +97,23 @@ static int make_palette(const unsigned char* list, Mtx44 palette[10])
     return count;
 }
 
-static int append_polygon(const unsigned char* p, Mtx44 world, Mtx44 view,
+static int append_polygon(const unsigned char* p, unsigned bone,
                           struct Material* batch, int tex1)
 {
     // Largest expanded PObj in the selected costume is 333 triangles.
     static float positions[999 * 3], uv[999 * 2];
-    static uint8_t indices[999];
     static const unsigned char* records[999];
     uint32_t n;
+    if (polygon_count == ARRAY_SIZE(polygons)) return -43;
+    unsigned capacity = ARRAY_SIZE(vertices) - vertex_count;
     int result = melee_vita_gx_extract_mesh(p, costume + 32, word(costume + 4),
-        positions, uv, indices, records, ARRAY_SIZE(indices), &n);
-    if (result || n > ARRAY_SIZE(vertices) - vertex_count) return -43;
-    Mtx44 palette[10] = { 0 };
-    const unsigned char* list = link_at(p + 20);
-    int slots = list ? make_palette(list, palette) : 0;
-    if (list && slots <= 0) return -42;
+        positions, uv, indices + vertex_count, records,
+        capacity < ARRAY_SIZE(records) ? capacity : ARRAY_SIZE(records), &n);
+    if (result) return -43;
+    polygons[polygon_count].envelopes = link_at(p + 20);
+    polygons[polygon_count].bone = bone;
+    polygons[polygon_count].first = vertex_count;
+    polygons[polygon_count++].count = n;
     const unsigned char* tex = NULL;
     if (tex1) {
         // PNMTXIDX, POS, NBT, TEX0, TEX1; the first map is bump data.
@@ -90,10 +122,7 @@ static int append_polygon(const unsigned char* p, Mtx44 world, Mtx44 view,
         tex = link_at(desc + 20);
     }
     for (unsigned i = 0; i < n; ++i) {
-        if (list && (indices[i] % 3 || indices[i] / 3 >= slots)) return -42;
-        Vec src = { positions[3*i], positions[3*i+1], positions[3*i+2] }, model, v;
-        C_MTXMultVec(list ? palette[indices[i] / 3] : world, &src, &model);
-        C_MTXMultVec(view, &model, &v);
+        sources[vertex_count] = (Vec){ positions[3*i], positions[3*i+1], positions[3*i+2] };
         float s = uv[2*i], t = uv[2*i+1];
         if (tex) {
             const unsigned char* st = tex + 4 * (records[i][7] * 256 + records[i][8]);
@@ -101,7 +130,7 @@ static int append_polygon(const unsigned char* p, Mtx44 world, Mtx44 view,
             t = (int16_t) word(st) / 8192.0f;
         }
         vertices[vertex_count++] = (vita2d_texture_vertex){
-            v.x, v.y, 0.5f + v.z / 128.0f,
+            0, 0, 0,
             (s + batch->offset_s) * batch->scale_s,
             (t + batch->offset_t) * batch->scale_t
         };
@@ -110,7 +139,43 @@ static int append_polygon(const unsigned char* p, Mtx44 world, Mtx44 view,
     return 0;
 }
 
-int load_giga_bowser(Mtx camera)
+static int skin_mesh(void)
+{
+    for (unsigned p = 0; p < polygon_count; ++p) {
+        Mtx44 palette[10] = { 0 };
+        const unsigned char* list = polygons[p].envelopes;
+        int slots = list ? make_palette(list, palette) : 0;
+        if (list && slots <= 0) return -42;
+        unsigned end = polygons[p].first + polygons[p].count;
+        for (unsigned i = polygons[p].first; i < end; ++i) {
+            unsigned slot = indices[i] / 3;
+            if (list && (indices[i] % 3 || slot >= (unsigned) slots)) return -42;
+            Vec model, v;
+            C_MTXMultVec(list ? palette[slot] : bones[polygons[p].bone].world,
+                         &sources[i], &model);
+            C_MTXMultVec(view, &model, &v);
+            vertices[i].x = v.x;
+            vertices[i].y = v.y;
+            vertices[i].z = 0.5f + v.z / 128.0f;
+        }
+    }
+    return 0;
+}
+
+static int sample_idle(unsigned tick)
+{
+    uint32_t joints, tracks;
+    unsigned frame = tick % (unsigned) scalar(wait_tree + 8);
+    int result = melee_vita_figatree_sample(wait_tree, animation + 32, word(animation + 4),
+        frame, poses, ARRAY_SIZE(poses), &joints, &tracks);
+    if (result || joints != JointCount || tracks != 141) return -48;
+    const unsigned char* root = bones[0].joint;
+    bone_count = 0;
+    if (pose_joints(root, identity, NULL) || bone_count != JointCount) return -41;
+    return skin_mesh();
+}
+
+int load_giga_bowser(Mtx camera, int idle)
 {
     static const unsigned char fighter_hash[32] = {
         0xd5,0xab,0xcb,0x67,0x3e,0x2d,0xd8,0x31,0x23,0x71,0x34,0x50,0x3a,0xb5,0x73,0xc1,
@@ -141,12 +206,10 @@ int load_giga_bowser(Mtx camera)
         visible[id] = 1;
     }
 
-    Mtx identity = { {1,0,0,0}, {0,1,0,0}, {0,0,1,0} };
     Mtx face_right = { {0,0,1,0}, {0,1,0,0}, {-1,0,0,0} };
-    Mtx44 view = { 0 };
     C_MTXConcat(camera, face_right, view);
-    if (bind_joints(root, identity) || bone_count != JointCount) return -41;
-    unsigned object = 0, polygons = 0, textured = 0;
+    if (pose_joints(root, identity, NULL) || bone_count != JointCount) return -41;
+    unsigned object = 0, textured = 0;
     for (unsigned i = 0; i < bone_count; ++i) {
         for (const unsigned char* d = link_at(bones[i].joint + 16); d; d = link_at(d + 4)) {
             if (object >= ObjectCount) return -45;
@@ -165,20 +228,29 @@ int load_giga_bowser(Mtx camera)
                 ++textured;
             }
             for (const unsigned char* p = link_at(d + 12); p; p = link_at(p + 4)) {
-                result = append_polygon(p, bones[i].world, view, batch, t && word(t + 12) == 5);
+                result = append_polygon(p, i, batch, t && word(t + 12) == 5);
                 if (result) return result;
-                ++polygons;
             }
             ++batch_count;
         }
     }
-    if (object != ObjectCount || batch_count != VisibleCount || polygons != 76 ||
+    if (object != ObjectCount || batch_count != VisibleCount || polygon_count != ARRAY_SIZE(polygons) ||
         textured != 40 || vertex_count != ARRAY_SIZE(vertices)) return -46;
-    return 0;
+    if (!idle) return skin_mesh();
+    static const unsigned char wait_hash[32] = {
+        0xcf,0x3f,0xce,0x89,0x30,0x66,0xb9,0x6c,0x64,0x41,0x48,0x07,0xa3,0x28,0x63,0xbd,
+        0x0e,0x7d,0x75,0x62,0x2e,0x0d,0x2e,0xea,0x02,0xa5,0xc7,0x95,0xec,0x5c,0xcd,0x22
+    };
+    result = load_archive("ux0:data/PlGkWait1.dat", animation, sizeof(animation),
+                          wait_hash, "PlyGkoopa5K_Share_ACTION_Wait1_figatree", &wait_tree);
+    if (result <= 0) return result ? result : -47;
+    if (scalar(wait_tree + 8) != 200) return -47;
+    return sample_idle(0);
 }
 
-int draw_giga_bowser(void)
+int draw_giga_bowser(unsigned tick)
 {
+    if (wait_tree && tick && sample_idle(tick)) return -48;
     for (unsigned i = 0; i < batch_count; ++i) {
         const struct Material* m = &batches[i];
         const vita2d_texture_vertex* src = vertices + m->first;

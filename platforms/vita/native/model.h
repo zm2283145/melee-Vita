@@ -47,5 +47,5 @@ int load_archive(const char* path, unsigned char* archive, size_t capacity,
                  const unsigned char expected[32], const char* name, unsigned char** root);
 int load_map(struct Material* material, const unsigned char* t,
              const struct Material* cache, unsigned count);
-int load_giga_bowser(Mtx camera);
-int draw_giga_bowser(void);
+int load_giga_bowser(Mtx camera, int idle);
+int draw_giga_bowser(unsigned tick);

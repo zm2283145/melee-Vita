@@ -18,6 +18,7 @@ python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --animated
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --giga-bowser --timeout 40
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --giga-bowser --interactive 30
+python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --giga-idle
 ```
 
 Add `--interactive [SECONDS]` to any probe to display the in-game FPS/MS
@@ -34,7 +35,7 @@ Git object `cf1955f4cc84b60289d83509cea5031749318946`, not the checkout's
 working files. It omits the PowerPC assembly and uses standard C assertions.
 Without `--iso` the probe draws a synthetic triangle. With `--iso` the runner
 reads the GALE01 Rev 2 filesystem and copies `GrNBa.dat` into the temporary
-profile. Only `--giga-bowser` also reads `PlGk.dat` and `PlGkNr.dat`.
+profile. Both boss modes also read `PlGk.dat` and `PlGkNr.dat`.
 The guest verifies each exact archive digest before
 relocating pointers (`-12` means a digest mismatch). It follows `map_head`
 to Battlefield foreground model 6, applies the static joint transforms and
@@ -71,9 +72,19 @@ faces right at the stage origin with no extra scale. Model group 0, variant
 5,345 triangles in 50 fighter draws. Forty drawables use CMPR diffuse maps
 (including TEX1 when TEX0 is a bump map). Five are untextured and five
 reflection-only materials use diffuse color instead. Bump mapping, fighter
-lighting, animation, collision and controls are not implemented. The runner
+lighting, collision and controls are not implemented. The runner
 checks the tail, crest, torso, foot and surrounding stage against the fixed
 camera capture, as well as the full frame digest.
+
+`--giga-idle` additionally extracts just the first 10,984-byte segment of
+`PlGkAJ.dat` into the temporary profile. It samples the original `Wait1`
+FigaTree (114 rotation, 26 translation and one scale track on 59 joints).
+Untracked channels retain their bind values. Each tick updates the hierarchy
+and skins the cached vertices without decoding textures or polygons again.
+The probe repeats the 200-tick clip on a static Battlefield, not the game's
+idle selection or action state machine. It checks shell movement, foot
+placement and exact frames at ticks 0, 50, 100, 150, 199 and 200, including
+the return to tick 0. Add `--interactive 60` to watch with the FPS/MS panel.
 
 The Windows runner uses stock Vita3K's **windowed** SDL frontend (build 4221)
 and Vulkan. It copies the runtime into a temporary directory, creates a fresh

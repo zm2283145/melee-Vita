@@ -20,6 +20,7 @@ python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --giga-bowser --interactive 30
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --giga-idle
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --giga-walk --interactive 60
+python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --giga-walk --interactive 23 --replay
 ```
 
 Add `--interactive [SECONDS]` to any probe to display the in-game FPS/MS
@@ -98,13 +99,27 @@ attributes, the Rev 2 common walk thresholds and the original WalkSlow,
 WalkMiddle and WalkFast clips from `PlGkAJ.dat`. It scales playback by
 ground speed and preserves stride phase when changing gaits.
 
+Press **Cross** to jump. Release during the six-tick startup for a short
+hop or hold for a full jump. Steer in the air with the same horizontal
+controls. The demo uses `Squat` for startup, `JumpF` or `JumpB` for launch,
+`Fall` after walking off a platform or exhausting the jump clip, and
+`Landing` for the 30-tick recovery. It applies the boss's launch velocity,
+gravity, terminal speed and drift attributes. There is no midair jump.
+
 The fighter origin stops at the ends of Battlefield's three connected
-main-floor lines in `coll_data` (x = -85.5 to 85.5, y = 0). The model can
-overhang the edge. Turns are immediate; there is no teeter, falling, jumping,
-platform traversal, combat or match loop. Without `--interactive`, the
-runner replays 700 controller samples through the same update and checks
-the crest position and exact images at ten checkpoints, including release,
-reversal and both edges.
+main-floor lines in `coll_data` (x = -85.5 to 85.5, y = 0). Jumping can
+carry it beyond the edge. The three one-way platforms at y = 34 and 68
+catch the origin only on descent. Walk off a platform to fall. The view
+tracks upward above y = 38. Missing the stage resets the fighter at center
+below y = -60, without a stock system. This is point collision, not the full
+collision box, ledge, camera or match logic. Turns are immediate and landing
+stops horizontal motion. There is no combat.
+
+Without `--interactive`, `--giga-walk` checks 41 rendered checkpoints over
+1,315 controller samples, including the jump arc, recovery, return to walking
+and platform traversal. Add `--interactive 23 --replay` to present each step
+with the timing panel instead of reading back each checkpoint. Input stays
+neutral after the sequence ends. Omit `--replay` for live control.
 
 The Windows runner uses stock Vita3K's **windowed** SDL frontend (build 4221)
 and Vulkan. It copies the runtime into a temporary directory, creates a fresh

@@ -219,12 +219,20 @@ static void transform_sky(float angle)
     }
 }
 
-static int draw_reflection(SceGxmContext* context, const struct Material* m)
+static void copy_textured(vita2d_texture_vertex* dst, const vita2d_texture_vertex* src,
+                          unsigned count, unsigned offset)
+{
+    memcpy(dst, src, count * sizeof(*src));
+    if (offset)
+        for (unsigned i = 0; i < count; ++i) dst[i].y += offset;
+}
+
+static int draw_reflection(SceGxmContext* context, const struct Material* m, unsigned offset)
 {
     size_t size = m->count * sizeof(*reflected);
     void* vertices = vita2d_pool_memalign(size, 16);
     if (!vertices) return -1;
-    memcpy(vertices, reflected + m->reflection_start, size);
+    copy_textured(vertices, reflected + m->reflection_start, m->count, offset);
     // Reuse the preceding base draw's vertex program and orthographic matrix.
     sceGxmSetFragmentProgram(context, multiply);
     sceGxmSetFrontDepthFunc(context, SCE_GXM_DEPTH_FUNC_EQUAL);
@@ -240,6 +248,7 @@ static int draw_reflection(SceGxmContext* context, const struct Material* m)
 
 int draw_textured_battlefield(unsigned tick)
 {
+    unsigned offset = fighter_camera_offset();
     SceGxmContext* context = vita2d_get_context();
     if (sky.texture) {
         if (sky_anim.period)
@@ -266,12 +275,16 @@ int draw_textured_battlefield(unsigned tick)
             void* vertices = vita2d_pool_memalign(size, 16);
             if (!vertices) return -1;
             if (m->texture) {
-                memcpy(vertices, mapped + m->first, size);
+                copy_textured(vertices, mapped + m->first, m->count, offset);
                 vita2d_draw_array_textured(m->texture, SCE_GXM_PRIMITIVE_TRIANGLES,
                                             vertices, m->count, m->color);
-                if (m->reflection_repeat && draw_reflection(context, m)) return -2;
+                if (m->reflection_repeat && draw_reflection(context, m, offset)) return -2;
             } else {
                 memcpy(vertices, mesh + m->first, size);
+                if (offset) {
+                    vita2d_color_vertex* colors = vertices;
+                    for (unsigned j = 0; j < m->count; ++j) colors[j].y += offset;
+                }
                 vita2d_draw_array(SCE_GXM_PRIMITIVE_TRIANGLES, vertices, m->count);
             }
         }
@@ -433,7 +446,7 @@ int load_archive(const char* path, unsigned char* archive, size_t capacity,
     return find_symbol(archive, name, root);
 }
 
-static int main_floor(struct Floor* floor)
+static int load_floors(struct Floor* floor)
 {
     unsigned char* collision;
     if (find_symbol(archive, "coll_data", &collision) < 0) return -31;
@@ -454,6 +467,15 @@ static int main_floor(struct Floor* floor)
         floor->right = scalar(b);
         end = word(line + 4) & 0xffff;
         if (end >= word(collision + 12)) return -31;
+    }
+    // The other three floor lines are pass-through platforms.
+    for (unsigned i = 1; i < FloorCount; ++i) {
+        const unsigned char* line = lines + 16 * (i + 1);
+        const unsigned char* a = points + 8 * (word(line) >> 16);
+        const unsigned char* b = points + 8 * (word(line) & 0xffff);
+        if (word(line + 12) != 0x00010100 || scalar(a + 4) != scalar(b + 4) ||
+            scalar(a) >= scalar(b)) return -31;
+        floor[i] = (struct Floor){ scalar(a), scalar(b), scalar(a + 4) };
     }
     return 0;
 }
@@ -514,9 +536,9 @@ int load_battlefield(const vita2d_color_vertex** vertices, enum StageMode mode)
         reflected_count != 424 * 3)
         return -25;
     if (mode >= GigaBowser) {
-        struct Floor floor;
-        if (mode == GigaWalk && main_floor(&floor)) return -31;
-        result = load_giga_bowser(camera, mode >= GigaIdle, mode == GigaWalk ? &floor : NULL);
+        struct Floor floors[FloorCount];
+        if (mode == GigaWalk && load_floors(floors)) return -31;
+        result = load_giga_bowser(camera, mode >= GigaIdle, mode == GigaWalk ? floors : NULL);
         if (result) return result;
     }
     return count;

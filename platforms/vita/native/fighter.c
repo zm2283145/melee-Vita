@@ -8,15 +8,26 @@
 enum { JointCount = 76, ObjectCount = 124, VisibleCount = 50, TriangleCount = 5345 };
 static unsigned char fighter[197037], costume[515320];
 static unsigned char animation[10984], slow[7443], middle[6925], fast[6759];
+static unsigned char squat[6176], jump_f[6236], jump_b[5536], fall[4383], landing[7274];
+enum Motion { Wait, Slow, Middle, Fast, Squat, JumpF, JumpB, Fall, Landing };
 static struct {
     unsigned char* data;
     unsigned char* tree;
-} clips[] = { {animation, NULL}, {slow, NULL}, {middle, NULL}, {fast, NULL} };
+    unsigned tracks;
+} clips[] = {
+    {animation, NULL, 141}, {slow, NULL, 144}, {middle, NULL, 144}, {fast, NULL, 144},
+    {squat, NULL, 165}, {jump_f, NULL, 165}, {jump_b, NULL, 165},
+    {fall, NULL, 158}, {landing, NULL, 165}
+};
 static struct {
-    struct Floor floor;
+    struct Floor floors[FloorCount];
+    unsigned ground;
     Mtx camera;
     float x, speed, frame, accel_mul, accel_base, max_speed, friction, rates[3];
-    unsigned gait;
+    float y, vy;
+    const unsigned char* attrs;
+    int held, short_hop;
+    enum Motion gait;
     int facing;
 } walk;
 static struct melee_vita_joint_pose poses[JointCount + 1];
@@ -208,7 +219,7 @@ static int sample_pose(unsigned gait, float frame)
     unsigned char* data = clips[gait].data;
     int result = melee_vita_figatree_sample(clips[gait].tree, data + 32, word(data + 4),
         frame, poses, ARRAY_SIZE(poses), &joints, &tracks);
-    if (result || joints != JointCount || tracks != (gait ? 144u : 141u)) return -48;
+    if (result || joints != JointCount || tracks != clips[gait].tracks) return -48;
     const unsigned char* root = bones[0].joint;
     bone_count = 0;
     if (pose_joints(root, identity, NULL) || bone_count != JointCount) return -41;
@@ -217,36 +228,50 @@ static int sample_pose(unsigned gait, float frame)
 
 static int load_walk(const unsigned char* attrs, Mtx camera, const struct Floor* floor)
 {
-    static const unsigned char hashes[3][32] = {
+    static const unsigned char hashes[][32] = {
         {0x37,0xc3,0xbe,0xbf,0xd4,0xec,0x36,0xa3,0x25,0xf4,0xf6,0xa9,0x7b,0x0e,0xb2,0x28,
          0x96,0x43,0xcb,0x63,0x35,0xb0,0x1b,0x56,0x35,0x47,0xd9,0x35,0x8d,0xe5,0x0a,0x61},
         {0x7d,0x82,0x97,0x52,0xa2,0x81,0xfa,0x45,0x2b,0xcd,0xf8,0x41,0x43,0x38,0xea,0xb8,
          0xb0,0x75,0xe5,0x46,0x52,0x1a,0x13,0x24,0x4f,0x66,0x57,0x9e,0xef,0x5d,0x53,0xfb},
         {0x94,0x27,0x53,0x5b,0x2d,0x94,0x57,0xfa,0x6b,0xec,0x66,0x39,0xf3,0x1a,0x9f,0x10,
-         0x04,0xfb,0xb7,0x0a,0x58,0x49,0xf9,0x94,0x4c,0x7f,0x12,0xfd,0x65,0x26,0xae,0xff}
+         0x04,0xfb,0xb7,0x0a,0x58,0x49,0xf9,0x94,0x4c,0x7f,0x12,0xfd,0x65,0x26,0xae,0xff},
+        {0x8c,0x52,0xcb,0x7b,0x7b,0x43,0xcd,0x1f,0x79,0x71,0x1e,0x2d,0x7f,0x7a,0xad,0x62,
+         0x72,0x46,0x51,0xde,0xe7,0xba,0xd4,0x86,0xf4,0xfd,0x53,0x7a,0x46,0x28,0xe5,0x16},
+        {0xea,0xde,0xc7,0x74,0x4f,0xa7,0x98,0x6f,0xcd,0xab,0x35,0xe3,0x52,0xc7,0x5a,0xd5,
+         0x72,0x44,0x2c,0x24,0xe5,0x0d,0x4e,0x9d,0xa1,0x3f,0x9b,0x2b,0xdb,0xc4,0x2b,0xa3},
+        {0x7a,0xe9,0xe0,0x8c,0x9e,0xb2,0x51,0x6c,0x64,0xb7,0x32,0x6c,0x1f,0x60,0x5a,0xf6,
+         0x58,0x51,0x87,0x8c,0xbd,0x96,0x25,0x20,0x76,0x94,0x7e,0x59,0xc0,0x3f,0xe2,0x34},
+        {0x65,0xef,0xda,0x67,0x34,0xd3,0xca,0xc3,0x4d,0x8c,0x24,0xcc,0x23,0xbc,0x5a,0x7b,
+         0xa9,0x64,0x69,0x3c,0xd7,0x40,0x28,0x3f,0x37,0x8a,0xd5,0xf3,0x99,0x21,0x2e,0x03},
+        {0xd6,0x0d,0x64,0xab,0x16,0x59,0x25,0x3e,0x19,0x19,0x80,0x2c,0xb8,0x36,0xf0,0x15,
+         0x77,0xd9,0x0c,0x65,0x3e,0x67,0x40,0x54,0x56,0x04,0x4f,0x0b,0x08,0x47,0x79,0xf9}
     };
-    static const char* names[] = { "Slow", "Middle", "Fast" };
-    static const unsigned sizes[] = { sizeof(slow), sizeof(middle), sizeof(fast) };
-    for (unsigned i = 0; i < 3; ++i) {
+    static const char* names[] = { "WalkSlow", "WalkMiddle", "WalkFast", "Squat",
+                                   "JumpF", "JumpB", "Fall", "Landing" };
+    static const unsigned sizes[] = { sizeof(slow), sizeof(middle), sizeof(fast), sizeof(squat),
+                                      sizeof(jump_f), sizeof(jump_b), sizeof(fall), sizeof(landing) };
+    for (unsigned i = 0; i < ARRAY_SIZE(names); ++i) {
         char path[64], symbol[64];
-        snprintf(path, sizeof(path), "ux0:data/PlGkWalk%s.dat", names[i]);
-        snprintf(symbol, sizeof(symbol), "PlyGkoopa5K_Share_ACTION_Walk%s_figatree", names[i]);
+        snprintf(path, sizeof(path), "ux0:data/PlGk%s.dat", names[i]);
+        snprintf(symbol, sizeof(symbol), "PlyGkoopa5K_Share_ACTION_%s_figatree", names[i]);
         int result = load_archive(path, clips[i+1].data, sizes[i], hashes[i], symbol,
                                   &clips[i+1].tree);
         if (result <= 0) return result ? result : -49;
-        walk.rates[i] = scalar(attrs + 12 + i * 4);
     }
+    for (unsigned i = 0; i < 3; ++i) walk.rates[i] = scalar(attrs + 12 + i * 4);
+    walk.attrs = attrs;
     walk.accel_mul = scalar(attrs);
     walk.accel_base = scalar(attrs + 4);
     walk.max_speed = scalar(attrs + 8);
     walk.friction = scalar(attrs + 24);
-    walk.floor = *floor;
+    memcpy(walk.floors, floor, sizeof(walk.floors));
+    walk.y = floor->y;
     walk.facing = 1;
     C_MTXCopy(camera, walk.camera);
     return 0;
 }
 
-void move_giga_bowser(float stick)
+static void move_ground(float stick)
 {
     // ftWalkCommon_800E0060 and ftCommon_CalcGroundAccel_DashRun,
     // normal ground. Common thresholds are PlCo.dat +0x24 through +0x30.
@@ -265,8 +290,15 @@ void move_giga_bowser(float stick)
         speed = copysignf(fmaxf(0, fabsf(speed) - walk.friction), speed);
     }
     walk.x += speed;
-    if (walk.x <= walk.floor.left || walk.x >= walk.floor.right) {
-        walk.x = fminf(walk.floor.right, fmaxf(walk.floor.left, walk.x));
+    const struct Floor* floor = &walk.floors[walk.ground];
+    if (walk.x <= floor->left || walk.x >= floor->right) {
+        if (walk.ground) {
+            walk.gait = Fall;
+            walk.frame = 0;
+            walk.speed = speed;
+            return;
+        }
+        walk.x = fminf(floor->right, fmaxf(floor->left, walk.x));
         speed = 0;
     }
     walk.speed = speed;
@@ -283,8 +315,84 @@ void move_giga_bowser(float stick)
         float rate = gait ? fmaxf(0, speed * walk.facing) / walk.rates[gait-1] : 1;
         walk.frame = fmodf(walk.frame + rate, length);
     }
-    Mtx model = { {0,0,walk.facing,walk.x}, {0,1,0,walk.floor.y}, {-walk.facing,0,0,0} };
+}
+
+static void move_air(float stick)
+{
+    const unsigned char* a = walk.attrs;
+    if (walk.gait == Squat) {
+        // ftCo_800CB110: the first step uses launch velocity without gravity.
+        float limit = scalar(a + 0x48);
+        float vx = walk.speed * scalar(a + 0x44) + stick * scalar(a + 0x3c);
+        walk.speed = fmaxf(-limit, fminf(limit, vx));
+        walk.vy = scalar(a + (walk.short_hop ? 0x4c : 0x40));
+        walk.gait = stick * walk.facing <= -0.125f ? JumpB : JumpF;
+        walk.frame = 0;
+    } else {
+        walk.vy = fmaxf(-scalar(a + 0x60), walk.vy - scalar(a + 0x5c));
+        float target = stick * scalar(a + 0x6c);
+        float accel = fabsf(stick) * scalar(a + 0x64) + scalar(a + 0x68);
+        if (walk.speed * stick >= 0 && fabsf(walk.speed) >= fabsf(target))
+            accel = scalar(a + 0x70);
+        walk.speed += fmaxf(-accel, fminf(accel, target - walk.speed));
+        if (++walk.frame >= scalar(clips[walk.gait].tree + 8)) {
+            walk.gait = Fall;
+            walk.frame = 0;
+        }
+    }
+    float old_y = walk.y;
+    walk.x += walk.speed;
+    walk.y += walk.vy;
+    if (walk.vy >= 0) return;
+    for (unsigned i = 0; i < FloorCount; ++i) {
+        const struct Floor* floor = &walk.floors[i];
+        if (old_y < floor->y || walk.y > floor->y ||
+            walk.x < floor->left || walk.x > floor->right) continue;
+        walk.ground = i;
+        walk.y = floor->y;
+        walk.vy = walk.speed = walk.frame = 0;
+        walk.gait = Landing;
+        return;
+    }
+    if (walk.y < -60) {
+        walk.ground = 0;
+        walk.y = walk.floors[0].y;
+        walk.x = walk.vy = walk.speed = walk.frame = 0;
+        walk.gait = Wait;
+        walk.facing = 1;
+    }
+}
+
+unsigned fighter_camera_offset(void)
+{
+    // Keep the fixed frame for main-floor jumps; follow higher jumps in pixels.
+    return (unsigned) fmaxf(0, (walk.y - 38) * 4);
+}
+
+void move_giga_bowser(float stick, int jump)
+{
+    int pressed = jump && !walk.held;
+    walk.held = jump;
+    if (fabsf(stick) < 0.18f) stick = 0;
+    if (walk.gait == Landing && ++walk.frame >= scalar(walk.attrs + 0xe4)) {
+        walk.gait = Wait;
+        walk.frame = 0;
+    }
+    if (walk.gait <= Fast && pressed) {
+        walk.gait = Squat;
+        walk.frame = 0;
+        walk.short_hop = 0;
+    } else if (walk.gait == Squat) {
+        if (++walk.frame >= scalar(walk.attrs + 0x38)) move_air(stick);
+        else if (!jump) walk.short_hop = 1;
+    } else if (walk.gait >= JumpF && walk.gait <= Fall) {
+        move_air(stick);
+    } else if (walk.gait <= Fast) {
+        move_ground(stick);
+    }
+    Mtx model = { {0,0,walk.facing,walk.x}, {0,1,0,walk.y}, {-walk.facing,0,0,0} };
     C_MTXConcat(walk.camera, model, view);
+    view[1][3] += fighter_camera_offset();
 }
 
 int load_giga_bowser(Mtx camera, int idle, const struct Floor* floor)

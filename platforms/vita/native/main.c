@@ -73,11 +73,18 @@ static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
     }
     // Vita3K learns which surfaces require CPU synchronization on first read.
     const volatile unsigned int* pixels = fb.base;
-    unsigned sample = pixels[(stage ? 330 : 272) * fb.pitch + 480];
+    unsigned offset = fighter_camera_offset();
+    unsigned sample = offset ? pixels[(197 + offset) * fb.pitch + 209] :
+                               pixels[(stage ? 330 : 272) * fb.pitch + 480];
     unsigned corner = pixels[16 * fb.pitch + 16];
     if (mode == PrimeReadback) return 0;
     unsigned expected = textured ? RGBA8(248, 246, 251, 255) :
                         stage ? RGBA8(102, 180, 192, 255) : ink;
+    if (offset) {
+        // Either side platform may be obscured by the fighter.
+        expected = RGBA8(110, 86, 155, 255);
+        if (sample != expected) sample = pixels[(197 + offset) * fb.pitch + 597];
+    }
     unsigned center = pixels[272 * fb.pitch + 480];
     unsigned expected_corner = textured >= Background ? RGBA8(14, 19, 26, 194) : background;
     unsigned expected_center = textured >= Background ? RGBA8(17, 20, 29, 194) : background;
@@ -125,6 +132,31 @@ static float horizontal(const SceCtrlData* pad)
     if (pad->buttons & (SCE_CTRL_RIGHT | SCE_CTRL_LEFT))
         return !!(pad->buttons & SCE_CTRL_RIGHT) - !!(pad->buttons & SCE_CTRL_LEFT);
     return (pad->lx - 128) / (pad->lx < 128 ? 128.0f : 127.0f);
+}
+
+static const struct { unsigned until, buttons; unsigned char lx; } inputs[] = {
+    {0, 0, 128}, {2, SCE_CTRL_RIGHT, 128}, {7, SCE_CTRL_RIGHT, 128},
+    {45, SCE_CTRL_RIGHT, 128}, {65, 0, 128}, {95, 0, 128},
+    {140, 0, 0}, {330, 0, 0}, {360, SCE_CTRL_LEFT, 128}, {700, 0, 255},
+    // Jump past the right edge, then hold jump through the center respawn.
+    {723, SCE_CTRL_CROSS, 255}, {758, SCE_CTRL_CROSS, 128}, {769, SCE_CTRL_CROSS, 128},
+    {780, 0, 128}, {786, SCE_CTRL_CROSS, 128}, {787, SCE_CTRL_CROSS, 128},
+    {794, 0, 128}, {803, 0, 128}, {816, 0, 128}, {824, 0, 128},
+    // Resume walking, jump through the right platform, land and walk off.
+    {860, 0, 128}, {905, SCE_CTRL_RIGHT, 128}, {935, SCE_CTRL_RIGHT, 128},
+    {950, 0, 128}, {973, SCE_CTRL_CROSS, 128}, {979, 0, 128},
+    {1010, 0, 128}, {1053, SCE_CTRL_LEFT, 128}, {1080, 0, 128},
+    // Tap jump opposite facing to take a backward short hop.
+    {1100, 0, 128}, {1101, SCE_CTRL_CROSS, 255}, {1113, 0, 255}, {1125, 0, 128},
+    // Climb from the right platform to the high center platform.
+    {1160, 0, 128}, {1180, 0, 255}, {1195, 0, 128},
+    {1224, SCE_CTRL_CROSS, 128}, {1255, 0, 128},
+    {1278, SCE_CTRL_CROSS, 0}, {1284, 0, 128}, {1315, 0, 128}
+};
+
+static void update_fighter(const SceCtrlData* pad)
+{
+    move_giga_bowser(horizontal(pad), !!(pad->buttons & SCE_CTRL_CROSS));
 }
 
 static int capture_pose(const vita2d_color_vertex* stage, int count, enum StageMode mode,
@@ -181,7 +213,18 @@ int main(void)
     }
     int result = 0;
     if (seconds) {
-        if (textured == GigaWalk && sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG) < 0) {
+        int replay = 0;
+        if (textured == GigaWalk) {
+            FILE* file = fopen("ux0:data/MLNAT0001.replay", "rb");
+            if (file) {
+                fclose(file);
+                replay = 1;
+            } else if (errno != ENOENT) {
+                report("NATIVE FAIL replay");
+                return 1;
+            }
+        }
+        if (textured == GigaWalk && !replay && sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG) < 0) {
             report("NATIVE FAIL controller mode");
             return 1;
         }
@@ -193,26 +236,26 @@ int main(void)
                 break;
             }
             if (textured == GigaWalk) {
-                SceCtrlData pad;
-                if (sceCtrlPeekBufferPositive(0, &pad, 1) != 1) {
+                SceCtrlData pad = {0};
+                if (replay) {
+                    unsigned i = 1;
+                    while (i + 1 < ARRAY_SIZE(inputs) && tick >= inputs[i].until) ++i;
+                    pad.buttons = inputs[i].buttons;
+                    pad.lx = inputs[i].lx;
+                } else if (sceCtrlPeekBufferPositive(0, &pad, 1) != 1) {
                     report("NATIVE FAIL controller read");
                     return 1;
                 }
-                move_giga_bowser(horizontal(&pad));
+                update_fighter(&pad);
             }
             result = draw_fixture(stage, count, textured, tick, Present, now);
         }
     } else if (textured == GigaWalk) {
         // Replay controller samples through the live update, rendering checkpoints only.
-        static const struct { unsigned until, buttons; unsigned char lx; } inputs[] = {
-            {0, 0, 128}, {2, SCE_CTRL_RIGHT, 128}, {7, SCE_CTRL_RIGHT, 128},
-            {45, SCE_CTRL_RIGHT, 128}, {65, 0, 128}, {95, 0, 128},
-            {140, 0, 0}, {330, 0, 0}, {360, SCE_CTRL_LEFT, 128}, {700, 0, 255}
-        };
         unsigned tick = 0;
         for (unsigned i = 0; i < ARRAY_SIZE(inputs) && !result; ++i) {
             SceCtrlData pad = { .buttons = inputs[i].buttons, .lx = inputs[i].lx };
-            for (; tick < inputs[i].until; ++tick) move_giga_bowser(horizontal(&pad));
+            for (; tick < inputs[i].until; ++tick) update_fighter(&pad);
             result = capture_pose(stage, count, textured, tick, 0);
         }
     } else {

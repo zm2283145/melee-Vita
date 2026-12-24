@@ -175,6 +175,42 @@ def check_walk(data):
             return f"tick {tick}: expected crest near x={x}"
         if hashlib.sha256(frame).hexdigest() != digest:
             return f"tick {tick}: unexpected walk frame"
+    return check_jumps(data)
+
+
+def check_jumps(data):
+    phases = (
+        ("miss and recover", (723, 758, 769),
+         "776d89810d612d48b067e0e1d30136fcf4d136af68008be3888880a2cb83ecf3"),
+        ("jump and resume walking", (780, 786, 787, 794, 803, 816, 824, 860, 905),
+         "c990a44acc471923a06cb2a54481a25aba43bbcc991a3f6716329845e4fbe72d"),
+        ("land on side platform and walk off", (935, 950, 973, 979, 1010, 1053, 1080),
+         "6b8f9ac04d444bbc36b3c3e0b872afc6a482186c35f05c83994422067a8a688a"),
+        ("backward short hop", (1100, 1101, 1113, 1125),
+         "71489d6f7cd6fc761a2e0e86c9fb191188eccc37de3d03a757483ba7186df74d"),
+        ("climb to top", (1160, 1180, 1195, 1224, 1255, 1278, 1284, 1315),
+         "41aef1ea2736fce5a82bc619c39b6c0fa6a121e735a58eff0ec96c5d5fc76b02"),
+    )
+    # Track the teal shell, not the crest: the upper platform occludes the
+    # crest at the apex of the center jump.
+    shell_y = {786: 256, 787: 219, 794: 130, 803: 90, 816: 165, 824: 263,
+               979: 127, 1080: 256, 1113: 209, 1315: 76}
+    for phase, ticks, expected in phases:
+        digest = hashlib.sha256()
+        for tick in ticks:
+            path = data / f"MLNAT0001-{tick}.rgba"
+            if not path.is_file() or path.stat().st_size != 960 * 544 * 4:
+                return f"tick {tick}: missing or malformed jump frame"
+            frame = path.read_bytes()
+            digest.update(frame)
+            if tick in shell_y:
+                rows = [i // (960 * 4) for i in range(0, 325 * 960 * 4, 4)
+                        if frame[i] < 15 and frame[i + 1] > 80 and
+                        40 < frame[i + 2] < 135 and frame[i + 1] > frame[i + 2]]
+                if len(rows) < 400 or abs(sum(rows) / len(rows) - shell_y[tick]) > 2:
+                    return f"tick {tick}: wrong shell height during {phase}"
+        if digest.hexdigest() != expected:
+            return f"unexpected jump frames: {phase}"
     return None
 
 
@@ -203,6 +239,8 @@ def run(args, root):
     data = profile / "ux0" / "data"
     data.mkdir(parents=True)
     (data / "MLNAT0001.duration").write_bytes(bytes([args.interactive]))
+    if args.replay:
+        (data / "MLNAT0001.replay").touch()
     if args.iso:
         (data / "GrNBa.dat").write_bytes(read_archive(args.iso, "GrNBa.dat", 452171))
     if args.giga_bowser or args.giga_idle or args.giga_walk:
@@ -216,9 +254,13 @@ def run(args, root):
             raise ValueError("unexpected Giga Bowser Wait1 length")
         (data / "PlGkWait1.dat").write_bytes(animations[:size])
         if args.giga_walk:
-            for gait, offset, size in (("Slow", 31392, 7443), ("Middle", 38848, 6925),
-                                       ("Fast", 45792, 6759)):
-                (data / f"PlGkWalk{gait}.dat").write_bytes(animations[offset:offset + size])
+            for clip, offset, size in (
+                ("WalkSlow", 31392, 7443), ("WalkMiddle", 38848, 6925),
+                ("WalkFast", 45792, 6759), ("JumpB", 118208, 5536),
+                ("JumpF", 123744, 6236), ("Fall", 172640, 4383),
+                ("Landing", 177024, 7274), ("Squat", 200384, 6176),
+            ):
+                (data / f"PlGk{clip}.dat").write_bytes(animations[offset:offset + size])
     mode = (7 if args.giga_walk else 6 if args.giga_idle else 5 if args.giga_bowser else
             4 if args.animated else 3 if args.background else
             2 if args.reflections else int(args.textured))
@@ -270,7 +312,7 @@ def run(args, root):
                             reason = check_frame(data / "MLNAT0001.rgba", bool(args.iso), mode)
                         if reason is None:
                             detail = ("interactive FPS/MS overlay" if args.interactive else
-                                      "10 walk checkpoints" if args.giga_walk else
+                                      "41 movement checkpoints" if args.giga_walk else
                                       "6 frames, ticks 0-200" if args.giga_idle else
                                       "5 frames, ticks 0-400" if args.animated else "full 960x544 frame")
                             print(f"NATIVE PASS {target}: {detail}")
@@ -304,7 +346,8 @@ if __name__ == "__main__":
     modes.add_argument("--animated", action="store_true", help="play the first sky rotation loop")
     modes.add_argument("--giga-bowser", action="store_true", help="draw Giga Bowser in bind pose")
     modes.add_argument("--giga-idle", action="store_true", help="play Giga Bowser's Wait1 clip")
-    modes.add_argument("--giga-walk", action="store_true", help="control Giga Bowser or replay walk inputs")
+    modes.add_argument("--giga-walk", action="store_true", help="control Giga Bowser or test walking and jumping")
+    parser.add_argument("--replay", action="store_true", help="show movement test inputs with the timing panel")
     parser.add_argument("--interactive", type=int, nargs="?", const=30, metavar="SECONDS",
                         help="show guest FPS and frame time for 1-255 seconds (default 30)")
     parser.add_argument("--timeout", type=int)
@@ -312,6 +355,8 @@ if __name__ == "__main__":
     if args.interactive is not None and not 1 <= args.interactive <= 255:
         parser.error("--interactive requires 1-255 seconds")
     args.interactive = args.interactive or 0
+    if args.replay and not (args.giga_walk and args.interactive):
+        parser.error("--replay requires --giga-walk and --interactive")
     if args.timeout is None:
         args.timeout = args.interactive + 20 if args.interactive else (
             180 if args.animated or args.giga_idle or args.giga_walk else 20)

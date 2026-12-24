@@ -3,6 +3,8 @@
 #include <melee/lb/lbarchive.h>
 #include <sysdolphin/baselib/archive.h>
 #include <dolphin/card.h>
+#include <dolphin/ai.h>
+#include <dolphin/ar.h>
 #include <dolphin/os/OSError.h>
 #include <dolphin/pad.h>
 #include <dolphin/vi.h>
@@ -19,6 +21,7 @@
 #include <sysdolphin/baselib/id.h>
 
 int vita_gx_boot_state(void);
+int test_audio_driver(void);
 #include <melee/gm/startup.inc>
 
 static void report(const char* message)
@@ -152,6 +155,44 @@ static void alarm_fired(OSAlarm* alarm, OSContext* context)
     ++fired;
 }
 
+static unsigned transfers;
+static void transferred(ARQRequest* request)
+{
+    if (request->owner != transfers + 1) fail("ARQ completion order");
+    ++transfers;
+}
+
+static void check_audio(void)
+{
+    if (!AICheckInit() || AIGetDSPSampleRate() != AI_SAMPLERATE_32KHZ)
+        fail("audio port initialization");
+    AISetDSPSampleRate(AI_SAMPLERATE_48KHZ);
+    AISetDSPSampleRate(AI_SAMPLERATE_32KHZ);
+    if (!ARCheckInit() || ARGetSize() != 0x1000000 || ARQGetChunkSize() != 4096)
+        fail("ARAM setup");
+    int bank_size = test_audio_driver();
+    if (bank_size < 0) fail("AX driver free list");
+    if (bank_size != 6248864) {
+        char message[64];
+        snprintf(message, sizeof(message), "bank size %d", bank_size);
+        fail(message);
+    }
+    static u8 src[4128] __attribute__((aligned(32)));
+    static u8 dst[sizeof(src)] __attribute__((aligned(32)));
+    for (unsigned i = 0; i < sizeof(src); ++i) src[i] = (u8) (i * 7 + 1);
+    u32 block = ARAlloc(sizeof(src)), size;
+    ARQRequest write, read;
+    BOOL level = OSDisableInterrupts();
+    ARQPostRequest(&write, 1, ARQ_TYPE_MRAM_TO_ARAM, ARQ_PRIORITY_LOW,
+                   (u32) src, block, sizeof(src), transferred);
+    if (transfers) fail("premature ARQ completion");
+    OSRestoreInterrupts(level);
+    ARQPostRequest(&read, 2, ARQ_TYPE_ARAM_TO_MRAM, ARQ_PRIORITY_HIGH,
+                   block, (u32) dst, sizeof(dst), transferred);
+    if (block != ARGetBaseAddress() || transfers != 2 || memcmp(src, dst, sizeof(src)) ||
+        ARFree(&size) != block || size != sizeof(src)) fail("ARAM round trip");
+}
+
 static void check_components(void)
 {
     if (*HSD_RandSeedPtr == 1) fail("HSD random seed");
@@ -220,6 +261,7 @@ int main(void)
     startup();
     check_startup();
     check_components();
+    check_audio();
     if (DbLevel != DbLKind_Master || !arena_size) fail("launch settings");
     OSAlarm alarm;
     OSCreateAlarm(&alarm);
@@ -241,7 +283,7 @@ int main(void)
         !CARDProbe(0) || CARDProbe(1) || DVDConvertPathToEntrynum("/usa.ini") < 0 ||
         DVDConvertPathToEntrynum("/develop.ini") >= 0) fail("startup services");
     check_swap();
-    report("NATIVE STARTUP HSD components XFB swap");
+    report("NATIVE STARTUP HSD components XFB swap ARQ AI banks AX list");
     // Invoke the actual callback in isolation, not a substitute scene registry.
     struct loadData data;
     GameModeState state = { .info.enter_data = &data };
@@ -265,6 +307,7 @@ int main(void)
     // No scenes submitted. Stock Vita3K hangs destroying an unused context;
     // drain the queue and let process exit reclaim the process-wide GXM state.
     if (sceGxmDisplayQueueFinish() < 0) fail("display queue");
+    AIReset();
     report("NATIVE PASS boot-dependencies");
     sceKernelExitProcess(0);
     return 0;

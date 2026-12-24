@@ -413,13 +413,15 @@ def run(args, root):
                         print(lines.pop(1))
                     expected = ["NATIVE START"]
                     if args.boot_dependencies:
-                        expected.extend(["NATIVE STARTUP HSD components XFB swap", "NATIVE ARCHIVES ready"])
+                        expected.extend(["NATIVE STARTUP HSD components XFB swap ARQ AI banks AX list",
+                                         "NATIVE ARCHIVES ready"])
                     if status == 0 and lines == [*expected, f"NATIVE PASS {target}"]:
                         if args.boot_dependencies:
                             if not (data / "MLNAT0001-card").is_dir() or (data / "melee").exists():
                                 reason = "card isolation"
                                 break
                             print("NATIVE PASS boot-dependencies: HSD components, XFB copy and swap, "
+                                  "ARAM transfers, AI ports, sound bank sizing, 96 AX driver entries, "
                                   "isolated bootOnLoad (both branches), "
                                   "5 archives, 87 roots; no scene dispatch or rendering")
                             return 0

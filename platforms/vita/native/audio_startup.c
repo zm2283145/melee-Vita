@@ -1,0 +1,145 @@
+#include "audio_startup.h"
+#include <dolphin.h>
+#include <dolphin/ai.h>
+#include <dolphin/ar.h>
+#include <psp2/audioout.h>
+#include <psp2/kernel/sysmem.h>
+#include <string.h>
+
+static ARQCallback __AR_Callback;
+static u8* aram;
+static u32* stack_base;
+static int completion, dispatching;
+
+// Keep the Dolphin allocator's debug bounds checks active in this port.
+#undef ASSERTMSGLINE
+#define ASSERTMSGLINE(line, cond, msg) do { if (!(cond)) OSPanic("ar.c", line, "%s", msg); } while (0)
+#define ARFree ar_free
+#define ARAlloc ar_alloc
+#include <aram.inc>
+#undef ARAlloc
+#undef ARFree
+
+u32 ARInit(u32* stack, u32 entries)
+{
+    if (__AR_init_flag) return ARGetBaseAddress();
+    if (!stack || !entries) OSPanic(__FILE__, __LINE__, "invalid ARAM stack");
+    __AR_Size = 16 * 1024 * 1024;
+    void* base;
+    SceUID id = sceKernelAllocMemBlock("ARAM", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,
+                                       __AR_Size, NULL);
+    if (id < 0 || sceKernelGetMemBlockBase(id, &base) < 0)
+        OSPanic(__FILE__, __LINE__, "ARAM allocation");
+    aram = base;
+    memset(aram, 0, __AR_Size);
+    __AR_StackPointer = ARGetBaseAddress();
+    __AR_FreeBlocks = entries;
+    stack_base = __AR_BlockLength = stack;
+    __AR_init_flag = 1;
+    return __AR_StackPointer;
+}
+
+u32 ARAlloc(u32 length)
+{
+    if (!aram) OSPanic(__FILE__, __LINE__, "ARAM not initialized");
+    return ar_alloc(length);
+}
+
+u32 ARFree(u32* length)
+{
+    if (__AR_BlockLength == stack_base) OSPanic(__FILE__, __LINE__, "ARAM underflow");
+    return ar_free(length);
+}
+
+void ARStartDMA(u32 type, u32 address, u32 offset, u32 length)
+{
+    if (!aram || completion || type > ARAM_DIR_ARAM_TO_MRAM || !address ||
+        ((address | offset | length) & 31) || offset > __AR_Size || length > __AR_Size - offset)
+        OSPanic(__FILE__, __LINE__, "invalid ARAM transfer");
+    if (type == ARAM_DIR_MRAM_TO_ARAM)
+        memcpy(aram + offset, (const void*) address, length);
+    else
+        memcpy((void*) address, aram + offset, length);
+    completion = 1;
+    vita_ar_dispatch();
+}
+
+// ARQ publishes the pending request *after* ARStartDMA. Wait for its outer
+// interrupt restore, and drain successive chunks without recursive callbacks.
+void vita_ar_dispatch(void)
+{
+    if (!completion || dispatching) return;
+    BOOL previous = OSDisableInterrupts();
+    if (!previous) return;
+    dispatching = 1;
+    while (completion) {
+        completion = 0;
+        if (__AR_Callback) __AR_Callback(NULL);
+    }
+    dispatching = 0;
+    OSRestoreInterrupts(previous);
+}
+
+static int stream = -1, dsp = -1;
+static int volume[2];
+static u32 dsp_rate;
+
+static void set_volume(int channel, u8 value)
+{
+    volume[channel] = value * SCE_AUDIO_OUT_MAX_VOL / 255;
+    if (sceAudioOutSetVolume(stream, channel ? SCE_AUDIO_VOLUME_FLAG_R_CH :
+                             SCE_AUDIO_VOLUME_FLAG_L_CH, volume) < 0)
+        OSPanic(__FILE__, __LINE__, "stream volume");
+}
+
+void AISetStreamVolLeft(u8 value) { set_volume(0, value); }
+void AISetStreamVolRight(u8 value) { set_volume(1, value); }
+
+static void open_dsp(u32 rate)
+{
+    int hz = rate == AI_SAMPLERATE_32KHZ ? 32000 : 48000;
+    dsp = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_VOICE, 512, hz, SCE_AUDIO_OUT_MODE_STEREO);
+    if (dsp < 0) OSPanic(__FILE__, __LINE__, "DSP open %d Hz: %08x", hz, dsp);
+    dsp_rate = rate;
+}
+
+void AIInit(u8* stack)
+{
+    if (dsp >= 0) return;
+    if (stack) OSPanic(__FILE__, __LINE__, "alternate AI stack unsupported");
+    stream = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_BGM, 512, 48000, SCE_AUDIO_OUT_MODE_STEREO);
+    if (stream < 0) OSPanic(__FILE__, __LINE__, "stream open: %08x", stream);
+    open_dsp(AI_SAMPLERATE_32KHZ);
+    AISetStreamVolRight(0);
+    AISetStreamVolLeft(0);
+}
+
+BOOL AICheckInit(void)
+{
+    return dsp >= 0 && stream >= 0;
+}
+
+void AISetDSPSampleRate(u32 rate)
+{
+    if (rate != AI_SAMPLERATE_32KHZ && rate != AI_SAMPLERATE_48KHZ)
+        OSPanic(__FILE__, __LINE__, "invalid DSP rate %u", rate);
+    if (dsp < 0) OSPanic(__FILE__, __LINE__, "DSP port closed");
+    if (rate == dsp_rate) return;
+    // Stock Vita3K rejects switching back to 32 kHz via SetConfig.
+    if (sceAudioOutReleasePort(dsp) < 0) OSPanic(__FILE__, __LINE__, "DSP release");
+    open_dsp(rate);
+}
+
+u32 AIGetDSPSampleRate(void)
+{
+    if (dsp < 0) OSPanic(__FILE__, __LINE__, "DSP port closed");
+    return dsp_rate;
+}
+
+void AIReset(void)
+{
+    if (dsp < 0) return;
+    if (sceAudioOutReleasePort(dsp) < 0 || sceAudioOutReleasePort(stream) < 0)
+        OSPanic(__FILE__, __LINE__, "audio port release");
+    dsp = stream = -1;
+}

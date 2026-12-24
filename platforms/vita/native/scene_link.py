@@ -27,6 +27,7 @@ def build(repo, sdk, revision, output, test):
                         "libs/dolphin/src/dolphin/os/OSAlloc.c",
                         "libs/dolphin/src/dolphin/os/OSAlarm.c",
                         "libs/dolphin/src/dolphin/db/db.c",
+                        "libs/dolphin/src/dolphin/ar",
                         "libs/dolphin/src/dolphin/gx/GXFrameBuf.c",
                         "libs/dolphin/src/dolphin/gx/GXFifo.c",
                         "libs/dolphin/src/dolphin/gx/GXLight.c",
@@ -88,8 +89,25 @@ def build(repo, sdk, revision, output, test):
             scalar.append(unit[start:unit.index("\n}", start) + 2])
         (root / "gx_scalar.inc").write_text("\n".join(scalar), encoding="utf-8")
         native = Path(__file__).resolve().parent
-        for name in ("startup.c", "crash.c", "gx_startup.c", "display_copy.c", "display_copy.h"):
+        for name in ("startup.c", "crash.c", "gx_startup.c", "display_copy.c", "display_copy.h",
+                     "audio_startup.c", "audio_startup.h"):
             shutil.copyfile(native / name, root / name)
+        ar = (root / "libs/dolphin/src/dolphin/ar/ar.c").read_text(encoding="utf-8")
+        # Match the declared ARQCallback ABI; the Dolphin ISR takes no payload.
+        for name in ("__ar.h", "arq.c"):
+            path = root / "libs/dolphin/src/dolphin/ar" / name
+            text = path.read_text(encoding="utf-8")
+            text, count = re.subn(r"void __ARQInterruptServiceRoutine\((?:void)?\)",
+                                  "void __ARQInterruptServiceRoutine(ARQRequest* unused)", text)
+            if count != 1:
+                raise ValueError("unexpected ARQ interrupt declaration")
+            path.write_text(text, encoding="utf-8")
+        (root / "aram.inc").write_text(
+            ar[ar.index("static u32 __AR_Size;"):ar.index("// functions")]
+            + ar[ar.index("ARQCallback ARRegisterDMACallback("):ar.index("u32 ARGetDMAStatus(")]
+            + ar[ar.index("u32 ARAlloc("):ar.index("u32 ARInit(")]
+            + ar[ar.index("u32 ARGetBaseAddress("):ar.index("\n}", ar.index("u32 ARGetSize(")) + 2],
+            encoding="utf-8")
         db = (root / "libs/dolphin/src/dolphin/db/db.c").read_text(encoding="utf-8")
         error = (root / "src/melee/db/dberror.c").read_text(encoding="utf-8")
         (root / "src/melee/db/dberror.c").write_text(
@@ -127,11 +145,37 @@ def build(repo, sdk, revision, output, test):
             # Keep the ELF within the Windows vita-elf-create converter's limits.
             flags.append("-flto")
             main = (root / "src/melee/gm/gmmain.c").read_text(encoding="utf-8")
-            prefix, boundary, _ = main.partition("    lbAudioAx_8002838C();")
+            prefix, boundary, _ = main.partition("    lb_80019AAC(&gmMain_8015FD24);")
             if not boundary or prefix.count("int main(void)") != 1:
                 raise ValueError("unexpected startup boundary")
             (root / "src/melee/gm/startup.inc").write_text(
                 prefix.replace("int main(void)", "static void startup(void)") + "}\n", encoding="utf-8")
+            audio = root / "src/melee/lb/lbaudio_ax.c"
+            source = audio.read_text(encoding="utf-8")
+            start = source.index("void lbAudioAx_8002838C(void)\n{")
+            end = source.index("\n", source.index("    HSD_AudioInitMultiPStream(", start))
+            audio.write_text(source[:end] + "\n}\n", encoding="utf-8")
+            driver = root / "src/sysdolphin/baselib/axdriver.c"
+            source = driver.read_text(encoding="utf-8")
+            start = source.index("void HSD_AudioInitMultiPStream(")
+            end = source.index("    HSD_SynthInit(", start)
+            driver.write_text(source[:start] + "static int test_size;\n" + source[start:end] + """
+    test_size = aram_size;
+}
+
+int test_audio_driver(void)
+{
+    HSD_SM* prev = NULL;
+    HSD_SM* entry = AXDriver_804D7790;
+    for (int i = 95; i >= 0; --i) {
+        if (entry != &AXDriver_804C45A0[i] || entry->prev != prev ||
+            (entry->flags & SMSTATE_MASK)) return -1;
+        prev = entry;
+        entry = entry->next;
+    }
+    return entry ? -1 : test_size;
+}
+""", encoding="utf-8")
             menu = (root / "src/melee/mn/mnmain.c").read_text(encoding="utf-8")
             request = menu.split('lbArchive_LoadSymbols(\n            "MnMaAll",', 1)[1].split("0);", 1)[0]
             roots = re.findall(r'"\w+"', request)
@@ -141,7 +185,7 @@ def build(repo, sdk, revision, output, test):
             shutil.copyfile(native / "boot_dependencies.c", root / "boot_dependencies.c")
             sources = [Path(name) for name in (
                 "boot_dependencies.c", "src/melee/gm/gm_1A3F.c", "src/melee/gm/gmmain_lib.c",
-                "src/melee/gm/gmopeningmode.c", "src/melee/lb/lbarchive.c",
+                "src/melee/gm/gmopeningmode.c", "src/melee/lb/lbarchive.c", "src/melee/lb/lbaudio_ax.c",
                 "src/sysdolphin/baselib/archive.c", "src/sysdolphin/baselib/initialize.c",
                 "src/sysdolphin/baselib/hsd_393C.c",
                 "src/sysdolphin/baselib/video.c", "src/sysdolphin/baselib/state.c",
@@ -149,11 +193,12 @@ def build(repo, sdk, revision, output, test):
                 "libs/dolphin/src/dolphin/os/OSArena.c",
                 "libs/dolphin/src/dolphin/os/OSAlloc.c")]
             sources.extend(Path("src/sysdolphin/baselib") / f"{name}.c" for name in (
-                "aobj", "displayfunc", "fobj", "id", "list", "lobj", "memory", "mtx",
+                "aobj", "axdriver", "displayfunc", "fobj", "id", "list", "lobj", "memory", "mtx",
                 "pobj", "random", "robj", "shadow", "tev"))
         else:
             sources.append(Path("src/melee/db/dberror.c"))
         sources.extend(map(Path, ("startup.c", "crash.c", "gx_startup.c", "display_copy.c",
+                                  "audio_startup.c", "libs/dolphin/src/dolphin/ar/arq.c",
                                   "dvdfs.c", "ntsc.c", "src/melee/db/dbinit.c",
                                   "libs/dolphin/src/dolphin/pad/PadClamp.c")))
 
@@ -173,7 +218,8 @@ def build(repo, sdk, revision, output, test):
         objects = root / "objects.rsp"
         objects.write_text("".join(f"{obj.as_posix()}\n" for obj, _ in results))
         libs = ["-lm", "-lSceLibKernel_stub", "-lSceSysmem_stub", "-lSceProcessmgr_stub",
-                "-lSceDisplay_stub", "-lSceCtrl_stub", "-lSceIofilemgr_stub", "-lSceGxm_stub"]
+                "-lSceDisplay_stub", "-lSceCtrl_stub", "-lSceIofilemgr_stub", "-lSceGxm_stub",
+                "-lSceAudio_stub"]
         link = [gcc, "-fno-short-enums", "-Wl,--gc-sections", "-Wl,-q",
                 "-Wl,-z,max-page-size=4096", "-Wl,-z,nocopyreloc"]
         if test:

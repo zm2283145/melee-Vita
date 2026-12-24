@@ -17,8 +17,10 @@ python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native
 
 `-BootDependencies` is a bounded startup test, not a playable build. It runs
 the beginning of `gmmain.c` in source order through the complete original
-`HSD_InitComponent`, `GXSetMisc` and random seed assignment, stopping before
-`lbAudioAx_8002838C`.
+`HSD_InitComponent`, `GXSetMisc` and random seed assignment. It enters
+`lbAudioAx_8002838C` and `HSD_AudioInitMultiPStream` and stops immediately
+before `HSD_SynthInit`. Only the bounded test shortens these functions.
+
 The Vita adapters provide an arena,
 clock, vblank waits, built-in controller input, a read-only disc and an
 isolated card directory/probe. Alarms use Dolphin's queue and cooperative
@@ -52,6 +54,16 @@ It leaves the screen black. Process exit reclaims GXM after the display
 queue drains; `sceGxmDestroyContext` itself still hangs on stock Vita3K
 for this context with no submitted scenes.
 
+The audio path uses a separate 16 MiB Vita memory block, the Dolphin ARAM
+stack allocator and original ARQ queues. CPU copies complete on interrupt
+restoration, not hardware DMA. The guest verifies a 4,128-byte round trip
+across the 4 KiB chunk boundary, 6,248,864 bytes of requested sound banks
+and all 96 entries in the AX driver's free list. The Vita adapter opens
+stereo stream and DSP ports at requested rates of 48 and 32 kHz. It reopens
+the DSP port for rate changes. Stock Vita3K returned zero for the frequency
+query, so actual sample rates were not independently measured. No samples
+are mixed or played. Ports are released at the end of the test.
+
 The runner verifies five Rev 2 archive hashes and copies the ISO to a fresh
 Vita3K profile (allow 1.5 GB of temporary space). The guest uses the original
 DVD filesystem lookup. No game files go in the VPK. After the startup check,
@@ -65,7 +77,8 @@ executable link**. `build-vita\native\scenes` contains the partial ARM object,
 `compile.log`, the pre-SDK `unresolved.txt`, the SDK `link.log` and distinct
 undefined references in `missing.txt`. The partial object includes the mode
 registry, scene dispatch, Player, HSD scheduling, menus and results. The next
-startup dependencies are audio RAM, its transfer queue and the audio driver.
+startup dependencies are `HSD_SynthInit` and `AXInit`. Dolphin's `__AXOutInitDSP`
+expects a DSP task and waits for its initialization callback.
 The DOL-backed font units are not linked.
 The game uses 32-bit enums; VitaSDK reports a different enum ABI in its
 libraries. Do not assume cross-library structure compatibility.

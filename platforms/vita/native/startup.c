@@ -16,6 +16,7 @@
 #include <time.h>
 #include <db.inc>
 #include "display_copy.h"
+#include "audio_startup.h"
 
 DBInterface* __DBInterface;
 enum { MemSize = 24 * 1024 * 1024, DiscSize = 1459978240 };
@@ -116,6 +117,7 @@ BOOL OSRestoreInterrupts(BOOL level)
 {
     BOOL previous = enabled;
     enabled = level;
+    if (level) vita_ar_dispatch();
     poll_alarms();
     return previous;
 }

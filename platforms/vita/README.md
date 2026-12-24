@@ -3,6 +3,29 @@
 For installation, controls, runtime requirements, and experimental status, see
 the [main Vita README](../../README.md).
 
+## Native geometry probe (separate target)
+
+From the repository root, with VitaSDK, Git, Python and a local decomp checkout:
+
+```powershell
+.\platforms\vita\build-native.ps1 -Decomp D:\Claude\melee
+python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --timeout 30
+```
+
+`MLNAT0001` builds the C `C_MTXMultVec` routine and headers from the local
+Git object `cf1955f4cc84b60289d83509cea5031749318946`, not the checkout's
+working files. It omits the PowerPC assembly and uses standard C assertions.
+The fixture transforms a synthetic triangle and submits it through Vita2D's
+GXM color pipeline. It contains no stage, game assets, GX replay or PC game
+units. The other Vita build scripts do not use this target.
+
+The Windows runner uses stock Vita3K's **windowed** SDL frontend (build 4221)
+and Vulkan. It copies the runtime into a temporary directory, creates a fresh
+portable profile and removes it on exit. A pass requires a clean exit and
+guest confirmation of both triangle and background pixels after 60 frames.
+`NATIVE FAIL pixels` reports the guest's center and corner values, not a
+capture of the host window. A timeout or missing marker also fails.
+
 ## Full-game Release build
 
 `build-full.ps1` is the full-game build entry point on Windows and Linux. It

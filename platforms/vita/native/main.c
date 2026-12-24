@@ -1,0 +1,79 @@
+#include <dolphin/mtx.h>
+#include <psp2/display.h>
+#include <psp2/io/fcntl.h>
+#include <vita2d.h>
+
+static int report(const char* message)
+{
+    puts(message);
+    fflush(stdout);
+    int fd = sceIoOpen("ux0:data/MLNAT0001.txt",
+                       SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
+    if (fd < 0) return 1;
+    int length = strlen(message);
+    int written = sceIoWrite(fd, message, length);
+    int newline = sceIoWrite(fd, "\n", 1);
+    return sceIoClose(fd) < 0 || written != length || newline != 1;
+}
+
+static int draw_fixture(int verify)
+{
+    Vec points[] = { { -3, -1, 0 }, { 3, -1, 0 }, { 0, 2, 0 } };
+    Mtx44 screen = { { 100, 0, 0, 480 }, { 0, -100, 0, 272 },
+                     { 0, 0, 1, 0 }, { 0, 0, 0, 1 } };
+    const unsigned int ink = RGBA8(32, 208, 176, 255);
+    const unsigned int background = RGBA8(12, 18, 32, 255);
+    vita2d_set_clear_color(background);
+    vita2d_start_drawing();
+    vita2d_clear_screen();
+    vita2d_color_vertex* vertices =
+        vita2d_pool_memalign(sizeof(*vertices) * ARRAY_SIZE(points), 16);
+    if (!vertices) {
+        vita2d_end_drawing();
+        report("NATIVE FAIL allocation");
+        return 1;
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(points); ++i) {
+        Vec v;
+        C_MTXMultVec(screen, &points[i], &v);
+        vertices[i] = (vita2d_color_vertex){ v.x, v.y, v.z, ink };
+    }
+    vita2d_draw_array(SCE_GXM_PRIMITIVE_TRIANGLES, vertices, ARRAY_SIZE(points));
+    vita2d_end_drawing();
+    vita2d_wait_rendering_done();
+    vita2d_swap_buffers();
+    if (!verify) return 0;
+    SceDisplayFrameBuf fb = { .size = sizeof(fb) };
+    if (sceGxmDisplayQueueFinish() < 0 ||
+        sceDisplayGetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME) < 0 ||
+        !fb.base || fb.width != 960 || fb.height != 544 || fb.pitch < 960) {
+        report("NATIVE FAIL display");
+        return 1;
+    }
+    const volatile unsigned int* pixels = fb.base;
+    unsigned center = pixels[272 * fb.pitch + 480];
+    unsigned corner = pixels[16 * fb.pitch + 16];
+    if (center != ink || corner != background) {
+        char message[96];
+        snprintf(message, sizeof(message), "NATIVE FAIL pixels %08x %08x",
+                 center, corner);
+        report(message);
+        return 1;
+    }
+    return report("NATIVE PASS pixels");
+}
+
+int main(void)
+{
+    if (report("NATIVE START")) return 1;
+    if (!vita2d_init()) {
+        report("NATIVE FAIL init");
+        return 1;
+    }
+    int result = 0;
+    for (int frame = 1; frame <= 60 && !result; ++frame) {
+        result = draw_fixture(frame == 60);
+    }
+    vita2d_fini();
+    return result;
+}

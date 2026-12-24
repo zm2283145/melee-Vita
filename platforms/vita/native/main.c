@@ -7,6 +7,7 @@
 #include "battlefield.h"
 
 int draw_overlay(uint64_t now);
+enum FrameMode { Present, PrimeReadback, Capture };
 
 static int report(const char* message)
 {
@@ -43,7 +44,8 @@ static int draw_flat(const vita2d_color_vertex* stage, unsigned count, unsigned 
 }
 
 static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
-                        enum StageMode textured, unsigned tick, int verify, uint64_t overlay_time)
+                        enum StageMode textured, unsigned tick, enum FrameMode mode,
+                        uint64_t overlay_time)
 {
     const unsigned int ink = RGBA8(32, 208, 176, 255);
     const unsigned int background = RGBA8(12, 18, 32, 255);
@@ -57,8 +59,10 @@ static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
         report("NATIVE FAIL draw");
         return 1;
     }
+    // The next scene reuses the same Vita2D vertex pool.
     vita2d_wait_rendering_done();
     vita2d_swap_buffers();
+    if (mode == Present) return 0;
     SceDisplayFrameBuf fb = { .size = sizeof(fb) };
     if (sceGxmDisplayQueueFinish() < 0 ||
         sceDisplayGetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME) < 0 ||
@@ -70,7 +74,7 @@ static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
     const volatile unsigned int* pixels = fb.base;
     unsigned sample = pixels[(stage ? 330 : 272) * fb.pitch + 480];
     unsigned corner = pixels[16 * fb.pitch + 16];
-    if (!verify) return 0;
+    if (mode == PrimeReadback) return 0;
     unsigned expected = textured ? RGBA8(248, 246, 251, 255) :
                         stage ? RGBA8(102, 180, 192, 255) : ink;
     unsigned center = pixels[272 * fb.pitch + 480];
@@ -160,18 +164,26 @@ int main(void)
         uint64_t deadline = sceKernelGetProcessTimeWide() + seconds * 1000000ULL;
         for (unsigned tick = 0; !result; ++tick) {
             uint64_t now = sceKernelGetProcessTimeWide();
-            int last = now >= deadline && tick >= 6;
-            result = draw_fixture(stage, count, textured, tick, last, now);
-            if (last) break;
+            if (now >= deadline && tick >= 6) {
+                // Prime and capture all three surfaces at a frozen pose and
+                // timestamp so readback stalls never enter the FPS window.
+                for (int i = 1; i <= 6 && !result; ++i)
+                    result = draw_fixture(stage, count, textured, tick,
+                                          i == 6 ? Capture : PrimeReadback, now);
+                break;
+            }
+            result = draw_fixture(stage, count, textured, tick, Present, now);
         }
     } else {
         for (int frame = 1; frame <= 60 && !result; ++frame)
-            result = draw_fixture(stage, count, textured, 0, frame == 60, 0);
+            result = draw_fixture(stage, count, textured, 0,
+                                  frame == 60 ? Capture : PrimeReadback, 0);
         if (textured == Animated || textured == GigaIdle) {
             unsigned end = textured == Animated ? 400 : 200;
             for (unsigned tick = 1; tick <= end && !result; ++tick) {
                 int capture = tick % (end / 4) == 0 || (textured == GigaIdle && tick == 199);
-                result = draw_fixture(stage, count, textured, tick, capture, 0);
+                result = draw_fixture(stage, count, textured, tick,
+                                      capture ? Capture : PrimeReadback, 0);
             }
         }
     }

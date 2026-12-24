@@ -24,8 +24,11 @@ python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native
 Add `--interactive [SECONDS]` to any probe to display the in-game FPS/MS
 panel for 1-255 seconds (default 30). Direct launches also default to 30
 seconds with the panel. Both readings use the last 30 guest frame-start
-intervals from `sceKernelGetProcessTimeWide`, including display waits and
-readback overhead. They are not simulation speed or isolated GPU timings.
+intervals from `sceKernelGetProcessTimeWide`, including rendering and swap
+waits. They are not simulation speed or isolated GPU timings. Interactive
+frames wait for the shared vertex pool but do not read the display. At the
+deadline the probe freezes the pose and timing window for six extra draws
+to synchronize Vita3K's display buffers and verify the final capture.
 Interactive runs check the panel instead of the deterministic frame hashes.
 Omit `--interactive` for the original overlay-free smoke tests.
 

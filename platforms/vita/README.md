@@ -125,7 +125,20 @@ catch the origin only on descent. Walk off a platform to fall. The view
 tracks upward above y = 38. Missing the stage resets the fighter at center
 below y = -60, without a stock system. This is point collision, not the full
 collision box, ledge, camera or match logic. Turns are immediate and landing
-stops horizontal motion. There is no combat.
+stops horizontal motion.
+
+Tap **Square** (GameCube A) while standing or walking to jab in the current
+facing direction. Holding it does not repeat. The local `PlGkAJ.dat` supplies
+the 25-frame `Attack11` pose clip. `PlGk.dat` submotion 46 supplies three
+5-damage hitboxes on joints 38, 34 and 30. They sweep between posed joint
+positions on frames 7-10 (press = frame 0), clear on 11 and share a single
+hit per target per swing. Walking or jumping can interrupt on frame 21.
+There is no live opponent, combo, hit reaction, knockback or damage HUD yet.
+
+Replace `--giga-walk` with `--jab` for 23 rendered checkpoints and four
+invisible, replay-only sphere targets over two right jabs and a left jab.
+`--jab --interactive 10` loops the first jab and release with the timing
+panel, without target checks or readback during motion.
 
 Without `--interactive`, `--giga-walk` checks 77 rendered checkpoints over
 1,850 controller samples, including recovery, return to walking, platform

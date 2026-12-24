@@ -48,11 +48,12 @@ $functions = @(
 [IO.File]::WriteAllText("$build\transform.c", ($functions -join "`n"))
 
 Invoke-Tool 'arm-vita-eabi-gcc' @(
-    '-std=c11', '-O2', '-ffp-contract=off', '-Wall', '-Wextra', '-Werror',
+    # The Windows vita-elf-create crashes converting the larger -O2 fighter build.
+    '-std=c11', '-Os', '-ffp-contract=off', '-Wall', '-Wextra', '-Werror',
     '-isystem', "$build\include", "$PSScriptRoot\native\main.c", "$build\transform.c",
     # Battlefield's largest quad batch contains 516 vertices.
     '-DGX_DECODE_BATCH_CAPACITY=516', "$PSScriptRoot\native\battlefield.c",
-    "$PSScriptRoot\native\fighter.c", "$PSScriptRoot\native\overlay.c",
+    "$PSScriptRoot\native\fighter.c", "$PSScriptRoot\native\jab.c", "$PSScriptRoot\native\overlay.c",
     "$PSScriptRoot\gx_decoder.c", "$PSScriptRoot\texture_decoder.c",
     "$PSScriptRoot\figatree.c", '-lmbedcrypto',
     '-Wl,-q', '-Wl,-z,nocopyreloc', '-lvita2d', '-lSceGxm_stub',

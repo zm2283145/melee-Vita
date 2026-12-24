@@ -1,5 +1,6 @@
 #include "model.h"
 #include "battlefield.h"
+#include "jab.h"
 #include "../gx_decoder.h"
 #include "../figatree.h"
 
@@ -9,9 +10,10 @@ enum { JointCount = 76, ObjectCount = 124, VisibleCount = 50, TriangleCount = 53
 static unsigned char fighter[197037], costume[515320];
 static unsigned char animation[10984], slow[7443], middle[6925], fast[6759];
 static unsigned char squat[6176], jump_f[6236], jump_b[5536], fall[4383], landing[7274];
-static unsigned char aerial_f[9786], aerial_b[9982], fall_aerial[4429];
+static unsigned char aerial_f[9786], aerial_b[9982], fall_aerial[4429], attack11[8567];
+static struct Jab jab;
 enum Motion { Wait, Slow, Middle, Fast, Squat, JumpF, JumpB, Fall, Landing,
-              JumpAerialF, JumpAerialB, FallAerial };
+              JumpAerialF, JumpAerialB, FallAerial, Attack11 };
 static struct {
     unsigned char* data;
     unsigned char* tree;
@@ -20,7 +22,8 @@ static struct {
     {animation, NULL, 141}, {slow, NULL, 144}, {middle, NULL, 144}, {fast, NULL, 144},
     {squat, NULL, 165}, {jump_f, NULL, 165}, {jump_b, NULL, 165},
     {fall, NULL, 158}, {landing, NULL, 165},
-    {aerial_f, NULL, 165}, {aerial_b, NULL, 165}, {fall_aerial, NULL, 158}
+    {aerial_f, NULL, 165}, {aerial_b, NULL, 165}, {fall_aerial, NULL, 158},
+    {attack11, NULL, 151}
 };
 static struct {
     struct Floor floors[FloorCount];
@@ -29,7 +32,7 @@ static struct {
     float x, speed, frame, accel_mul, accel_base, max_speed, friction, rates[3];
     float y, vy;
     const unsigned char* attrs;
-    int held, short_hop;
+    int held, short_hop, attack_held;
     unsigned jumps_used, down_ticks;
     int fast_fall;
     enum Motion gait;
@@ -218,7 +221,7 @@ static int skin_mesh(void)
     return 0;
 }
 
-static int sample_pose(unsigned gait, float frame)
+static int sample_joints(unsigned gait, float frame)
 {
     uint32_t joints, tracks;
     unsigned char* data = clips[gait].data;
@@ -228,7 +231,13 @@ static int sample_pose(unsigned gait, float frame)
     const unsigned char* root = bones[0].joint;
     bone_count = 0;
     if (pose_joints(root, identity, NULL) || bone_count != JointCount) return -41;
-    return skin_mesh();
+    return 0;
+}
+
+static int sample_pose(unsigned gait, float frame)
+{
+    int result = sample_joints(gait, frame);
+    return result ? result : skin_mesh();
 }
 
 static int load_walk(const unsigned char* attrs, Mtx camera, const struct Floor* floor)
@@ -255,14 +264,17 @@ static int load_walk(const unsigned char* attrs, Mtx camera, const struct Floor*
         {0x5d,0x10,0x34,0xd8,0x2e,0xd8,0x58,0x34,0x83,0xb9,0x0d,0x14,0x8f,0x38,0xf2,0x63,
          0x22,0x7c,0x38,0x04,0x4f,0xbe,0x9f,0x67,0xfb,0x98,0x67,0x43,0xcc,0x6a,0xeb,0xfc},
         {0x7a,0x55,0x42,0xc7,0xfe,0x99,0x5c,0x3f,0x39,0xeb,0x68,0xf0,0xa3,0xe9,0xe4,0xff,
-         0x82,0xfd,0x6d,0x3c,0x68,0xea,0x9f,0xc2,0xa7,0xa4,0x3d,0x3c,0x70,0x98,0xde,0x66}
+         0x82,0xfd,0x6d,0x3c,0x68,0xea,0x9f,0xc2,0xa7,0xa4,0x3d,0x3c,0x70,0x98,0xde,0x66},
+        {0xf0,0x5a,0x5f,0xd4,0x62,0x50,0x06,0x2a,0x77,0xfe,0xd1,0x3d,0x2e,0x16,0x3c,0x74,
+         0xb6,0x9e,0x53,0xdc,0xbd,0xe6,0x6c,0x4d,0x32,0xf2,0x1f,0x30,0xbf,0x2b,0xcc,0x2f}
     };
     static const char* names[] = { "WalkSlow", "WalkMiddle", "WalkFast", "Squat",
                                    "JumpF", "JumpB", "Fall", "Landing",
-                                   "JumpAerialF", "JumpAerialB", "FallAerial" };
+                                   "JumpAerialF", "JumpAerialB", "FallAerial", "Attack11" };
     static const unsigned sizes[] = { sizeof(slow), sizeof(middle), sizeof(fast), sizeof(squat),
                                       sizeof(jump_f), sizeof(jump_b), sizeof(fall), sizeof(landing),
-                                      sizeof(aerial_f), sizeof(aerial_b), sizeof(fall_aerial) };
+                                      sizeof(aerial_f), sizeof(aerial_b), sizeof(fall_aerial),
+                                      sizeof(attack11) };
     _Static_assert(ARRAY_SIZE(names) == ARRAY_SIZE(sizes) && ARRAY_SIZE(names) == ARRAY_SIZE(hashes)
                    && ARRAY_SIZE(names) + 1 == ARRAY_SIZE(clips), "movement clip table mismatch");
     for (unsigned i = 0; i < ARRAY_SIZE(names); ++i) {
@@ -318,6 +330,7 @@ static void move_ground(float stick)
         speed = 0;
     }
     walk.speed = speed;
+    if (walk.gait == Attack11) return;
     float velocity = fabsf(speed);
     unsigned gait = !velocity ? 0 : velocity >= 0.8f * walk.max_speed ? 3 :
                     velocity >= 0.4f * walk.max_speed ? 2 : 1;
@@ -400,8 +413,15 @@ unsigned fighter_camera_offset(void)
     return (unsigned) fmaxf(0, (walk.y - 38) * 4);
 }
 
-void move_giga_bowser(float stick, int jump, float down)
+struct Jab* current_jab(void)
 {
+    return &jab;
+}
+
+int move_giga_bowser(float stick, int jump, float down, int attack)
+{
+    int strike = attack && !walk.attack_held;
+    walk.attack_held = attack;
     int pressed = jump && !walk.held;
     walk.held = jump;
     // Rev 2 PlCo +0x0c, +0x88, +0x8c: count from the deadzone crossing,
@@ -413,7 +433,22 @@ void move_giga_bowser(float stick, int jump, float down)
         walk.gait = Wait;
         walk.frame = 0;
     }
-    if (walk.gait <= Fast && pressed) {
+    if (walk.gait == Attack11) {
+        ++walk.frame;
+        if (walk.frame >= scalar(clips[Attack11].tree + 8) ||
+            (walk.frame >= jab.interrupt && (pressed || stick || strike))) {
+            walk.gait = Wait;
+            walk.frame = 0;
+        }
+    }
+    if (walk.gait <= Fast && strike) {
+        walk.gait = Attack11;
+        walk.frame = 0;
+        jab.victims = 0;
+    }
+    if (walk.gait == Attack11) {
+        move_ground(0);
+    } else if (walk.gait <= Fast && pressed) {
         walk.gait = Squat;
         walk.frame = 0;
         walk.short_hop = 0;
@@ -425,9 +460,22 @@ void move_giga_bowser(float stick, int jump, float down)
     } else if (walk.gait <= Fast) {
         move_ground(stick);
     }
-    Mtx model = { {0,0,walk.facing,walk.x}, {0,1,0,walk.y}, {-walk.facing,0,0,0} };
+    Mtx44 model = { {0,0,walk.facing,walk.x}, {0,1,0,walk.y}, {-walk.facing,0,0,0}, {0,0,0,1} };
     C_MTXConcat(walk.camera, model, view);
     view[1][3] += fighter_camera_offset();
+    jab.active = walk.gait == Attack11 && walk.frame >= jab.start && walk.frame < jab.end;
+    if (jab.active) {
+        if (sample_joints(Attack11, walk.frame)) return -48;
+        for (unsigned i = 0; i < ARRAY_SIZE(jab.boxes); ++i) {
+            struct JabBox* box = &jab.boxes[i];
+            Vec local;
+            box->previous = box->center;
+            C_MTXMultVec(bones[box->bone].world, &box->offset, &local);
+            C_MTXMultVec(model, &local, &box->center);
+            if (walk.frame == jab.start) box->previous = box->center;
+        }
+    }
+    return 0;
 }
 
 int load_giga_bowser(Mtx camera, int idle, const struct Floor* floor)
@@ -510,6 +558,8 @@ int load_giga_bowser(Mtx camera, int idle, const struct Floor* floor)
     if (floor) {
         result = load_walk(link_at(ft), camera, floor);
         if (result) return result;
+        result = load_jab(&jab, ft, JointCount, sizeof(attack11));
+        if (result || jab.interrupt >= scalar(clips[Attack11].tree + 8)) return -50;
     }
     return sample_pose(0, 0);
 }
@@ -517,7 +567,7 @@ int load_giga_bowser(Mtx camera, int idle, const struct Floor* floor)
 int draw_giga_bowser(unsigned tick)
 {
     if (walk.facing) {
-        if (sample_pose(walk.gait, walk.frame)) return -48;
+        if (jab.active ? skin_mesh() : sample_pose(walk.gait, walk.frame)) return -48;
     } else if (clips[0].tree && tick && sample_pose(0, tick % 200)) return -48;
     for (unsigned i = 0; i < batch_count; ++i) {
         const struct Material* m = &batches[i];

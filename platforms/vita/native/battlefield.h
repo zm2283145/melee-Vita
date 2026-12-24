@@ -6,7 +6,7 @@ enum StageMode { Geometry, Textured, Reflections, Background, Animated, GigaBows
 
 struct Floor { float left, right, y; };
 enum { FloorCount = 4 };
-void move_giga_bowser(float stick, int jump, float down);
+int move_giga_bowser(float stick, int jump, float down, int attack);
 unsigned fighter_camera_offset(void);
 
 // Returns the vertex count, zero for absent data, or a negative load error.

@@ -1,0 +1,78 @@
+#include "jab.h"
+
+#include <math.h>
+
+int load_jab(struct Jab* jab, const unsigned char* ft, unsigned joints, unsigned size)
+{
+    // ftData.xC[ftCo_SM_Attack11], a Fighter_WaitAnimData in the pinned PlGk.
+    const unsigned char* action = link_at(ft + 12) + 46 * 24;
+    if (word(action + 4) != 278240 || word(action + 8) != size ||
+        strcmp((const char*) link_at(action), "PlyGkoopa5K_Share_ACTION_Attack11_figatree"))
+        return -50;
+    const unsigned char* cmd = link_at(action + 12);
+    const unsigned char* limit = link_at(action + 24 + 12);
+    unsigned time = 0, count = 0;
+    // Only the commands used by this straight-line, single-group jab.
+    while (cmd < limit) {
+        unsigned value = word(cmd);
+        switch (value >> 26) {
+        case 0:
+            return count == ARRAY_SIZE(jab->boxes) && jab->start < jab->end &&
+                   jab->end <= jab->interrupt ? 0 : -50;
+        case 1: time += value & 0x03ffffff; break;
+        case 2: time = value & 0x03ffffff; break;
+        case 10: cmd += 16; break; // effect
+        case 11: {
+            // ftAction_8007121C: direct part IDs, signed offsets in joint space.
+            if (limit - cmd < 20 || count >= ARRAY_SIZE(jab->boxes) ||
+                ((value >> 23) & 7) != count || (value & 0x00780400) ||
+                !(word(cmd + 16) & 2)) return -50;
+            if (!count) jab->start = time;
+            struct JabBox* box = &jab->boxes[count++];
+            box->bone = (value >> 11) & 255;
+            box->damage = value & 1023;
+            box->radius = (word(cmd + 4) >> 16) * 0.003906f;
+            box->offset.x = (int16_t) word(cmd + 4) * 0.003906f;
+            box->offset.y = (int16_t) (word(cmd + 8) >> 16) * 0.003906f;
+            box->offset.z = (int16_t) word(cmd + 8) * 0.003906f;
+            if (time != jab->start || box->bone >= joints || !box->damage || !box->radius)
+                return -50;
+            cmd += 16;
+            break;
+        }
+        case 16: jab->end = time; break;
+        case 17: cmd += 8; break; // sound
+        case 23: jab->interrupt = time; break;
+        case 29: case 43: break;
+        default: return -50;
+        }
+        cmd += 4;
+    }
+    return -50;
+}
+
+static float dot(Vec a, Vec b)
+{
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+unsigned jab_damage(struct Jab* jab, unsigned target, Vec center, float radius)
+{
+    if (!jab->active || target >= 32 || (jab->victims & (1u << target))) return 0;
+    for (unsigned i = 0; i < ARRAY_SIZE(jab->boxes); ++i) {
+        const struct JabBox* box = &jab->boxes[i];
+        Vec p = box->previous, q = box->center;
+        Vec d = { q.x - p.x, q.y - p.y, q.z - p.z };
+        Vec v = { center.x - p.x, center.y - p.y, center.z - p.z };
+        // Closest point on the swept hitbox; the first active frame is a sphere.
+        float length2 = dot(d, d);
+        float t = length2 ? fminf(1, fmaxf(0, dot(v, d) / length2)) : 0;
+        Vec gap = { v.x - t*d.x, v.y - t*d.y, v.z - t*d.z };
+        float reach = radius + box->radius;
+        if (dot(gap, gap) <= reach * reach) {
+            jab->victims |= 1u << target;
+            return box->damage;
+        }
+    }
+    return 0;
+}

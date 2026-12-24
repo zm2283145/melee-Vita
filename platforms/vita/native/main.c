@@ -6,6 +6,7 @@
 #include <psp2/kernel/processmgr.h>
 #include <vita2d.h>
 #include "battlefield.h"
+#include "jab.h"
 
 int draw_overlay(uint64_t now);
 enum FrameMode { Present, PrimeReadback, Capture };
@@ -140,7 +141,8 @@ static float horizontal(const SceCtrlData* pad)
     return (pad->lx - 128) / (pad->lx < 128 ? 128.0f : 127.0f);
 }
 
-static const struct { unsigned until, buttons; unsigned char lx; } inputs[] = {
+struct Input { unsigned until, buttons; unsigned char lx; };
+static const struct Input inputs[] = {
     {0, 0, 128}, {2, SCE_CTRL_RIGHT, 128}, {7, SCE_CTRL_RIGHT, 128},
     {45, SCE_CTRL_RIGHT, 128}, {65, 0, 128}, {95, 0, 128},
     {140, 0, 0}, {330, 0, 0}, {360, SCE_CTRL_LEFT, 128}, {700, 0, 255},
@@ -175,10 +177,50 @@ static const struct { unsigned until, buttons; unsigned char lx; } inputs[] = {
     {1799, 0, 0}, {1836, 0, 0}, {1850, 0, 128}
 };
 
-static void update_fighter(const SceCtrlData* pad)
+static const struct Input strikes[] = {
+    {0, 0, 128}, {1, SCE_CTRL_SQUARE, 128}, {7, SCE_CTRL_SQUARE, 128},
+    {8, SCE_CTRL_SQUARE, 128}, {9, SCE_CTRL_SQUARE, 128},
+    {11, SCE_CTRL_SQUARE, 128}, {12, SCE_CTRL_SQUARE, 128},
+    {25, SCE_CTRL_SQUARE, 128}, {26, SCE_CTRL_SQUARE, 128}, {30, SCE_CTRL_SQUARE, 128},
+    {31, 0, 128}, {32, SCE_CTRL_SQUARE, 128}, {39, 0, 128},
+    {52, SCE_CTRL_LEFT, 128}, {53, SCE_CTRL_LEFT, 128}, {57, 0, 128},
+    {58, SCE_CTRL_SQUARE, 128}, {65, 0, 128}, {66, 0, 128}, {68, 0, 128}, {69, 0, 128},
+    {83, 0, 128}, {90, SCE_CTRL_RIGHT, 128}
+};
+
+static int check_strike(unsigned tick)
+{
+    static const Vec targets[] = { {22,8,0}, {-22,8,0}, {0,12,0}, {35,8,0} };
+    struct Jab* jab = current_jab();
+    unsigned frame = tick >= 57 ? tick - 57 : tick >= 31 ? tick - 31 : tick;
+    int active = frame >= 7 && frame < 11;
+    if (jab->active != active) {
+        report("NATIVE FAIL jab timing");
+        return 1;
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(targets); ++i) {
+        unsigned damage = jab_damage(jab, i, targets[i], 2);
+        int hit = (frame == 7 && i == 2) || (frame == 8 && i == (unsigned)(tick >= 57));
+        if (damage != (hit ? 5u : 0u)) {
+            char line[80];
+            snprintf(line, sizeof(line), "NATIVE FAIL jab tick %u target %u damage %u",
+                     tick, i, damage);
+            report(line);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int update_fighter(const SceCtrlData* pad)
 {
     float down = pad->buttons & SCE_CTRL_DOWN ? 1.0f : (pad->ly - 128) / 127.0f;
-    move_giga_bowser(horizontal(pad), !!(pad->buttons & SCE_CTRL_CROSS), down);
+    if (move_giga_bowser(horizontal(pad), !!(pad->buttons & SCE_CTRL_CROSS), down,
+                         !!(pad->buttons & SCE_CTRL_SQUARE))) {
+        report("NATIVE FAIL fighter update");
+        return 1;
+    }
+    return 0;
 }
 
 static int capture_pose(const vita2d_color_vertex* stage, int count, enum StageMode mode,
@@ -234,18 +276,29 @@ int main(void)
         return 1;
     }
     int result = 0;
-    if (seconds) {
-        int replay = 0;
-        if (textured == GigaWalk) {
-            FILE* file = fopen("ux0:data/MLNAT0001.replay", "rb");
-            if (file) {
-                fclose(file);
-                replay = 1;
-            } else if (errno != ENOENT) {
+    int replay = 0;
+    const struct Input* sequence = inputs;
+    unsigned steps = ARRAY_SIZE(inputs);
+    if (textured == GigaWalk) {
+        FILE* file = fopen("ux0:data/MLNAT0001.replay", "rb");
+        if (file) {
+            int value = fgetc(file);
+            int valid = value == 'J' || (value == EOF && feof(file));
+            if (fclose(file) || !valid) {
                 report("NATIVE FAIL replay");
                 return 1;
             }
+            if (value == 'J') {
+                sequence = strikes;
+                steps = ARRAY_SIZE(strikes);
+            }
+            replay = 1;
+        } else if (errno != ENOENT) {
+            report("NATIVE FAIL replay");
+            return 1;
         }
+    }
+    if (seconds) {
         if (textured == GigaWalk && !replay && sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG) < 0) {
             report("NATIVE FAIL controller mode");
             return 1;
@@ -261,23 +314,27 @@ int main(void)
                 SceCtrlData pad = { .ly = 128 };
                 if (replay) {
                     unsigned i = 1;
-                    while (i + 1 < ARRAY_SIZE(inputs) && tick >= inputs[i].until) ++i;
-                    pad.buttons = inputs[i].buttons;
-                    pad.lx = inputs[i].lx;
+                    unsigned step = sequence == strikes ? tick % 31 : tick;
+                    while (i + 1 < steps && step >= sequence[i].until) ++i;
+                    pad.buttons = sequence[i].buttons;
+                    pad.lx = sequence[i].lx;
                 } else if (sceCtrlPeekBufferPositive(0, &pad, 1) != 1) {
                     report("NATIVE FAIL controller read");
                     return 1;
                 }
-                update_fighter(&pad);
+                if (update_fighter(&pad)) return 1;
             }
             result = draw_fixture(stage, count, textured, tick, Present, now);
         }
     } else if (textured == GigaWalk) {
         // Replay controller samples through the live update, rendering checkpoints only.
         unsigned tick = 0;
-        for (unsigned i = 0; i < ARRAY_SIZE(inputs) && !result; ++i) {
-            SceCtrlData pad = { .buttons = inputs[i].buttons, .lx = inputs[i].lx, .ly = 128 };
-            for (; tick < inputs[i].until; ++tick) update_fighter(&pad);
+        for (unsigned i = 0; i < steps && !result; ++i) {
+            SceCtrlData pad = { .buttons = sequence[i].buttons, .lx = sequence[i].lx, .ly = 128 };
+            for (; tick < sequence[i].until; ++tick) {
+                if (update_fighter(&pad)) return 1;
+                if (sequence == strikes && check_strike(tick)) return 1;
+            }
             result = capture_pose(stage, count, textured, tick, 0);
         }
     } else {
@@ -296,7 +353,8 @@ int main(void)
     // The queue is drained. Let process exit reclaim this one-shot context;
     // vita2d_fini hangs on stock Vita3K 4221 after framebuffer readback.
     if (!result)
-        result = report(textured == GigaWalk ? "NATIVE PASS giga-walk" :
+        result = report(sequence == strikes ? "NATIVE PASS jab" :
+                        textured == GigaWalk ? "NATIVE PASS giga-walk" :
                         textured == GigaIdle ? "NATIVE PASS giga-idle" :
                         textured == GigaBowser ? "NATIVE PASS giga-bowser" :
                         textured == Animated ? "NATIVE PASS animated" :

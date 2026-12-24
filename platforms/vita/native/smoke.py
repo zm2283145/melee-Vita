@@ -236,6 +236,28 @@ def check_jumps(data):
     return None
 
 
+def check_jab(data):
+    digest = hashlib.sha256()
+    for tick in (0, 1, 7, 8, 9, 11, 12, 25, 26, 30, 31, 32, 39, 52, 53, 57,
+                 58, 65, 66, 68, 69, 83, 90):
+        path = data / f"MLNAT0001-{tick}.rgba"
+        if not path.is_file() or path.stat().st_size != 960 * 544 * 4:
+            return f"tick {tick}: missing or malformed jab frame"
+        frame = path.read_bytes()
+        digest.update(frame)
+        # The extended hand crosses the +/-22 unit target on frame 8.
+        if tick in (9, 66):
+            for x in (375, 559):
+                pixels = sum(frame[i] > 50 and frame[i + 1] > 40 and frame[i + 2] < 125
+                             for y in range(260, 285)
+                             for i in range((960 * y + x) * 4, (960 * y + x + 26) * 4, 4))
+                if (pixels > 250) != ((tick == 9) == (x == 559)):
+                    return f"tick {tick}: wrong jab reach or facing at x={x}"
+    if digest.hexdigest() != "a736c69d72b522aba0c665666fd7a998d3fb2775ed5627e634b20ac4f6e73eaf":
+        return "unexpected jab, recovery or walk frames"
+    return None
+
+
 def check_overlay(path):
     if not path.is_file() or path.stat().st_size != 960 * 544 * 4:
         return "missing or malformed interactive capture"
@@ -261,7 +283,9 @@ def run(args, root):
     data = profile / "ux0" / "data"
     data.mkdir(parents=True)
     (data / "MLNAT0001.duration").write_bytes(bytes([args.interactive]))
-    if args.replay:
+    if args.jab:
+        (data / "MLNAT0001.replay").write_bytes(b"J")
+    elif args.replay:
         (data / "MLNAT0001.replay").touch()
     if args.iso:
         (data / "GrNBa.dat").write_bytes(read_archive(args.iso, "GrNBa.dat", 452171))
@@ -283,6 +307,7 @@ def run(args, root):
                 ("FallAerial", 144672, 4429),
                 ("JumpF", 123744, 6236), ("Fall", 172640, 4383),
                 ("Landing", 177024, 7274), ("Squat", 200384, 6176),
+                ("Attack11", 278240, 8567),
             ):
                 (data / f"PlGk{clip}.dat").write_bytes(animations[offset:offset + size])
     mode = (7 if args.giga_walk else 6 if args.giga_idle else 5 if args.giga_bowser else
@@ -315,6 +340,8 @@ def run(args, root):
     marker = data / "MLNAT0001.txt"
     target = ("Battlefield" if args.iso else "pixels", "textured", "reflections",
               "background", "animated", "giga-bowser", "giga-idle", "giga-walk")[mode]
+    if args.jab:
+        target = "jab"
     deadline = time.monotonic() + args.timeout
     with subprocess.Popen(command, cwd=root, env=env) as process:
         try:
@@ -328,6 +355,8 @@ def run(args, root):
                     if status == 0 and lines == ["NATIVE START", f"NATIVE PASS {target}"]:
                         if args.interactive:
                             reason = check_overlay(data / "MLNAT0001.rgba")
+                        elif args.jab:
+                            reason = check_jab(data)
                         elif args.giga_walk:
                             reason = check_walk(data)
                         elif args.giga_idle or args.animated:
@@ -336,6 +365,7 @@ def run(args, root):
                             reason = check_frame(data / "MLNAT0001.rgba", bool(args.iso), mode)
                         if reason is None:
                             detail = ("interactive FPS/MS overlay" if args.interactive else
+                                      "23 jab checkpoints, 3 swings, 4 targets" if args.jab else
                                       "77 movement checkpoints" if args.giga_walk else
                                       "6 frames, ticks 0-200" if args.giga_idle else
                                       "5 frames, ticks 0-400" if args.animated else "full 960x544 frame")
@@ -371,11 +401,13 @@ if __name__ == "__main__":
     modes.add_argument("--giga-bowser", action="store_true", help="draw Giga Bowser in bind pose")
     modes.add_argument("--giga-idle", action="store_true", help="play Giga Bowser's Wait1 clip")
     modes.add_argument("--giga-walk", action="store_true", help="control Giga Bowser or test walking and jumping")
+    modes.add_argument("--jab", action="store_true", help="replay Giga Bowser's grounded jab")
     parser.add_argument("--replay", action="store_true", help="show movement test inputs with the timing panel")
     parser.add_argument("--interactive", type=int, nargs="?", const=30, metavar="SECONDS",
                         help="show guest FPS and frame time for 1-255 seconds (default 30)")
     parser.add_argument("--timeout", type=int)
     args = parser.parse_args()
+    args.giga_walk |= args.jab
     if args.interactive is not None and not 1 <= args.interactive <= 255:
         parser.error("--interactive requires 1-255 seconds")
     args.interactive = args.interactive or 0

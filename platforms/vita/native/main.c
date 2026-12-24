@@ -6,6 +6,8 @@
 #include <vita2d.h>
 #include "battlefield.h"
 
+int draw_overlay(uint64_t now);
+
 static int report(const char* message)
 {
     puts(message);
@@ -41,7 +43,7 @@ static int draw_flat(const vita2d_color_vertex* stage, unsigned count, unsigned 
 }
 
 static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
-                        enum StageMode textured, unsigned tick, int verify)
+                        enum StageMode textured, unsigned tick, int verify, uint64_t overlay_time)
 {
     const unsigned int ink = RGBA8(32, 208, 176, 255);
     const unsigned int background = RGBA8(12, 18, 32, 255);
@@ -49,6 +51,7 @@ static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
     vita2d_start_drawing();
     vita2d_clear_screen();
     int result = textured ? draw_textured_battlefield(tick) : draw_flat(stage, count, ink);
+    if (!result && overlay_time) result = draw_overlay(overlay_time);
     vita2d_end_drawing();
     if (result) {
         report("NATIVE FAIL draw");
@@ -78,8 +81,8 @@ static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
         if (tick == 200) expected_corner = RGBA8(14, 19, 29, 194);
     }
     if (textured == GigaBowser) expected_center = RGBA8(120, 106, 58, 255);
-    if (sample != expected || corner != expected_corner ||
-        (stage && center != expected_center)) {
+    if (sample != expected || (!(overlay_time && textured == Animated) &&
+        (corner != expected_corner || (stage && center != expected_center)))) {
         char message[96];
         snprintf(message, sizeof(message), "NATIVE FAIL pixels %08x %08x %08x",
                  sample, corner, center);
@@ -87,7 +90,7 @@ static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
         return 1;
     }
     char path[64] = "ux0:data/MLNAT0001.rgba";
-    if (textured == Animated)
+    if (textured == Animated && !overlay_time)
         snprintf(path, sizeof(path), "ux0:data/MLNAT0001-%u.rgba", tick);
     int fd = sceIoOpen(path,
                        SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
@@ -127,6 +130,18 @@ int main(void)
         report("NATIVE FAIL mode");
         return 1;
     }
+    int seconds = 30;
+    FILE* duration = fopen("ux0:data/MLNAT0001.duration", "rb");
+    if (duration) {
+        seconds = fgetc(duration);
+        if (fclose(duration) || seconds == EOF) {
+            report("NATIVE FAIL duration");
+            return 1;
+        }
+    } else if (errno != ENOENT) {
+        report("NATIVE FAIL duration");
+        return 1;
+    }
     if (!vita2d_init_advanced(1024 * 1024)) {
         report("NATIVE FAIL init");
         return 1;
@@ -140,12 +155,21 @@ int main(void)
         return 1;
     }
     int result = 0;
-    for (int frame = 1; frame <= 60 && !result; ++frame) {
-        result = draw_fixture(stage, count, textured, 0, frame == 60);
-    }
-    if (textured == Animated) {
-        for (unsigned tick = 1; tick <= 400 && !result; ++tick)
-            result = draw_fixture(stage, count, textured, tick, tick % 100 == 0);
+    if (seconds) {
+        uint64_t deadline = sceKernelGetProcessTimeWide() + seconds * 1000000ULL;
+        for (unsigned tick = 0; !result; ++tick) {
+            uint64_t now = sceKernelGetProcessTimeWide();
+            int last = now >= deadline && tick >= 6;
+            result = draw_fixture(stage, count, textured, tick, last, now);
+            if (last) break;
+        }
+    } else {
+        for (int frame = 1; frame <= 60 && !result; ++frame)
+            result = draw_fixture(stage, count, textured, 0, frame == 60, 0);
+        if (textured == Animated) {
+            for (unsigned tick = 1; tick <= 400 && !result; ++tick)
+                result = draw_fixture(stage, count, textured, tick, tick % 100 == 0, 0);
+        }
     }
     // The queue is drained. Let process exit reclaim this one-shot context;
     // vita2d_fini hangs on stock Vita3K 4221 after framebuffer readback.

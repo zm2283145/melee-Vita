@@ -17,7 +17,16 @@ python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --background --timeout 30
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --animated
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --giga-bowser --timeout 40
+python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --giga-bowser --interactive 30
 ```
+
+Add `--interactive [SECONDS]` to any probe to display the in-game FPS/MS
+panel for 1-255 seconds (default 30). Direct launches also default to 30
+seconds with the panel. Both readings use the last 30 guest frame-start
+intervals from `sceKernelGetProcessTimeWide`, including display waits and
+readback overhead. They are not simulation speed or isolated GPU timings.
+Interactive runs check the panel instead of the deterministic frame hashes.
+Omit `--interactive` for the original overlay-free smoke tests.
 
 `MLNAT0001` builds `C_MTXMultVec`, `C_MTXCopy`, `C_MTXConcat`, `HSD_MtxSRT`
 and the Dolphin matrix headers from the local

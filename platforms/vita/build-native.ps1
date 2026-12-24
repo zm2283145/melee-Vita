@@ -51,7 +51,7 @@ Invoke-Tool 'arm-vita-eabi-gcc' @(
     '-isystem', "$build\include", "$PSScriptRoot\native\main.c", "$build\transform.c",
     # Battlefield's largest quad batch contains 516 vertices.
     '-DGX_DECODE_BATCH_CAPACITY=516', "$PSScriptRoot\native\battlefield.c",
-    "$PSScriptRoot\native\fighter.c",
+    "$PSScriptRoot\native\fighter.c", "$PSScriptRoot\native\overlay.c",
     "$PSScriptRoot\gx_decoder.c", "$PSScriptRoot\texture_decoder.c", '-lmbedcrypto',
     '-Wl,-q', '-Wl,-z,nocopyreloc', '-lvita2d', '-lSceGxm_stub',
     '-lSceDisplay_stub', '-lSceAppMgr_stub', '-lSceCommonDialog_stub', '-lm',

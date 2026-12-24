@@ -128,6 +128,21 @@ def check_animation(data):
     return None
 
 
+def check_overlay(path):
+    if not path.is_file() or path.stat().st_size != 960 * 544 * 4:
+        return "missing or malformed interactive capture"
+    frame = path.read_bytes()
+    accent = bytes((73, 225, 197, 255))
+    white = bytes((245, 248, 255, 255))
+    for x, width, ink, label in ((36, 34, accent, "FPS"), (70, 84, white, "rate"),
+                                 (166, 24, accent, "MS"), (194, 84, white, "duration")):
+        pixels = sum(frame[(y * 960 + x) * 4:(y * 960 + x + width) * 4].count(ink)
+                     for y in range(22, 36))
+        if pixels < 80:
+            return f"missing overlay {label}"
+    return None
+
+
 def run(args, root):
     for file in [args.emulator / "Vita3K.exe", *args.emulator.glob("*.dll")]:
         shutil.copy2(file, root)
@@ -137,6 +152,7 @@ def run(args, root):
     profile = root / "portable" / "fs"
     data = profile / "ux0" / "data"
     data.mkdir(parents=True)
+    (data / "MLNAT0001.duration").write_bytes(bytes([args.interactive]))
     if args.iso:
         (data / "GrNBa.dat").write_bytes(read_archive(args.iso, "GrNBa.dat", 452171))
     if args.giga_bowser:
@@ -182,12 +198,15 @@ def run(args, root):
                     break
                 if status is not None:
                     if status == 0 and lines == ["NATIVE START", f"NATIVE PASS {target}"]:
-                        if args.animated:
+                        if args.interactive:
+                            reason = check_overlay(data / "MLNAT0001.rgba")
+                        elif args.animated:
                             reason = check_animation(data)
                         else:
                             reason = check_frame(data / "MLNAT0001.rgba", bool(args.iso), mode)
                         if reason is None:
-                            detail = "5 frames, ticks 0-400" if args.animated else "full 960x544 frame"
+                            detail = ("interactive FPS/MS overlay" if args.interactive else
+                                      "5 frames, ticks 0-400" if args.animated else "full 960x544 frame")
                             print(f"NATIVE PASS {target}: {detail}")
                             return 0
                         break
@@ -218,10 +237,15 @@ if __name__ == "__main__":
     modes.add_argument("--background", action="store_true", help="include reflections and sky")
     modes.add_argument("--animated", action="store_true", help="play the first sky rotation loop")
     modes.add_argument("--giga-bowser", action="store_true", help="draw Giga Bowser in bind pose")
+    parser.add_argument("--interactive", type=int, nargs="?", const=30, metavar="SECONDS",
+                        help="show guest FPS and frame time for 1-255 seconds (default 30)")
     parser.add_argument("--timeout", type=int)
     args = parser.parse_args()
+    if args.interactive is not None and not 1 <= args.interactive <= 255:
+        parser.error("--interactive requires 1-255 seconds")
+    args.interactive = args.interactive or 0
     if args.timeout is None:
-        args.timeout = 180 if args.animated else 20
+        args.timeout = args.interactive + 20 if args.interactive else 180 if args.animated else 20
     if (args.textured or args.reflections or args.background or args.animated
             or args.giga_bowser) and not args.iso:
         parser.error("Battlefield material modes require --iso")

@@ -21,10 +21,12 @@ units. The other Vita build scripts do not use this target.
 
 The Windows runner uses stock Vita3K's **windowed** SDL frontend (build 4221)
 and Vulkan. It copies the runtime into a temporary directory, creates a fresh
-portable profile and removes it on exit. A pass requires a clean exit and
-guest confirmation of both triangle and background pixels after 60 frames.
-`NATIVE FAIL pixels` reports the guest's center and corner values, not a
-capture of the host window. A timeout or missing marker also fails.
+portable profile and removes it on exit. The probe reads each displayed
+buffer during warm-up so Vita3K synchronizes it for CPU access. On frame 60
+it checks the center and corner, then exports the display buffer as RGBA.
+The runner independently compares every row against the expected triangle
+and background. This checks the guest display surface, not a screenshot of
+the host window. A timeout, missing marker or nonzero exit also fails.
 
 ## Full-game Release build
 

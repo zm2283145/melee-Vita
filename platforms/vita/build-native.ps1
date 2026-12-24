@@ -40,7 +40,7 @@ Invoke-Tool 'arm-vita-eabi-gcc' @(
     '-isystem', "$build\include", "$PSScriptRoot\native\main.c", "$build\transform.c",
     '-Wl,-q', '-Wl,-z,nocopyreloc', '-lvita2d', '-lSceGxm_stub',
     '-lSceDisplay_stub', '-lSceAppMgr_stub', '-lSceCommonDialog_stub', '-lm',
-    '-lSceSysmem_stub', '-lSceLibKernel_stub', '-lSceIofilemgr_stub',
+    '-lSceSysmem_stub', '-lSceLibKernel_stub', '-lSceIofilemgr_stub', '-lSceProcessmgr_stub',
     '-o', "$build\native.elf"
 )
 Invoke-Tool 'vita-elf-create' @("$build\native.elf", "$build\native.velf")

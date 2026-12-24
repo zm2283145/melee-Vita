@@ -1,6 +1,7 @@
 #include <dolphin/mtx.h>
 #include <psp2/display.h>
 #include <psp2/io/fcntl.h>
+#include <psp2/kernel/processmgr.h>
 #include <vita2d.h>
 
 static int report(const char* message)
@@ -42,7 +43,6 @@ static int draw_fixture(int verify)
     vita2d_end_drawing();
     vita2d_wait_rendering_done();
     vita2d_swap_buffers();
-    if (!verify) return 0;
     SceDisplayFrameBuf fb = { .size = sizeof(fb) };
     if (sceGxmDisplayQueueFinish() < 0 ||
         sceDisplayGetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME) < 0 ||
@@ -50,9 +50,11 @@ static int draw_fixture(int verify)
         report("NATIVE FAIL display");
         return 1;
     }
+    // Vita3K learns which surfaces require CPU synchronization on first read.
     const volatile unsigned int* pixels = fb.base;
     unsigned center = pixels[272 * fb.pitch + 480];
     unsigned corner = pixels[16 * fb.pitch + 16];
+    if (!verify) return 0;
     if (center != ink || corner != background) {
         char message[96];
         snprintf(message, sizeof(message), "NATIVE FAIL pixels %08x %08x",
@@ -60,7 +62,25 @@ static int draw_fixture(int verify)
         report(message);
         return 1;
     }
-    return report("NATIVE PASS pixels");
+    int fd = sceIoOpen("ux0:data/MLNAT0001.rgba",
+                       SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+    if (fd < 0) {
+        report("NATIVE FAIL capture open");
+        return 1;
+    }
+    for (unsigned y = 0; y < fb.height; ++y) {
+        const unsigned* row = (const unsigned*) fb.base + y * fb.pitch;
+        if (sceIoWrite(fd, row, fb.width * 4) != (int) fb.width * 4) {
+            sceIoClose(fd);
+            report("NATIVE FAIL capture write");
+            return 1;
+        }
+    }
+    if (sceIoClose(fd) < 0) {
+        report("NATIVE FAIL capture close");
+        return 1;
+    }
+    return 0;
 }
 
 int main(void)
@@ -74,6 +94,9 @@ int main(void)
     for (int frame = 1; frame <= 60 && !result; ++frame) {
         result = draw_fixture(frame == 60);
     }
-    vita2d_fini();
+    // The queue is drained. Let process exit reclaim this one-shot context;
+    // vita2d_fini hangs on stock Vita3K 4221 after framebuffer readback.
+    if (!result) result = report("NATIVE PASS pixels");
+    sceKernelExitProcess(result);
     return result;
 }

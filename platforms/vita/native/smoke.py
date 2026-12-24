@@ -10,6 +10,26 @@ import time
 import zipfile
 
 
+def check_frame(path):
+    if not path.is_file():
+        return "missing display capture"
+    frame = path.read_bytes()
+    if len(frame) != 960 * 544 * 4:
+        return f"unexpected capture size {len(frame)}"
+    background = bytes((12, 18, 32, 255))
+    ink = bytes((32, 208, 176, 255))
+    for y in range(544):
+        row = background * 960
+        if 72 <= y < 372:
+            # At pixel centers the two slopes widen by one pixel per side.
+            radius = y - 72
+            row = (background * (479 - radius) + ink * (2 * radius + 1)
+                   + background * (480 - radius))
+        if frame[y * 3840:(y + 1) * 3840] != row:
+            return f"unexpected pixels in row {y}"
+    return None
+
+
 def run(args, root):
     for file in [args.emulator / "Vita3K.exe", *args.emulator.glob("*.dll")]:
         shutil.copy2(file, root)
@@ -53,8 +73,11 @@ def run(args, root):
                     break
                 if status is not None:
                     if status == 0 and lines == ["NATIVE START", "NATIVE PASS pixels"]:
-                        print("NATIVE PASS pixels")
-                        return 0
+                        reason = check_frame(data / "MLNAT0001.rgba")
+                        if reason is None:
+                            print("NATIVE PASS pixels: full 960x544 triangle frame")
+                            return 0
+                        break
                     reason = f"exit {status}"
                     break
                 if time.monotonic() >= deadline:

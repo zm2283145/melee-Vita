@@ -5,10 +5,12 @@
 #include <psp2/kernel/threadmgr.h>
 #include <stdio.h>
 #include <string.h>
+#include <errno.h>
+#include <sys/stat.h>
 #include "icon.inc"
 
 // Only the disposable test profile owns these files. Game filenames never
-// become paths; metadata lives for one process, including across remounts.
+// become paths.
 enum { Sector = CARD_SYSTEM_BLOCK_SIZE, Capacity = (1024 - CARD_NUM_SYSTEM_BLOCK) * Sector };
 static struct {
     CARDStat stat;
@@ -21,6 +23,54 @@ static BOOL mounted, pending;
 static CARDCallback completion;
 static s32 transferred;
 #ifdef DIRECT_NOTICE
+static const char payload[] = "ux0:data/MLNAT0001-card/game.bin";
+static const char directory[] = "ux0:data/MLNAT0001-card/game.dir";
+static int publish, discovered, invalid;
+extern char filename[];
+
+// Only the isolated Rev 2 game slot persists. The directory stores no paths
+// or pointers, and the original HSD reader still validates the payload.
+static int discover(void)
+{
+    if (discovered) return invalid ? CARD_RESULT_BROKEN : CARD_RESULT_READY;
+    discovered = 1;
+    struct stat data, meta;
+    int missing = stat(payload, &data);
+    if (missing && errno != ENOENT) goto broken;
+    if (stat(directory, &meta)) {
+        if (missing && errno == ENOENT) return CARD_RESULT_READY;
+        goto broken;
+    }
+    if (missing || meta.st_size != sizeof(CARDStat)) goto broken;
+    SceUID fd = sceIoOpen(directory, SCE_O_RDONLY, 0);
+    if (fd < 0) goto broken;
+    CARDStat st;
+    int bytes = sceIoRead(fd, &st, sizeof(st));
+    if (sceIoClose(fd) < 0 || bytes != sizeof(st) ||
+        strncmp(st.fileName, filename, CARD_FILENAME_MAX) ||
+        memcmp(st.gameName, DVDGetCurrentDiskID()->gameName, 4) ||
+        memcmp(st.company, DVDGetCurrentDiskID()->company, 2) ||
+        !st.length || st.length > Capacity || st.length % Sector ||
+        data.st_size != st.length || st.iconAddr >= Sector ||
+        st.commentAddr > st.length - CARD_COMMENT_SIZE) goto broken;
+    slots[0].stat = st;
+    strcpy(slots[0].path, payload);
+    return CARD_RESULT_READY;
+broken:
+    invalid = 1;
+    return CARD_RESULT_BROKEN;
+}
+
+static int publish_slot(void)
+{
+    SceUID fd = sceIoOpen(directory, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_EXCL, 0600);
+    if (fd < 0) return CARD_RESULT_IOERROR;
+    int bytes = sceIoWrite(fd, &slots[0].stat, sizeof(CARDStat));
+    if (sceIoClose(fd) < 0 || bytes != sizeof(CARDStat)) return CARD_RESULT_IOERROR;
+    publish = 0;
+    return CARD_RESULT_READY;
+}
+
 unsigned create_us, transfer_us, card_transfers;
 unsigned write_us, position_us, seeks, opens;
 static struct {
@@ -95,6 +145,7 @@ void vita_card_dispatch(void)
             } else {
                 slots[i].fd = create.fd;
                 slots[i].open = TRUE;
+                publish = 1;
             }
         }
 #endif
@@ -110,6 +161,10 @@ s32 CARDMountAsync(s32 chan, void* work, CARDCallback detach, CARDCallback cb)
     if (!CARDProbe(chan)) return CARD_RESULT_NOCARD;
     if (!work) return CARD_RESULT_FATAL_ERROR;
     if (pending || mounted) return CARD_RESULT_BUSY;
+#ifdef DIRECT_NOTICE
+    int result = discover();
+    if (result) return result;
+#endif
     mounted = TRUE;
     return finish(cb, 0);
 }
@@ -128,6 +183,9 @@ s32 CARDUnmount(s32 chan)
     for (int i = 0; i < CARD_MAX_FILE; ++i)
         if (close_slot(i)) return CARD_RESULT_IOERROR;
     mounted = FALSE;
+#ifdef DIRECT_NOTICE
+    if (publish) return publish_slot();
+#endif
     return CARD_RESULT_READY;
 }
 
@@ -159,6 +217,10 @@ s32 CARDCheckAsync(s32 chan, CARDCallback cb)
 static int erase(int i)
 {
     if (close_slot(i)) return CARD_RESULT_IOERROR;
+#ifdef DIRECT_NOTICE
+    if (slots[i].path[0] && !publish && sceIoRemove(directory) < 0) return CARD_RESULT_IOERROR;
+    publish = 0;
+#endif
     if (slots[i].path[0] && sceIoRemove(slots[i].path) < 0) return CARD_RESULT_IOERROR;
     memset(&slots[i], 0, sizeof(slots[i]));
     return CARD_RESULT_READY;
@@ -229,9 +291,9 @@ s32 CARDCreateAsync(s32 chan, const char* name, u32 size, CARDFileInfo* file, CA
     for (int i = 0; i < CARD_MAX_FILE; ++i) {
         if (slots[i].path[0]) continue;
         char path[sizeof(slots[i].path)];
-        snprintf(path, sizeof(path), "ux0:data/MLNAT0001-card/test-%u-%d.bin",
-                 (unsigned)sceKernelGetProcessTimeWide(), i);
 #ifdef DIRECT_NOTICE
+        if (i || invalid || strncmp(name, filename, CARD_FILENAME_MAX)) return CARD_RESULT_NOENT;
+        strcpy(path, payload);
         extern int card_route;
         create.slot = i;
         create.size = size;
@@ -246,6 +308,8 @@ s32 CARDCreateAsync(s32 chan, const char* name, u32 size, CARDFileInfo* file, CA
             return CARD_RESULT_IOERROR;
         }
 #else
+        snprintf(path, sizeof(path), "ux0:data/MLNAT0001-card/test-%u-%d.bin",
+                 (unsigned)sceKernelGetProcessTimeWide(), i);
         slots[i].fd = prepare_file(path, size);
         if (slots[i].fd < 0) return CARD_RESULT_IOERROR;
         slots[i].open = TRUE;

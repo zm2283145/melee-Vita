@@ -55,9 +55,14 @@ Creation keeps the original LB task order but polls a busy task on the next
 update instead of spinning. A worker prepares the isolated file. The game
 thread owns callbacks, sector writes and close before confirmation. One
 descriptor per mounted slot avoids reopening and seeking for each sector.
-These disposable files do not implement save discovery across launches.
+`--card-route restart` uses three Vita3K processes in one disposable profile.
+The first seeds 37 time matches before normal creation. The second must load
+that value without the creation prompt. The third reads a zeroed payload and
+must reach the original warning decision with the default counter. Both reads
+must leave the payload and directory entry unchanged. Only the direct test's
+single game slot persists between these launches, not between smoke commands.
 The direct routes run `bootOnLeave`, the opening mode preload and the start
-of `gm_Scene_Opening_OnEnter` through `gmMainLib_8015F588(0)`. They check
+of `gm_Scene_Opening_OnEnter` through fog, light and camera setup. They check
 the title archive roots, not title rendering or movie playback.
 
 Optional `--cpu3` on a timed or live route requests the fourth core for

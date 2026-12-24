@@ -466,6 +466,27 @@ extern unsigned create_us, transfer_us, card_transfers;
 static uint64_t save_start, save_end, save_frame, save_prev;
 static char route_events[32][160];
 static unsigned event_count;
+static int loaded;
+
+void test_load_result(int result)
+{
+    char line[96];
+    u32* matches = gmMainLib_GetTimeMatchTotal();
+    snprintf(line, sizeof(line), "LOAD result=%d time_matches=%u", result, (unsigned)*matches);
+    if (card_route) report(line);
+    if (card_route == 5) {
+        if (result != LbCardResult_NoFile || *matches) fail("seed defaults");
+        *matches = 37;
+    } else if (card_route == 6) {
+        if (result != LbCardResult_Ready || *matches != 37) fail("save restoration");
+        loaded = 1;
+    } else if (card_route == 7) {
+        if (result != 3 || *matches != 0)
+            fail("damaged save accepted");
+    } else if (card_route != 3 && result != LbCardResult_NoFile) {
+        fail("expected empty card");
+    }
+}
 
 void test_save_time(int done)
 {
@@ -506,6 +527,11 @@ void test_decision(int next, int selected)
                  (unsigned long long)(last-first), (unsigned long long)longest, over20);
     }
     if (next < 0 || next > 20) fail("card decision");
+    if (card_route == 7 && next == 3) {
+        AIReset();
+        report("NATIVE PASS corrupt warning");
+        sceKernelExitProcess(0);
+    }
     visited |= 1u << next;
     if (next == 19 && decision != 19) ++confirmations;
     decision = next;
@@ -522,14 +548,15 @@ __attribute__((noreturn)) void test_opening(HSD_Archive* archive)
         gm_GetCurrentGameMode() != GM_OPENING_MV ||
         gm_GetPreviousGameMode() != GM_BOOT || leave_data.mode_id != GM_OPENING_MV ||
         gm_GetCurrentSceneIndex() != 0 ||
-        decision != 20 || test_init_count != 25 || (card_route != 3 && !bank_pairs) ||
-        (card_route == 1 && (!(visited & (1u << 7)) || !leave_data.x0)) ||
+        decision != 20 || test_init_count != 25 || (card_route != 3 && !loaded && !bank_pairs) ||
+        (card_route == 6 && (!loaded || (visited & (1u << 5)) || !leave_data.x0)) ||
+        ((card_route == 1 || card_route == 5) && (!(visited & (1u << 7)) || !leave_data.x0)) ||
         (card_route == 2 && (confirmations != 2 || leave_data.x0)) ||
         (card_route == 4 && (!(visited & (1u << 8)) || !confirmations || leave_data.x0)))
         fail("boot leave");
     char line[160];
     snprintf(line, sizeof(line), "ROUTE intervals=%u us=%llu max_us=%llu peak_frame=%u over20=%u last_to_entry_us=%llu",
-             presents - 1, (unsigned long long)(route_last - route_first), (unsigned long long)route_max,
+             presents ? presents - 1 : 0, (unsigned long long)(route_last - route_first), (unsigned long long)route_max,
              route_peak, route_slow, (unsigned long long)(sceKernelGetProcessTimeWide() - route_last));
     AIReset();
     for (unsigned i = 0; i < event_count; ++i) report(route_events[i]);
@@ -597,7 +624,7 @@ void test_presented(uint64_t now)
         unsigned press = route_capture ? 48 : 152;
         if (card_route == 2 && decision == 5 && age >= 8 && age < 14)
             card_buttons = SCE_CTRL_CIRCLE;
-        if (card_route != 3 && age >= press && age < press + 6) {
+        if (card_route != 3 && card_route < 6 && age >= press && age < press + 6) {
             if (decision == 5 && card_route == 2 && !choice)
                 card_buttons = SCE_CTRL_RIGHT;
             else if (decision == 19 && choice != (card_route == 2 && confirmations == 1))
@@ -754,7 +781,7 @@ int main(int argc, char** argv)
         vita_cpu3 = fgetc(route) == 1;
         if (route_capture != 0 && route_capture != 7 && route_capture != 8 && route_capture != 19)
             fail("card image route");
-        if (card_route < 0 || card_route > 4 || fclose(route)) fail("card route");
+        if (card_route < 0 || card_route > 7 || fclose(route)) fail("card route");
     }
 #endif
     vita_launch(argc, argv);

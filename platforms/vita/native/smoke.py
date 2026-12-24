@@ -379,9 +379,6 @@ def run(args, root):
     data = profile / "ux0" / "data"
     data.mkdir(parents=True)
     (data / "MLNAT0001.duration").write_bytes(bytes([args.interactive]))
-    if args.boot_dispatch:
-        image_id = {"yes": 7, "no": 19, "error": 8}[args.card_route] if args.card_images else 0
-        (data / "MLNAT0001.route").write_bytes(bytes([CARD_ROUTES.index(args.card_route), image_id, args.cpu3]))
     if args.jab:
         (data / "MLNAT0001.replay").write_bytes(b"J")
     elif args.replay:
@@ -444,7 +441,30 @@ def run(args, root):
         str(root / "Vita3K.exe"), "--frontend", "sdl",
         "-B", "Vulkan", "-r", "MLNAT0001",
     ]
+    if args.card_route != "restart":
+        return launch(args, root, data, command, env, mode, args.card_route)
+    card = data / "MLNAT0001-card"
+    if launch(args, root, data, command, env, mode, "seed"):
+        return 1
+    for route in ("load", "corrupt"):
+        if route == "corrupt":
+            payload = card / "game.bin"
+            payload.write_bytes(bytes(payload.stat().st_size))
+        before = {p.name: p.read_bytes() for p in card.iterdir()}
+        if launch(args, root, data, command, env, mode, route):
+            return 1
+        if before != {p.name: p.read_bytes() for p in card.iterdir()}:
+            raise ValueError(f"{route} changed the original save")
+    print("NATIVE PASS restart: restored 37 time matches, damaged file preserved")
+    return 0
+
+
+def launch(args, root, data, command, env, mode, route):
     marker = data / "MLNAT0001.txt"
+    marker.unlink(missing_ok=True)
+    if args.boot_dispatch:
+        image_id = {"yes": 7, "no": 19, "error": 8}[route] if args.card_images else 0
+        (data / "MLNAT0001.route").write_bytes(bytes([CARD_ROUTES.index(route), image_id, args.cpu3]))
     target = ("Battlefield" if args.iso else "pixels", "textured", "reflections",
               "background", "animated", "giga-bowser", "giga-idle", "giga-walk", "match")[mode]
     if args.jab:
@@ -461,16 +481,19 @@ def run(args, root):
                     reason = "guest"
                     break
                 if status is not None:
-                    if args.card_route != "capture":
+                    if route != "capture":
                         reason = None
                         print(*lines, sep="\n")
                         files = list((data / "MLNAT0001-card").iterdir())
                         expected = ("NATIVE PASS card image" if args.card_images else
                                     "NATIVE PASS GM_OPENING_MV GS_MOVIE_OPENING GmTtAll roots")
+                        if route == "corrupt":
+                            expected = "NATIVE PASS corrupt warning"
                         if (status or not lines or lines[-1] != expected
-                                or (args.card_route in ("no", "error") and files)
-                                or (args.card_route == "yes" and (len(files) != 1 or
-                                    not files[0].stat().st_size or len(set(files[0].read_bytes())) < 2))):
+                                or (route in ("no", "error") and files)
+                                or (route in ("yes", "seed") and (
+                                    {p.name for p in files} != {"game.bin", "game.dir"} or
+                                    len(set((data / "MLNAT0001-card" / "game.bin").read_bytes())) < 2))):
                             reason = "card route or file outcome"
                             break
                         if not args.card_images:
@@ -569,7 +592,7 @@ def run(args, root):
     return 1
 
 
-CARD_ROUTES = ("capture", "yes", "no", "live", "error")
+CARD_ROUTES = ("capture", "yes", "no", "live", "error", "seed", "load", "corrupt")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
@@ -595,7 +618,7 @@ if __name__ == "__main__":
     parser.add_argument("--interactive", type=int, nargs="?", const=30, metavar="SECONDS",
                         help="show guest FPS and frame time for 1-255 seconds (default 30)")
     parser.add_argument("--timeout", type=int)
-    parser.add_argument("--card-route", choices=CARD_ROUTES, default="capture")
+    parser.add_argument("--card-route", choices=(*CARD_ROUTES[:5], "restart"), default="capture")
     parser.add_argument("--card-images", action="store_true", help="separate untimed Yes/No/error capture run")
     parser.add_argument("--cpu3", action="store_true", help="request CPU3 for the native PCM worker if available")
     args = parser.parse_args()

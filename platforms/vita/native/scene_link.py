@@ -171,10 +171,10 @@ def bound_dispatch(root, direct):
     result = "        gmMainLib_8015FA34(temp_r29);"
     if text.count(result) != 1:
         raise ValueError("card result check")
-    card.write_text(text.replace(result, """
-        gmMainLib_8015FA34(temp_r29);
-        if (temp_r29 != LbCardResult_NoFile)
-            OSPanic(__FILE__, __LINE__, "unexpected card result %d", temp_r29);"""), encoding="utf-8")
+    check = ("        extern void test_load_result(int);\n        test_load_result(temp_r29);" if direct else
+             """        if (temp_r29 != LbCardResult_NoFile)
+            OSPanic(__FILE__, __LINE__, "unexpected card result %d", temp_r29);""")
+    card.write_text(text.replace(result, result + "\n" + check), encoding="utf-8")
     with card.open("a", encoding="utf-8") as unit:
         unit.write("""
 int test_card_update(void)

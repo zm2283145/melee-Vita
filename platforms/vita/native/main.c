@@ -1,15 +1,17 @@
 #include <dolphin/mtx.h>
 #include <errno.h>
+#include <math.h>
 #include <psp2/ctrl.h>
 #include <psp2/display.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/kernel/processmgr.h>
 #include <vita2d.h>
 #include "battlefield.h"
-#include "jab.h"
+#include "match.h"
 
 int draw_overlay(uint64_t now);
 enum FrameMode { Present, PrimeReadback, Capture };
+static uint64_t draw_us, wait_us;
 
 static int report(const char* message)
 {
@@ -55,6 +57,7 @@ static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
     vita2d_start_drawing();
     vita2d_clear_screen();
     int result = textured ? draw_textured_battlefield(tick) : draw_flat(stage, count, ink);
+    if (!result && match.active) result = draw_match_hud();
     if (!result && overlay_time) result = draw_overlay(overlay_time);
     vita2d_end_drawing();
     if (result) {
@@ -62,8 +65,15 @@ static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
         return 1;
     }
     // The next scene reuses the same Vita2D vertex pool.
+    uint64_t queued = 0;
+    if (match.active && mode == Present && tick >= 120)
+        queued = sceKernelGetProcessTimeWide();
     vita2d_wait_rendering_done();
     vita2d_swap_buffers();
+    if (queued) {
+        draw_us += queued - overlay_time;
+        wait_us += sceKernelGetProcessTimeWide() - queued;
+    }
     if (mode == Present) return 0;
     SceDisplayFrameBuf fb = { .size = sizeof(fb) };
     if (sceGxmDisplayQueueFinish() < 0 ||
@@ -100,7 +110,7 @@ static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
         if (tick == 200) expected_corner = RGBA8(14, 19, 29, 194);
     }
     if (textured == GigaBowser) expected_center = RGBA8(120, 106, 58, 255);
-    int wrong_center = textured != GigaWalk &&
+    int wrong_center = textured < GigaWalk &&
         (textured == GigaIdle ? center == expected_center : center != expected_center);
     if (sample != expected || (!(overlay_time && textured == Animated) &&
         (corner != expected_corner || (stage && wrong_center)))) {
@@ -111,7 +121,7 @@ static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
         return 1;
     }
     char path[64] = "ux0:data/MLNAT0001.rgba";
-    if ((textured == Animated || textured == GigaIdle || textured == GigaWalk) && !overlay_time)
+    if ((textured == Animated || textured >= GigaIdle) && !overlay_time)
         snprintf(path, sizeof(path), "ux0:data/MLNAT0001-%u.rgba", tick);
     int fd = sceIoOpen(path,
                        SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
@@ -212,9 +222,36 @@ static int check_strike(unsigned tick)
     return 0;
 }
 
-static int update_fighter(const SceCtrlData* pad)
+static struct Controls cpu(unsigned i, unsigned tick)
+{
+    const struct Player* p = &match.players[i];
+    const struct Player* other = &match.players[1-i];
+    float dx = other->x - p->x;
+    struct Controls input = {0};
+    if (other->respawn) return input;
+    if (fabsf(dx) > 30 || dx * p->facing < 0) input.stick = dx > 0 ? 1 : -1;
+    else input.attack = (tick + i*23) % (i ? 73 : 61) == 0;
+    input.jump = other->y > p->y + 25 && tick % 40 == 0;
+    return input;
+}
+
+static int update_fighter(const SceCtrlData* pad, unsigned tick, int replay)
 {
     float down = pad->buttons & SCE_CTRL_DOWN ? 1.0f : (pad->ly - 128) / 127.0f;
+    if (match.active) {
+        static int manual, select_held;
+        if ((pad->buttons & SCE_CTRL_SELECT) && !select_held) manual = !manual;
+        select_held = pad->buttons & SCE_CTRL_SELECT;
+        struct Controls a = {horizontal(pad), down, !!(pad->buttons & SCE_CTRL_CROSS),
+                             !!(pad->buttons & SCE_CTRL_SQUARE)};
+        struct Controls b = {(pad->rx - 128) / 128.0f, (pad->ry - 128) / 127.0f,
+                             !!(pad->buttons & SCE_CTRL_TRIANGLE), !!(pad->buttons & SCE_CTRL_CIRCLE)};
+        if (replay) a = cpu(0, tick);
+        if (!manual) b = cpu(1, tick);
+        if (!update_match(a, b, pad->buttons & SCE_CTRL_START)) return 0;
+        report("NATIVE FAIL match update");
+        return 1;
+    }
     if (move_giga_bowser(horizontal(pad), !!(pad->buttons & SCE_CTRL_CROSS), down,
                          !!(pad->buttons & SCE_CTRL_SQUARE))) {
         report("NATIVE FAIL fighter update");
@@ -234,6 +271,64 @@ static int capture_pose(const vita2d_color_vertex* stage, int count, enum StageM
     return 0;
 }
 
+static int match_replay(const vita2d_color_vertex* stage, int count)
+{
+    struct Player* a = &match.players[0];
+    struct Player* b = &match.players[1];
+    unsigned losses = 0, returns = 0, hits = 0;
+    int launched = 0, recovered = 0, edge_hit = 0;
+    for (unsigned tick = 0; tick < 1500; ++tick) {
+        struct Controls p1 = {0}, p2 = {0};
+        p1.attack = tick == 0 || tick == 50 || tick == 152;
+        p2.attack = tick == 100;
+        if (tick >= 150) p1.stick = -1;
+        // Push P1 over the edge with a real hit. On later stocks jump past it.
+        if (tick >= 180 && !losses) {
+            if (b->x > a->floors[0].left + 30) p2.stick = -1;
+            else if (a->x == a->floors[0].left && !edge_hit) p2.attack = 1;
+        } else if (losses && !a->respawn && a->x < -79) {
+            p1.jump = 1;
+        }
+        unsigned before = b->percent, stocks = a->stocks, returning = a->respawn == 1;
+        if (update_match(p1, p2, 0)) break;
+        if (b->percent != before) {
+            if (b->percent != before + 5 || !b->stun || b->gait != DamageN1) break;
+            ++hits;
+        }
+        if (!losses && a->percent == 10 && a->stun && a->x < a->floors[0].left)
+            edge_hit = 1;
+        if (b->stun && b->y > 0.9f && b->x > 16) launched = 1;
+        if (launched && !b->stun && b->gait == Wait) recovered = 1;
+        if (tick == 49 && (!recovered || b->percent != 5)) break;
+        if (tick == 149 && (hits != 2 || a->percent != 5 || b->percent != 10)) break;
+        if (tick == 175 && (b->percent != 10 || a->facing != -1)) break;
+        if (stocks != a->stocks) {
+            if (a->stocks + 1 != stocks || !a->respawn || !edge_hit) break;
+            ++losses;
+        }
+        if (returning) {
+            if (a->percent || !a->protection || a->y != match.arena.rebirth[0].y) break;
+            ++returns;
+        }
+        if (tick == 0 || tick == 11 || tick == 49 || tick == 61 || tick == 111 ||
+            tick == 160 || (returning && returns == 1) || match.winner) {
+            if (capture_pose(stage, count, Versus, tick, 0)) return 1;
+        }
+        if (match.winner) {
+            if (losses != 3 || returns != 2 || match.winner != 2 || hits != 2) break;
+            if (update_match(p1, p2, 1) || match.winner || a->stocks != 3 ||
+                b->stocks != 3 || a->percent || b->percent) break;
+            return capture_pose(stage, count, Versus, tick + 1, 0);
+        }
+    }
+    char line[144];
+    snprintf(line, sizeof(line), "NATIVE FAIL match hits=%u damage=%u,%u KO=%u return=%u launch=%d recovery=%d x=%d,%d gait=%d,%d edge=%d",
+             hits, a->percent, b->percent, losses, returns, launched, recovered,
+             (int)(a->x*100), (int)(b->x*100), a->gait, b->gait, edge_hit);
+    report(line);
+    return 1;
+}
+
 int main(void)
 {
     if (report("NATIVE START")) return 1;
@@ -242,7 +337,7 @@ int main(void)
     if (mode) {
         int value = fgetc(mode);
         if (value == EOF && feof(mode)) value = Textured;
-        if (fclose(mode) || value < Textured || value > GigaWalk) {
+        if (fclose(mode) || value < Textured || value > Versus) {
             report("NATIVE FAIL mode");
             return 1;
         }
@@ -263,7 +358,7 @@ int main(void)
         report("NATIVE FAIL duration");
         return 1;
     }
-    if (!vita2d_init_advanced(1024 * 1024)) {
+    if (!vita2d_init_advanced((textured == Versus ? 2 : 1) * 1024 * 1024)) {
         report("NATIVE FAIL init");
         return 1;
     }
@@ -279,7 +374,7 @@ int main(void)
     int replay = 0;
     const struct Input* sequence = inputs;
     unsigned steps = ARRAY_SIZE(inputs);
-    if (textured == GigaWalk) {
+    if (textured >= GigaWalk) {
         FILE* file = fopen("ux0:data/MLNAT0001.replay", "rb");
         if (file) {
             int value = fgetc(file);
@@ -299,20 +394,41 @@ int main(void)
         }
     }
     if (seconds) {
-        if (textured == GigaWalk && !replay && sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG) < 0) {
+        if (textured >= GigaWalk && !replay && sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG) < 0) {
             report("NATIVE FAIL controller mode");
             return 1;
         }
         uint64_t deadline = sceKernelGetProcessTimeWide() + seconds * 1000000ULL;
+        uint64_t warm = 0, slowest = 0, previous = 0, updates = 0;
+        unsigned over20 = 0;
         for (unsigned tick = 0; !result; ++tick) {
             uint64_t now = sceKernelGetProcessTimeWide();
+            if (match.active && tick >= 120) {
+                if (!warm) warm = now;
+                else {
+                    uint64_t dt = now - previous;
+                    if (dt > slowest) slowest = dt;
+                    if (dt > 20000) ++over20;
+                }
+                previous = now;
+            }
             if (now >= deadline && tick >= 6) {
+                if (warm && tick > 120) {
+                    char line[192];
+                    snprintf(line, sizeof(line), "MATCH frames=%u us=%u max_us=%u over20=%u update_us=%u draw_us=%u wait_us=%u damage=%u,%u",
+                             tick-120, (unsigned)(now-warm), (unsigned)slowest, over20,
+                             (unsigned)updates, (unsigned)(draw_us-updates), (unsigned)wait_us,
+                             match.players[0].percent, match.players[1].percent);
+                    if (report(line)) return 1;
+                }
                 result = capture_pose(stage, count, textured, tick, now);
                 break;
             }
-            if (textured == GigaWalk) {
+            if (textured >= GigaWalk) {
                 SceCtrlData pad = { .ly = 128 };
-                if (replay) {
+                if (replay && match.active) {
+                    pad.lx = pad.rx = pad.ry = 128;
+                } else if (replay) {
                     unsigned i = 1;
                     unsigned step = sequence == strikes ? tick % 31 : tick;
                     while (i + 1 < steps && step >= sequence[i].until) ++i;
@@ -322,17 +438,20 @@ int main(void)
                     report("NATIVE FAIL controller read");
                     return 1;
                 }
-                if (update_fighter(&pad)) return 1;
+                if (update_fighter(&pad, tick, replay)) return 1;
+                if (warm) updates += sceKernelGetProcessTimeWide() - now;
             }
             result = draw_fixture(stage, count, textured, tick, Present, now);
         }
+    } else if (match.active) {
+        result = match_replay(stage, count);
     } else if (textured == GigaWalk) {
         // Replay controller samples through the live update, rendering checkpoints only.
         unsigned tick = 0;
         for (unsigned i = 0; i < steps && !result; ++i) {
             SceCtrlData pad = { .buttons = sequence[i].buttons, .lx = sequence[i].lx, .ly = 128 };
             for (; tick < sequence[i].until; ++tick) {
-                if (update_fighter(&pad)) return 1;
+                if (update_fighter(&pad, tick, 0)) return 1;
                 if (sequence == strikes && check_strike(tick)) return 1;
             }
             result = capture_pose(stage, count, textured, tick, 0);
@@ -353,7 +472,8 @@ int main(void)
     // The queue is drained. Let process exit reclaim this one-shot context;
     // vita2d_fini hangs on stock Vita3K 4221 after framebuffer readback.
     if (!result)
-        result = report(sequence == strikes ? "NATIVE PASS jab" :
+        result = report(match.active ? "NATIVE PASS match" :
+                        sequence == strikes ? "NATIVE PASS jab" :
                         textured == GigaWalk ? "NATIVE PASS giga-walk" :
                         textured == GigaIdle ? "NATIVE PASS giga-idle" :
                         textured == GigaBowser ? "NATIVE PASS giga-bowser" :

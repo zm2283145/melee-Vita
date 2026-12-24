@@ -3,13 +3,16 @@
 For installation, controls, runtime requirements, and experimental status, see
 the [main Vita README](../../README.md).
 
-## Native geometry probe (separate target)
+## Native match and rendering probes (separate target)
 
 From the repository root, with VitaSDK (Vita2D and mbedTLS), Git, Python
 and a local decomp checkout:
 
 ```powershell
 .\platforms\vita\build-native.ps1 -Decomp D:\Claude\melee
+python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --match --interactive 180
+python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --match --interactive 30 --replay
+python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --match
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --timeout 30
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --timeout 30
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --textured --timeout 30
@@ -22,6 +25,43 @@ python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --giga-walk --interactive 60
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --giga-walk --interactive 32 --replay
 ```
+
+### Playing a stock match
+
+`--match --interactive 180` starts two Giga Bowsers on Battlefield with
+three stocks each. P1 (red) uses the D-pad or left stick, Cross to jump
+or double jump, Down to fast-fall and Square to jab. P2 (blue) approaches
+and attacks automatically. Select toggles P2 between this simple CPU and
+the same controller's right stick, Triangle (jump) and Circle (jab).
+The HUD shows damage and remaining stocks (`S`). The white bar under a
+player marks respawn protection. Press Start after the result to restart
+within the remaining run time.
+
+The match uses the movement code below for both players. Each fighter has
+15 posed hurt capsules from `PlGk.dat`. Both attacks are checked before
+either hit resolves. `build-native.ps1` extracts `ftColl_80079AB0` and its
+damage-count helper from the pinned `ftcoll.c`. The native adapter passes
+the jab's launch parameters, victim weight, `PlCo.dat` constants and unit
+attack, defense and match ratios. This jab has **fixed knockback**: percent
+accumulates but does not increase its launch strength. Battlefield map
+points 0x97/0x98 set the blast limits; points 4/5 set rebirth positions.
+
+This is a native match loop, not the original versus scene or HSD object
+scheduler. Starting positions, CPU, HUD, camera, grounded landing response,
+60-tick respawn delay and 60-tick protection are interim rules. All hits
+use `DamageN1`; the loop lacks other moves, hitlag, directional influence,
+shielding, ledge grabs, full collision boxes and retail KO transitions.
+Simultaneous final losses draw. The VPK contains no game data.
+
+`--match` alone drives both players through hits in both directions, a
+miss, a jab over the edge, two missed jumps, two rebirths and a restart.
+The host checks displayed damage and stocks. `--match --interactive 30
+--replay` runs two CPUs instead and reports guest elapsed microseconds,
+maximum interval, intervals over 20 ms and update/draw/wait totals after
+120 warm-up frames. Wait includes the rendering fence and buffer swap,
+not just GPU execution.
+
+### Probe timing and data
 
 Add `--interactive [SECONDS]` to any probe to display the in-game FPS/MS
 panel for 1-255 seconds (default 30). Direct launches also default to 30
@@ -133,7 +173,7 @@ the 25-frame `Attack11` pose clip. `PlGk.dat` submotion 46 supplies three
 5-damage hitboxes on joints 38, 34 and 30. They sweep between posed joint
 positions on frames 7-10 (press = frame 0), clear on 11 and share a single
 hit per target per swing. Walking or jumping can interrupt on frame 21.
-There is no live opponent, combo, hit reaction, knockback or damage HUD yet.
+This single-fighter mode has no opponent. Use `--match` for combat.
 
 Replace `--giga-walk` with `--jab` for 23 rendered checkpoints and four
 invisible, replay-only sphere targets over two right jabs and a left jab.

@@ -258,6 +258,41 @@ def check_jab(data):
     return None
 
 
+def check_match(data):
+    paths = sorted(data.glob("MLNAT0001-*.rgba"), key=lambda p: int(p.stem.split("-")[1]))
+    if len(paths) != 9:
+        return "missing match checkpoints"
+    # Read the guest HUD's actual digit pixels, independent of the match-state checks.
+    digits = {(14, 17, 19, 21, 25, 17, 14): 0, (4, 12, 4, 4, 4, 4, 14): 1,
+              (14, 17, 1, 2, 4, 8, 31): 2, (30, 1, 1, 14, 1, 1, 30): 3,
+              (31, 16, 16, 30, 1, 1, 30): 5, (0,) * 7: 0}
+    expected = [(0, 0, 3), (0, 5, 3), (0, 5, 3), (0, 10, 3), (5, 10, 3),
+                (5, 10, 3), (0, 10, 2), (0, 10, 0), (0, 0, 3)]
+    for path, (p1, p2, lives) in zip(paths, expected):
+        frame = path.read_bytes()
+        if len(frame) != 960 * 544 * 4:
+            return f"bad match capture: {path.name}"
+        for x, ink, damage, stocks in ((112, bytes((255, 128, 100)), p1, lives),
+                                       (672, bytes((90, 200, 255)), p2, 3)):
+            def digit(col):
+                rows = []
+                for y in range(496, 510, 2):
+                    base = 4 * (y * 960 + x + col * 12)
+                    rows.append(sum(16 >> n for n in range(5)
+                                    if frame[base+8*n:base+8*n+3] == ink))
+                return digits.get(tuple(rows), -100)
+            if 10 * digit(4) + digit(5) != damage or digit(11) != stocks:
+                return f"wrong damage or stocks: {path.name} at x={x}"
+        if path == paths[0] or path == paths[-1]:
+            for x in (416, 544):
+                shell = sum(frame[i] < 15 and frame[i+1] > 80 and 40 < frame[i+2] < 135
+                            for y in range(190, 300)
+                            for i in range(4*(960*y+x-60), 4*(960*y+x+60), 4))
+                if shell < 100:
+                    return f"missing fighter near {x}: {path.name}"
+    return None
+
+
 def check_overlay(path):
     if not path.is_file() or path.stat().st_size != 960 * 544 * 4:
         return "missing or malformed interactive capture"
@@ -289,6 +324,8 @@ def run(args, root):
         (data / "MLNAT0001.replay").touch()
     if args.iso:
         (data / "GrNBa.dat").write_bytes(read_archive(args.iso, "GrNBa.dat", 452171))
+    if args.match:
+        (data / "PlCo.dat").write_bytes(read_archive(args.iso, "PlCo.dat", 149101))
     if args.giga_bowser or args.giga_idle or args.giga_walk:
         for filename, size in (("PlGk.dat", 197037), ("PlGkNr.dat", 515320)):
             (data / filename).write_bytes(read_archive(args.iso, filename, size))
@@ -300,6 +337,8 @@ def run(args, root):
             raise ValueError("unexpected Giga Bowser Wait1 length")
         (data / "PlGkWait1.dat").write_bytes(animations[:size])
         if args.giga_walk:
+            if args.match:
+                (data / "PlGkDamageN1.dat").write_bytes(animations[958336:958336 + 5563])
             for clip, offset, size in (
                 ("WalkSlow", 31392, 7443), ("WalkMiddle", 38848, 6925),
                 ("WalkFast", 45792, 6759), ("JumpB", 118208, 5536),
@@ -310,7 +349,7 @@ def run(args, root):
                 ("Attack11", 278240, 8567),
             ):
                 (data / f"PlGk{clip}.dat").write_bytes(animations[offset:offset + size])
-    mode = (7 if args.giga_walk else 6 if args.giga_idle else 5 if args.giga_bowser else
+    mode = (8 if args.match else 7 if args.giga_walk else 6 if args.giga_idle else 5 if args.giga_bowser else
             4 if args.animated else 3 if args.background else
             2 if args.reflections else int(args.textured))
     if mode:
@@ -339,7 +378,7 @@ def run(args, root):
     ]
     marker = data / "MLNAT0001.txt"
     target = ("Battlefield" if args.iso else "pixels", "textured", "reflections",
-              "background", "animated", "giga-bowser", "giga-idle", "giga-walk")[mode]
+              "background", "animated", "giga-bowser", "giga-idle", "giga-walk", "match")[mode]
     if args.jab:
         target = "jab"
     deadline = time.monotonic() + args.timeout
@@ -352,9 +391,13 @@ def run(args, root):
                     reason = "guest"
                     break
                 if status is not None:
+                    if args.match and args.interactive and len(lines) == 3 and lines[1].startswith("MATCH "):
+                        print(lines.pop(1))
                     if status == 0 and lines == ["NATIVE START", f"NATIVE PASS {target}"]:
                         if args.interactive:
                             reason = check_overlay(data / "MLNAT0001.rgba")
+                        elif args.match:
+                            reason = check_match(data)
                         elif args.jab:
                             reason = check_jab(data)
                         elif args.giga_walk:
@@ -365,6 +408,7 @@ def run(args, root):
                             reason = check_frame(data / "MLNAT0001.rgba", bool(args.iso), mode)
                         if reason is None:
                             detail = ("interactive FPS/MS overlay" if args.interactive else
+                                      "combat, three KOs, two rebirths, winner and restart" if args.match else
                                       "23 jab checkpoints, 3 swings, 4 targets" if args.jab else
                                       "77 movement checkpoints" if args.giga_walk else
                                       "6 frames, ticks 0-200" if args.giga_idle else
@@ -402,17 +446,18 @@ if __name__ == "__main__":
     modes.add_argument("--giga-idle", action="store_true", help="play Giga Bowser's Wait1 clip")
     modes.add_argument("--giga-walk", action="store_true", help="control Giga Bowser or test walking and jumping")
     modes.add_argument("--jab", action="store_true", help="replay Giga Bowser's grounded jab")
+    modes.add_argument("--match", action="store_true", help="play a two-fighter stock match")
     parser.add_argument("--replay", action="store_true", help="show movement test inputs with the timing panel")
     parser.add_argument("--interactive", type=int, nargs="?", const=30, metavar="SECONDS",
                         help="show guest FPS and frame time for 1-255 seconds (default 30)")
     parser.add_argument("--timeout", type=int)
     args = parser.parse_args()
-    args.giga_walk |= args.jab
+    args.giga_walk |= args.jab or args.match
     if args.interactive is not None and not 1 <= args.interactive <= 255:
         parser.error("--interactive requires 1-255 seconds")
     args.interactive = args.interactive or 0
     if args.replay and not (args.giga_walk and args.interactive):
-        parser.error("--replay requires --giga-walk and --interactive")
+        parser.error("--replay requires --giga-walk, --jab or --match with --interactive")
     if args.timeout is None:
         args.timeout = args.interactive + 20 if args.interactive else (
             180 if args.animated or args.giga_idle or args.giga_walk else 20)

@@ -31,6 +31,15 @@ int load_jab(struct Jab* jab, const unsigned char* ft, unsigned joints, unsigned
             struct JabBox* box = &jab->boxes[count++];
             box->bone = (value >> 11) & 255;
             box->damage = value & 1023;
+            unsigned launch = word(cmd + 12);
+            unsigned angle = launch >> 23, growth = (launch >> 14) & 511;
+            unsigned fixed = (launch >> 5) & 511, base = word(cmd + 16) >> 23;
+            if (count > 1 && (angle != jab->angle || growth != jab->growth ||
+                fixed != jab->fixed || base != jab->base)) return -50;
+            jab->angle = angle;
+            jab->growth = growth;
+            jab->fixed = fixed;
+            jab->base = base;
             box->radius = (word(cmd + 4) >> 16) * 0.003906f;
             box->offset.x = (int16_t) word(cmd + 4) * 0.003906f;
             box->offset.y = (int16_t) (word(cmd + 8) >> 16) * 0.003906f;
@@ -58,16 +67,30 @@ static float dot(Vec a, Vec b)
 
 unsigned jab_damage(struct Jab* jab, unsigned target, Vec center, float radius)
 {
+    return jab_contact(jab, target, center, center, radius);
+}
+
+static float clamp_unit(float value)
+{
+    return fminf(1, fmaxf(0, value));
+}
+
+unsigned jab_contact(struct Jab* jab, unsigned target, Vec center, Vec end, float radius)
+{
     if (!jab->active || target >= 32 || (jab->victims & (1u << target))) return 0;
     for (unsigned i = 0; i < ARRAY_SIZE(jab->boxes); ++i) {
         const struct JabBox* box = &jab->boxes[i];
         Vec p = box->previous, q = box->center;
         Vec d = { q.x - p.x, q.y - p.y, q.z - p.z };
         Vec v = { center.x - p.x, center.y - p.y, center.z - p.z };
-        // Closest point on the swept hitbox; the first active frame is a sphere.
-        float length2 = dot(d, d);
-        float t = length2 ? fminf(1, fmaxf(0, dot(v, d) / length2)) : 0;
-        Vec gap = { v.x - t*d.x, v.y - t*d.y, v.z - t*d.z };
+        // Closest points on the swept hit and posed hurt segments. Either can be a sphere.
+        Vec e = { end.x - center.x, end.y - center.y, end.z - center.z };
+        float a = dot(d,d), b = dot(d,e), c = dot(e,e), dv = dot(d,v), ev = dot(e,v);
+        float det = a*c - b*b;
+        float t = det > 0 ? clamp_unit((c*dv - b*ev) / det) : 0;
+        float s = c ? clamp_unit((b*t - ev) / c) : 0;
+        t = a ? clamp_unit((dv + b*s) / a) : 0;
+        Vec gap = { v.x + s*e.x - t*d.x, v.y + s*e.y - t*d.y, v.z + s*e.z - t*d.z };
         float reach = radius + box->radius;
         if (dot(gap, gap) <= reach * reach) {
             jab->victims |= 1u << target;

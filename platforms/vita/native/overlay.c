@@ -1,6 +1,7 @@
 #include <vita2d.h>
 #include <stdio.h>
 #include <string.h>
+#include "match.h"
 
 // Five-bit rows keep the probe independent of installed firmware fonts.
 static const unsigned char glyphs[][7] = {
@@ -9,7 +10,9 @@ static const unsigned char glyphs[][7] = {
     {14,16,16,30,17,17,14}, {31,1,2,4,8,8,8}, {14,17,17,14,17,17,14},
     {14,17,17,15,1,1,14}, {0,0,0,0,0,6,6}, {31,16,16,30,16,16,16},
     {30,17,17,30,16,16,16}, {15,16,16,14,1,1,30}, {17,27,21,21,17,17,17},
-    {0,0,0,14,0,0,0}
+    {0,0,0,14,0,0,0}, {25,26,2,4,8,11,19}, {17,17,17,21,21,21,10},
+    {14,4,4,4,4,4,14}, {17,25,25,21,19,19,17}, {31,4,4,4,4,4,4},
+    {14,17,17,31,17,17,17}, {30,17,17,30,20,18,17}, {30,17,17,17,17,17,30}
 };
 
 static void quad(vita2d_color_vertex** next, int x, int y, int w, int h, unsigned color)
@@ -24,17 +27,47 @@ static void quad(vita2d_color_vertex** next, int x, int y, int w, int h, unsigne
     *next += 6;
 }
 
-static void text(vita2d_color_vertex** next, int x, const char* value, unsigned color)
+static void text(vita2d_color_vertex** next, int x, int top, const char* value, unsigned color)
 {
-    static const char alphabet[] = "0123456789.FPSM-";
+    static const char alphabet[] = "0123456789.FPSM-%WINTARD";
     for (; *value; ++value, x += 12) {
         if (*value == ' ') continue;
         const unsigned char* rows = glyphs[strchr(alphabet, *value) - alphabet];
         for (int y = 0; y < 7; ++y)
             for (int col = 0; col < 5; ++col)
                 if (rows[y] & (16 >> col))
-                    quad(next, x + col * 2, 22 + y * 2, 2, 2, color);
+                    quad(next, x + col * 2, top + y * 2, 2, 2, color);
     }
+}
+
+int draw_match_hud(void)
+{
+    vita2d_color_vertex* v = vita2d_pool_memalign(6 * (7 + 44 * 35) * sizeof(*v), 16);
+    if (!v) return -1;
+    vita2d_color_vertex* next = v;
+    unsigned panel = RGBA8(5, 11, 20, 255);
+    for (unsigned i = 0; i < 2; ++i) {
+        const struct Player* p = &match.players[i];
+        unsigned ink = i ? RGBA8(90,200,255,255) : RGBA8(255,128,100,255);
+        int x = i ? 660 : 100;
+        char label[20];
+        snprintf(label, sizeof(label), "P%u %3u%%  S %u", i+1, p->percent, p->stocks);
+        quad(&next, x, 486, 176, 34, panel);
+        text(&next, x+12, 496, label, ink);
+        if (!p->respawn && p->stocks) {
+            int left = (int)(480 + 4*p->x);
+            int top = (int)(308 - 4*p->y + fighter_camera_offset()) + 12;
+            quad(&next, left-12, top, 24, 4, ink);
+            if (p->protection) quad(&next, left-12, top+5, 24, 2, RGBA8(255,255,255,255));
+        }
+    }
+    if (match.winner) {
+        quad(&next, 358, 88, 244, 34, panel);
+        text(&next, 378, 98, match.winner == 1 ? "P1 WINS - START" :
+             match.winner == 2 ? "P2 WINS - START" : "DRAW - START", RGBA8(255,255,255,255));
+    }
+    vita2d_draw_array(SCE_GXM_PRIMITIVE_TRIANGLES, v, next - v);
+    return 0;
 }
 
 int draw_overlay(uint64_t now)
@@ -66,10 +99,10 @@ int draw_overlay(uint64_t now)
     unsigned white = RGBA8(245, 248, 255, 255);
     quad(&next, 24, 12, 266, 34, RGBA8(5, 11, 20, 255));
     quad(&next, 24, 12, 3, 34, accent);
-    text(&next, 36, "FPS", accent);
-    text(&next, 70, fps, white);
-    text(&next, 166, "MS", accent);
-    text(&next, 194, ms, white);
+    text(&next, 36, 22, "FPS", accent);
+    text(&next, 70, 22, fps, white);
+    text(&next, 166, 22, "MS", accent);
+    text(&next, 194, 22, ms, white);
     vita2d_draw_array(SCE_GXM_PRIMITIVE_TRIANGLES, vertices, next - vertices);
     return 0;
 }

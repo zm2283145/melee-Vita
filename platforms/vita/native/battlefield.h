@@ -2,7 +2,7 @@
 
 #include <vita2d.h>
 
-enum StageMode { Geometry, Textured, Reflections, Background, Animated, GigaBowser, GigaIdle, GigaWalk };
+enum StageMode { Geometry, Textured, Reflections, Background, Animated, GigaBowser, GigaIdle, GigaWalk, Versus };
 
 struct Floor { float left, right, y; };
 enum { FloorCount = 4 };

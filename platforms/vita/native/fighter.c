@@ -1,6 +1,6 @@
 #include "model.h"
 #include "battlefield.h"
-#include "jab.h"
+#include "match.h"
 #include "../gx_decoder.h"
 #include "../figatree.h"
 
@@ -11,9 +11,8 @@ static unsigned char fighter[197037], costume[515320];
 static unsigned char animation[10984], slow[7443], middle[6925], fast[6759];
 static unsigned char squat[6176], jump_f[6236], jump_b[5536], fall[4383], landing[7274];
 static unsigned char aerial_f[9786], aerial_b[9982], fall_aerial[4429], attack11[8567];
-static struct Jab jab;
-enum Motion { Wait, Slow, Middle, Fast, Squat, JumpF, JumpB, Fall, Landing,
-              JumpAerialF, JumpAerialB, FallAerial, Attack11 };
+static unsigned char damage_n1[5563];
+static const unsigned char* hurtboxes;
 static struct {
     unsigned char* data;
     unsigned char* tree;
@@ -23,21 +22,8 @@ static struct {
     {squat, NULL, 165}, {jump_f, NULL, 165}, {jump_b, NULL, 165},
     {fall, NULL, 158}, {landing, NULL, 165},
     {aerial_f, NULL, 165}, {aerial_b, NULL, 165}, {fall_aerial, NULL, 158},
-    {attack11, NULL, 151}
+    {attack11, NULL, 151}, {damage_n1, NULL, 147}
 };
-static struct {
-    struct Floor floors[FloorCount];
-    unsigned ground;
-    Mtx camera;
-    float x, speed, frame, accel_mul, accel_base, max_speed, friction, rates[3];
-    float y, vy;
-    const unsigned char* attrs;
-    int held, short_hop, attack_held;
-    unsigned jumps_used, down_ticks;
-    int fast_fall;
-    enum Motion gait;
-    int facing;
-} walk;
 static struct melee_vita_joint_pose poses[JointCount + 1];
 static Mtx44 view;
 static Mtx identity = { {1,0,0,0}, {0,1,0,0}, {0,0,1,0} };
@@ -184,7 +170,7 @@ static int append_polygon(const unsigned char* p, unsigned bone,
     return 0;
 }
 
-static int skin_mesh(void)
+static int skin_mesh(int facing)
 {
     for (unsigned p = 0; p < polygon_count; ++p) {
         Mtx44 palette[10] = { 0 };
@@ -211,7 +197,6 @@ static int skin_mesh(void)
                 C_MTXMultVec(normal_matrix, &local, &world);
                 float st[2];
                 // Apply the same face-right rotation as the fighter camera.
-                int facing = walk.facing ? walk.facing : 1;
                 project_reflection(facing * world.z, world.y, -facing * world.x, st);
                 vertices[i].u = st[0];
                 vertices[i].v = st[1];
@@ -237,11 +222,12 @@ static int sample_joints(unsigned gait, float frame)
 static int sample_pose(unsigned gait, float frame)
 {
     int result = sample_joints(gait, frame);
-    return result ? result : skin_mesh();
+    return result ? result : skin_mesh(1);
 }
 
 static int load_walk(const unsigned char* attrs, Mtx camera, const struct Floor* floor)
 {
+    struct Player* walk = &match.players[0];
     static const unsigned char hashes[][32] = {
         {0x37,0xc3,0xbe,0xbf,0xd4,0xec,0x36,0xa3,0x25,0xf4,0xf6,0xa9,0x7b,0x0e,0xb2,0x28,
          0x96,0x43,0xcb,0x63,0x35,0xb0,0x1b,0x56,0x35,0x47,0xd9,0x35,0x8d,0xe5,0x0a,0x61},
@@ -266,18 +252,21 @@ static int load_walk(const unsigned char* attrs, Mtx camera, const struct Floor*
         {0x7a,0x55,0x42,0xc7,0xfe,0x99,0x5c,0x3f,0x39,0xeb,0x68,0xf0,0xa3,0xe9,0xe4,0xff,
          0x82,0xfd,0x6d,0x3c,0x68,0xea,0x9f,0xc2,0xa7,0xa4,0x3d,0x3c,0x70,0x98,0xde,0x66},
         {0xf0,0x5a,0x5f,0xd4,0x62,0x50,0x06,0x2a,0x77,0xfe,0xd1,0x3d,0x2e,0x16,0x3c,0x74,
-         0xb6,0x9e,0x53,0xdc,0xbd,0xe6,0x6c,0x4d,0x32,0xf2,0x1f,0x30,0xbf,0x2b,0xcc,0x2f}
+         0xb6,0x9e,0x53,0xdc,0xbd,0xe6,0x6c,0x4d,0x32,0xf2,0x1f,0x30,0xbf,0x2b,0xcc,0x2f},
+        {0xbc,0x1e,0x25,0x99,0x05,0x76,0x09,0x5b,0x75,0xa8,0xe1,0x3d,0xf0,0xd3,0x8a,0xbd,
+         0x30,0xb8,0xb9,0x6f,0x1f,0xd7,0x39,0x81,0x36,0x96,0xff,0x18,0x3c,0x3e,0xbd,0xb3}
     };
     static const char* names[] = { "WalkSlow", "WalkMiddle", "WalkFast", "Squat",
                                    "JumpF", "JumpB", "Fall", "Landing",
-                                   "JumpAerialF", "JumpAerialB", "FallAerial", "Attack11" };
+                                   "JumpAerialF", "JumpAerialB", "FallAerial", "Attack11", "DamageN1" };
     static const unsigned sizes[] = { sizeof(slow), sizeof(middle), sizeof(fast), sizeof(squat),
                                       sizeof(jump_f), sizeof(jump_b), sizeof(fall), sizeof(landing),
                                       sizeof(aerial_f), sizeof(aerial_b), sizeof(fall_aerial),
-                                      sizeof(attack11) };
+                                      sizeof(attack11), sizeof(damage_n1) };
     _Static_assert(ARRAY_SIZE(names) == ARRAY_SIZE(sizes) && ARRAY_SIZE(names) == ARRAY_SIZE(hashes)
                    && ARRAY_SIZE(names) + 1 == ARRAY_SIZE(clips), "movement clip table mismatch");
     for (unsigned i = 0; i < ARRAY_SIZE(names); ++i) {
+        if (i + 1 == DamageN1 && !match.active) continue;
         char path[64], symbol[64];
         snprintf(path, sizeof(path), "ux0:data/PlGk%s.dat", names[i]);
         snprintf(symbol, sizeof(symbol), "PlyGkoopa5K_Share_ACTION_%s_figatree", names[i]);
@@ -285,195 +274,231 @@ static int load_walk(const unsigned char* attrs, Mtx camera, const struct Floor*
                                   &clips[i+1].tree);
         if (result <= 0) return result ? result : -49;
     }
-    for (unsigned i = 0; i < 3; ++i) walk.rates[i] = scalar(attrs + 12 + i * 4);
-    walk.attrs = attrs;
-    walk.accel_mul = scalar(attrs);
-    walk.accel_base = scalar(attrs + 4);
-    walk.max_speed = scalar(attrs + 8);
-    walk.friction = scalar(attrs + 24);
-    memcpy(walk.floors, floor, sizeof(walk.floors));
-    walk.y = floor->y;
-    walk.facing = 1;
-    C_MTXCopy(camera, walk.camera);
+    for (unsigned i = 0; i < 3; ++i) walk->rates[i] = scalar(attrs + 12 + i * 4);
+    walk->attrs = attrs;
+    walk->accel_mul = scalar(attrs);
+    walk->accel_base = scalar(attrs + 4);
+    walk->max_speed = scalar(attrs + 8);
+    walk->friction = scalar(attrs + 24);
+    memcpy(walk->floors, floor, sizeof(walk->floors));
+    walk->y = floor->y;
+    walk->facing = 1;
+    C_MTXCopy(camera, walk->camera);
     return 0;
 }
 
-static void move_ground(float stick)
+static void move_ground(struct Player* walk, float stick)
 {
     // ftWalkCommon_800E0060 and ftCommon_CalcGroundAccel_DashRun,
     // normal ground. Common thresholds are PlCo.dat +0x24 through +0x30.
-    float speed = walk.speed;
+    float speed = walk->speed;
     if (fabsf(stick) >= 0.18f) {
-        walk.facing = stick > 0 ? 1 : -1;
-        float target = fabsf(stick) * walk.max_speed;
-        float forward = speed * walk.facing;
-        float accel = fabsf(stick) * walk.accel_mul + walk.accel_base;
+        walk->facing = stick > 0 ? 1 : -1;
+        float target = fabsf(stick) * walk->max_speed;
+        float forward = speed * walk->facing;
+        float accel = fabsf(stick) * walk->accel_mul + walk->accel_base;
         if (forward > 0 && forward < target)
             accel *= (1 - forward / target) * 0.5f;
         forward = forward + accel > target && forward >= 0 ?
-                  fmaxf(target, forward - walk.friction) : forward + accel;
-        speed = forward * walk.facing;
+                  fmaxf(target, forward - walk->friction) : forward + accel;
+        speed = forward * walk->facing;
     } else {
-        speed = copysignf(fmaxf(0, fabsf(speed) - walk.friction), speed);
+        speed = copysignf(fmaxf(0, fabsf(speed) - walk->friction), speed);
     }
-    walk.x += speed;
-    const struct Floor* floor = &walk.floors[walk.ground];
-    if (walk.x <= floor->left || walk.x >= floor->right) {
-        if (walk.ground) {
-            walk.gait = Fall;
-            walk.jumps_used = 1;
-            walk.frame = 0;
-            walk.speed = speed;
+    walk->x += speed;
+    const struct Floor* floor = &walk->floors[walk->ground];
+    if (walk->x <= floor->left || walk->x >= floor->right) {
+        if (walk->ground) {
+            walk->gait = Fall;
+            walk->jumps_used = 1;
+            walk->frame = 0;
+            walk->speed = speed;
             return;
         }
-        walk.x = fminf(floor->right, fmaxf(floor->left, walk.x));
+        walk->x = fminf(floor->right, fmaxf(floor->left, walk->x));
         speed = 0;
     }
-    walk.speed = speed;
-    if (walk.gait == Attack11) return;
+    walk->speed = speed;
+    if (walk->gait == Attack11) return;
     float velocity = fabsf(speed);
-    unsigned gait = !velocity ? 0 : velocity >= 0.8f * walk.max_speed ? 3 :
-                    velocity >= 0.4f * walk.max_speed ? 2 : 1;
+    unsigned gait = !velocity ? 0 : velocity >= 0.8f * walk->max_speed ? 3 :
+                    velocity >= 0.4f * walk->max_speed ? 2 : 1;
     float length = scalar(clips[gait].tree + 8);
-    if (gait != walk.gait) {
+    if (gait != walk->gait) {
         // Preserve stride phase only between walking clips (ftWalkCommon_800DFEC8).
-        walk.frame = gait && walk.gait ?
-            floorf(length * (walk.frame / scalar(clips[walk.gait].tree + 8))) : 0;
-        walk.gait = gait;
+        walk->frame = gait && walk->gait ?
+            floorf(length * (walk->frame / scalar(clips[walk->gait].tree + 8))) : 0;
+        walk->gait = gait;
     } else {
-        float rate = gait ? fmaxf(0, speed * walk.facing) / walk.rates[gait-1] : 1;
-        walk.frame = fmodf(walk.frame + rate, length);
+        float rate = gait ? fmaxf(0, speed * walk->facing) / walk->rates[gait-1] : 1;
+        walk->frame = fmodf(walk->frame + rate, length);
     }
 }
 
-static void move_air(float stick, int pressed, float down)
+static void move_air(struct Player* walk, float stick, int pressed, float down)
 {
-    const unsigned char* a = walk.attrs;
-    if (walk.gait == Squat) {
+    const unsigned char* a = walk->attrs;
+    if (walk->gait == Squat) {
         // ftCo_800CB110: the first step uses launch velocity without gravity.
         float limit = scalar(a + 0x48);
-        float vx = walk.speed * scalar(a + 0x44) + stick * scalar(a + 0x3c);
-        walk.speed = fmaxf(-limit, fminf(limit, vx));
-        walk.vy = scalar(a + (walk.short_hop ? 0x4c : 0x40));
-        walk.gait = stick * walk.facing <= -0.125f ? JumpB : JumpF;
-        walk.jumps_used = 1;
-        walk.frame = 0;
+        float vx = walk->speed * scalar(a + 0x44) + stick * scalar(a + 0x3c);
+        walk->speed = fmaxf(-limit, fminf(limit, vx));
+        walk->vy = scalar(a + (walk->short_hop ? 0x4c : 0x40));
+        walk->gait = stick * walk->facing <= -0.125f ? JumpB : JumpF;
+        walk->jumps_used = 1;
+        walk->frame = 0;
     } else {
-        if (pressed && walk.jumps_used < word(a + 0x58)) {
+        if (pressed && walk->jumps_used < word(a + 0x58)) {
             // ftCo_JumpAerial_Enter_Basic replaces velocity before this tick's physics.
-            walk.gait = stick * walk.facing <= -0.125f ? JumpAerialB : JumpAerialF;
-            walk.speed = stick * scalar(a + 0x54);
-            walk.vy = scalar(a + 0x40) * scalar(a + 0x50);
-            walk.fast_fall = 0;
-            ++walk.jumps_used;
-            walk.frame = 0;
-        } else if (++walk.frame >= scalar(clips[walk.gait].tree + 8)) {
-            walk.gait = walk.gait >= JumpAerialF ? FallAerial : Fall;
-            walk.frame = 0;
+            walk->gait = stick * walk->facing <= -0.125f ? JumpAerialB : JumpAerialF;
+            walk->speed = stick * scalar(a + 0x54);
+            walk->vy = scalar(a + 0x40) * scalar(a + 0x50);
+            walk->fast_fall = 0;
+            ++walk->jumps_used;
+            walk->frame = 0;
+        } else if (++walk->frame >= scalar(clips[walk->gait].tree + 8)) {
+            walk->gait = walk->gait >= JumpAerialF ? FallAerial : Fall;
+            walk->frame = 0;
         }
         // ftCommon_CheckFallFast checks the incoming velocity, before gravity.
-        if (walk.vy < 0 && down >= 0.6625f && walk.down_ticks <= 4)
-            walk.fast_fall = 1;
-        walk.vy = walk.fast_fall ? -scalar(a + 0x74) :
-                  fmaxf(-scalar(a + 0x60), walk.vy - scalar(a + 0x5c));
+        if (walk->vy < 0 && down >= 0.6625f && walk->down_ticks <= 4)
+            walk->fast_fall = 1;
+        walk->vy = walk->fast_fall ? -scalar(a + 0x74) :
+                  fmaxf(-scalar(a + 0x60), walk->vy - scalar(a + 0x5c));
         float target = stick * scalar(a + 0x6c);
         float accel = fabsf(stick) * scalar(a + 0x64) + scalar(a + 0x68);
-        if (walk.speed * stick >= 0 && fabsf(walk.speed) >= fabsf(target))
+        if (walk->speed * stick >= 0 && fabsf(walk->speed) >= fabsf(target))
             accel = scalar(a + 0x70);
-        walk.speed += fmaxf(-accel, fminf(accel, target - walk.speed));
+        walk->speed += fmaxf(-accel, fminf(accel, target - walk->speed));
     }
-    float old_y = walk.y;
-    walk.x += walk.speed;
-    walk.y += walk.vy;
-    if (walk.vy >= 0) return;
+    fall_step(walk);
+}
+
+void fall_step(struct Player* walk)
+{
+    float old_y = walk->y;
+    walk->x += walk->speed;
+    walk->y += walk->vy;
+    if (walk->vy >= 0) return;
     for (unsigned i = 0; i < FloorCount; ++i) {
-        const struct Floor* floor = &walk.floors[i];
-        if (old_y < floor->y || walk.y > floor->y ||
-            walk.x < floor->left || walk.x > floor->right) continue;
-        walk.ground = i;
-        walk.jumps_used = walk.fast_fall = 0;
-        walk.y = floor->y;
-        walk.vy = walk.speed = walk.frame = 0;
-        walk.gait = Landing;
+        const struct Floor* floor = &walk->floors[i];
+        if (old_y < floor->y || walk->y > floor->y ||
+            walk->x < floor->left || walk->x > floor->right) continue;
+        walk->ground = i;
+        walk->jumps_used = walk->fast_fall = 0;
+        walk->y = floor->y;
+        walk->vy = walk->speed = walk->frame = 0;
+        walk->gait = Landing;
         return;
     }
-    if (walk.y < -60) {
-        walk.ground = 0;
-        walk.jumps_used = walk.fast_fall = 0;
-        walk.y = walk.floors[0].y;
-        walk.x = walk.vy = walk.speed = walk.frame = 0;
-        walk.gait = Wait;
-        walk.facing = 1;
+    if (!match.active && walk->y < -60) {
+        walk->ground = 0;
+        walk->jumps_used = walk->fast_fall = 0;
+        walk->y = walk->floors[0].y;
+        walk->x = walk->vy = walk->speed = walk->frame = 0;
+        walk->gait = Wait;
+        walk->facing = 1;
     }
 }
 
 unsigned fighter_camera_offset(void)
 {
     // Keep the fixed frame for main-floor jumps; follow higher jumps in pixels.
-    return (unsigned) fmaxf(0, (walk.y - 38) * 4);
+    float y = match.players[0].y;
+    if (match.active) y = fminf(78, fmaxf(y, match.players[1].y));
+    return (unsigned) fmaxf(0, (y - 38) * 4);
 }
 
 struct Jab* current_jab(void)
 {
-    return &jab;
+    return &match.players[0].jab;
 }
 
 int move_giga_bowser(float stick, int jump, float down, int attack)
 {
-    int strike = attack && !walk.attack_held;
-    walk.attack_held = attack;
-    int pressed = jump && !walk.held;
-    walk.held = jump;
+    return step_player(&match.players[0], stick, jump, down, attack);
+}
+
+static void model_matrix(const struct Player* p, Mtx44 model)
+{
+    Mtx transform = { {0,0,p->facing,p->x}, {0,1,0,p->y}, {-p->facing,0,0,0} };
+    C_MTXCopy(transform, model);
+}
+
+int step_player(struct Player* walk, float stick, int jump, float down, int attack)
+{
+    int strike = attack && !walk->attack_held;
+    walk->attack_held = attack;
+    int pressed = jump && !walk->held;
+    walk->held = jump;
     // Rev 2 PlCo +0x0c, +0x88, +0x8c: count from the deadzone crossing,
     // not the later frame on which the stick reaches the fast-fall threshold.
-    if (down < 0.25f) walk.down_ticks = 0;
-    else if (walk.down_ticks < 5) ++walk.down_ticks;
+    if (down < 0.25f) walk->down_ticks = 0;
+    else if (walk->down_ticks < 5) ++walk->down_ticks;
     if (fabsf(stick) < 0.18f) stick = 0;
-    if (walk.gait == Landing && ++walk.frame >= scalar(walk.attrs + 0xe4)) {
-        walk.gait = Wait;
-        walk.frame = 0;
+    if (walk->gait == Landing && ++walk->frame >= scalar(walk->attrs + 0xe4)) {
+        walk->gait = Wait;
+        walk->frame = 0;
     }
-    if (walk.gait == Attack11) {
-        ++walk.frame;
-        if (walk.frame >= scalar(clips[Attack11].tree + 8) ||
-            (walk.frame >= jab.interrupt && (pressed || stick || strike))) {
-            walk.gait = Wait;
-            walk.frame = 0;
+    if (walk->gait == Attack11) {
+        ++walk->frame;
+        if (walk->frame >= scalar(clips[Attack11].tree + 8) ||
+            (walk->frame >= walk->jab.interrupt && (pressed || stick || strike))) {
+            walk->gait = Wait;
+            walk->frame = 0;
         }
     }
-    if (walk.gait <= Fast && strike) {
-        walk.gait = Attack11;
-        walk.frame = 0;
-        jab.victims = 0;
+    if (walk->gait <= Fast && strike) {
+        walk->gait = Attack11;
+        walk->frame = 0;
+        walk->jab.victims = 0;
     }
-    if (walk.gait == Attack11) {
-        move_ground(0);
-    } else if (walk.gait <= Fast && pressed) {
-        walk.gait = Squat;
-        walk.frame = 0;
-        walk.short_hop = 0;
-    } else if (walk.gait == Squat) {
-        if (++walk.frame >= scalar(walk.attrs + 0x38)) move_air(stick, 0, down);
-        else if (!jump) walk.short_hop = 1;
-    } else if (walk.jumps_used) {
-        move_air(stick, pressed, down);
-    } else if (walk.gait <= Fast) {
-        move_ground(stick);
+    if (walk->gait == Attack11) {
+        move_ground(walk, 0);
+    } else if (walk->gait <= Fast && pressed) {
+        walk->gait = Squat;
+        walk->frame = 0;
+        walk->short_hop = 0;
+    } else if (walk->gait == Squat) {
+        if (++walk->frame >= scalar(walk->attrs + 0x38)) move_air(walk, stick, 0, down);
+        else if (!jump) walk->short_hop = 1;
+    } else if (walk->jumps_used) {
+        move_air(walk, stick, pressed, down);
+    } else if (walk->gait <= Fast) {
+        move_ground(walk, stick);
     }
-    Mtx44 model = { {0,0,walk.facing,walk.x}, {0,1,0,walk.y}, {-walk.facing,0,0,0}, {0,0,0,1} };
-    C_MTXConcat(walk.camera, model, view);
-    view[1][3] += fighter_camera_offset();
-    jab.active = walk.gait == Attack11 && walk.frame >= jab.start && walk.frame < jab.end;
-    if (jab.active) {
-        if (sample_joints(Attack11, walk.frame)) return -48;
-        for (unsigned i = 0; i < ARRAY_SIZE(jab.boxes); ++i) {
-            struct JabBox* box = &jab.boxes[i];
+    walk->jab.active = walk->gait == Attack11 && walk->frame >= walk->jab.start && walk->frame < walk->jab.end;
+    if (walk->jab.active) {
+        Mtx44 model = {0};
+        model_matrix(walk, model);
+        if (sample_joints(Attack11, walk->frame)) return -48;
+        for (unsigned i = 0; i < ARRAY_SIZE(walk->jab.boxes); ++i) {
+            struct JabBox* box = &walk->jab.boxes[i];
             Vec local;
             box->previous = box->center;
             C_MTXMultVec(bones[box->bone].world, &box->offset, &local);
             C_MTXMultVec(model, &local, &box->center);
-            if (walk.frame == jab.start) box->previous = box->center;
+            if (walk->frame == walk->jab.start) box->previous = box->center;
         }
+    }
+    return 0;
+}
+
+int hit_player(struct Player* victim, struct Jab* attack, unsigned* damage)
+{
+    if (!attack->active || attack->victims || victim->respawn || victim->protection) return 0;
+    if (sample_joints(victim->gait, victim->frame)) return -48;
+    Mtx44 model = {0};
+    model_matrix(victim, model);
+    const unsigned char* h = link_at(hurtboxes + 4);
+    for (unsigned i = 0; i < word(hurtboxes); ++i, h += 40) {
+        Mtx44 joint = {0};
+        C_MTXConcat(model, bones[word(h)].world, joint);
+        Vec a = vector(h + 12), b = vector(h + 24), start, end;
+        C_MTXMultVec(joint, &a, &start);
+        C_MTXMultVec(joint, &b, &end);
+        *damage = jab_contact(attack, 0, start, end, scalar(h + 36));
+        if (*damage) break;
     }
     return 0;
 }
@@ -546,7 +571,7 @@ int load_giga_bowser(Mtx camera, int idle, const struct Floor* floor)
     if (object != ObjectCount || batch_count != VisibleCount || polygon_count != ARRAY_SIZE(polygons) ||
         textured != 40 || reflected != 5 || normal_count != ARRAY_SIZE(band_normals) ||
         vertex_count != ARRAY_SIZE(vertices)) return -46;
-    if (!idle) return skin_mesh();
+    if (!idle) return skin_mesh(1);
     static const unsigned char wait_hash[32] = {
         0xcf,0x3f,0xce,0x89,0x30,0x66,0xb9,0x6c,0x64,0x41,0x48,0x07,0xa3,0x28,0x63,0xbd,
         0x0e,0x7d,0x75,0x62,0x2e,0x0d,0x2e,0xea,0x02,0xa5,0xc7,0x95,0xec,0x5c,0xcd,0x22
@@ -558,16 +583,25 @@ int load_giga_bowser(Mtx camera, int idle, const struct Floor* floor)
     if (floor) {
         result = load_walk(link_at(ft), camera, floor);
         if (result) return result;
-        result = load_jab(&jab, ft, JointCount, sizeof(attack11));
-        if (result || jab.interrupt >= scalar(clips[Attack11].tree + 8)) return -50;
+        result = load_jab(current_jab(), ft, JointCount, sizeof(attack11));
+        if (result || current_jab()->interrupt >= scalar(clips[Attack11].tree + 8)) return -50;
+        hurtboxes = link_at(ft + 48);
+        if (word(hurtboxes) != 15) return -51;
+        for (unsigned i = 0; i < word(hurtboxes); ++i)
+            if (word(link_at(hurtboxes + 4) + 40*i) >= JointCount) return -51;
     }
     return sample_pose(0, 0);
 }
 
-int draw_giga_bowser(unsigned tick)
+static int draw_player(struct Player* walk, unsigned tick)
 {
-    if (walk.facing) {
-        if (jab.active ? skin_mesh() : sample_pose(walk.gait, walk.frame)) return -48;
+    if (walk->respawn || (match.active && !walk->stocks)) return 0;
+    if (walk->facing) {
+        Mtx44 model = {0};
+        model_matrix(walk, model);
+        C_MTXConcat(walk->camera, model, view);
+        view[1][3] += fighter_camera_offset();
+        if (sample_joints(walk->gait, walk->frame) || skin_mesh(walk->facing)) return -48;
     } else if (clips[0].tree && tick && sample_pose(0, tick % 200)) return -48;
     for (unsigned i = 0; i < batch_count; ++i) {
         const struct Material* m = &batches[i];
@@ -588,4 +622,11 @@ int draw_giga_bowser(unsigned tick)
         }
     }
     return 0;
+}
+
+int draw_giga_bowser(unsigned tick)
+{
+    int result = draw_player(&match.players[0], tick);
+    if (result || !match.active) return result;
+    return draw_player(&match.players[1], tick);
 }

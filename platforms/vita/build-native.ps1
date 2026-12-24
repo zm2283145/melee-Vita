@@ -47,16 +47,22 @@ $functions = @(
 )
 [IO.File]::WriteAllText("$build\transform.c", ($functions -join "`n"))
 
+$collision = Read-Source 'src/melee/ft/ftcoll.c'
+$kb = [regex]::Match($collision, '(?ms)^static inline s32 ftColl_GetDamageCount\(.*?^float ftColl_80079AB0\(.*?^}')
+if (!$kb.Success) { throw 'Missing fighter knockback source boundary' }
+[IO.File]::WriteAllText("$build\include\knockback.inc", $kb.Value)
+
 Invoke-Tool 'arm-vita-eabi-gcc' @(
-    # The Windows vita-elf-create crashes converting the larger -O2 fighter build.
-    '-std=c11', '-Os', '-ffp-contract=off', '-Wall', '-Wextra', '-Werror',
+    # Keep the linked match small enough for the Windows vita-elf-create converter.
+    '-std=c11', '-Os', '-flto', '-ffp-contract=off', '-Wall', '-Wextra', '-Werror',
     '-isystem', "$build\include", "$PSScriptRoot\native\main.c", "$build\transform.c",
     # Battlefield's largest quad batch contains 516 vertices.
     '-DGX_DECODE_BATCH_CAPACITY=516', "$PSScriptRoot\native\battlefield.c",
     "$PSScriptRoot\native\fighter.c", "$PSScriptRoot\native\jab.c", "$PSScriptRoot\native\overlay.c",
+    "$PSScriptRoot\native\match.c",
     "$PSScriptRoot\gx_decoder.c", "$PSScriptRoot\texture_decoder.c",
     "$PSScriptRoot\figatree.c", '-lmbedcrypto',
-    '-Wl,-q', '-Wl,-z,nocopyreloc', '-lvita2d', '-lSceGxm_stub',
+    '-Wl,-q', '-Wl,-z,max-page-size=4096', '-Wl,--gc-sections', '-Wl,-z,nocopyreloc', '-lvita2d', '-lSceGxm_stub',
     '-lSceDisplay_stub', '-lSceCtrl_stub', '-lSceAppMgr_stub', '-lSceCommonDialog_stub', '-lm',
     '-lSceSysmem_stub', '-lSceLibKernel_stub', '-lSceIofilemgr_stub', '-lSceProcessmgr_stub',
     '-o', "$build\native.elf"

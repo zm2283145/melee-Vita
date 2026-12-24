@@ -1,5 +1,6 @@
 #include "model.h"
 #include "battlefield.h"
+#include "match.h"
 #include "../gx_decoder.h"
 #include "../texture_decoder.h"
 #include "../game/texture_swizzle.h"
@@ -537,9 +538,31 @@ int load_battlefield(const vita2d_color_vertex** vertices, enum StageMode mode)
         return -25;
     if (mode >= GigaBowser) {
         struct Floor floors[FloorCount];
-        if (mode == GigaWalk && load_floors(floors)) return -31;
-        result = load_giga_bowser(camera, mode >= GigaIdle, mode == GigaWalk ? floors : NULL);
+        if (mode >= GigaWalk && load_floors(floors)) return -31;
+        match.active = mode == Versus;
+        result = load_giga_bowser(camera, mode >= GigaIdle, mode >= GigaWalk ? floors : NULL);
         if (result) return result;
+        if (match.active) {
+            // Battlefield's point group has an identity root and 21 direct children.
+            const unsigned char* group = link_at(root);
+            const unsigned char* ids = link_at(group + 4);
+            const unsigned char* joint = link_at(link_at(group) + 8);
+            struct Arena arena = {0};
+            unsigned found = 0;
+            for (unsigned i = 0; i < word(group + 8); ++i, joint = link_at(joint + 12)) {
+                if (!joint || word(ids + 4*i) >> 16 != i + 1) return -52;
+                Vec point = vector(joint + 44);
+                switch (word(ids + 4*i) & 65535) {
+                case 0x97: arena.upper_left = point; found |= 1; break;
+                case 0x98: arena.lower_right = point; found |= 2; break;
+                case 4: arena.rebirth[0] = point; found |= 4; break;
+                case 5: arena.rebirth[1] = point; found |= 8; break;
+                }
+            }
+            if (found != 15) return -52;
+            result = load_match(&arena);
+            if (result) return result;
+        }
     }
     return count;
 }

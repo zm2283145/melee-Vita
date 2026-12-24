@@ -20,7 +20,7 @@ python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --giga-bowser --interactive 30
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --giga-idle
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --giga-walk --interactive 60
-python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --giga-walk --interactive 23 --replay
+python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --giga-walk --interactive 32 --replay
 ```
 
 Add `--interactive [SECONDS]` to any probe to display the in-game FPS/MS
@@ -104,7 +104,19 @@ hop or hold for a full jump. Steer in the air with the same horizontal
 controls. The demo uses `Squat` for startup, `JumpF` or `JumpB` for launch,
 `Fall` after walking off a platform or exhausting the jump clip, and
 `Landing` for the 30-tick recovery. It applies the boss's launch velocity,
-gravity, terminal speed and drift attributes. There is no midair jump.
+gravity, terminal speed and drift attributes.
+
+Release **Cross** and press again in the air for one aerial jump. Holding
+Cross does not repeat. Walking off a platform also leaves one aerial jump.
+Landing restores the jump count. The second press selects `JumpAerialF` or
+`JumpAerialB` according to stick direction and facing, then `FallAerial`
+if still airborne when the clip ends.
+
+Flick the left stick down or press D-pad Down as descent starts. The stick
+must reach 0.6625 within four ticks of crossing 0.25 while the fighter is
+descending. Holding Down from takeoff is too early. Giga Bowser's normal
+terminal speed and fast-fall speed are both 2.4 units per tick; fast-fall
+reaches that speed immediately rather than raising the limit.
 
 The fighter origin stops at the ends of Battlefield's three connected
 main-floor lines in `coll_data` (x = -85.5 to 85.5, y = 0). Jumping can
@@ -115,9 +127,10 @@ below y = -60, without a stock system. This is point collision, not the full
 collision box, ledge, camera or match logic. Turns are immediate and landing
 stops horizontal motion. There is no combat.
 
-Without `--interactive`, `--giga-walk` checks 41 rendered checkpoints over
-1,315 controller samples, including the jump arc, recovery, return to walking
-and platform traversal. Add `--interactive 23 --replay` to present each step
+Without `--interactive`, `--giga-walk` checks 77 rendered checkpoints over
+1,850 controller samples, including recovery, return to walking, platform
+traversal, a rejected third jump, restored aerial jumps and matched normal,
+early-Down and fast-fall descents. Add `--interactive 32 --replay` to present each step
 with the timing panel instead of reading back each checkpoint. Input stays
 neutral after the sequence ends. Omit `--replay` for live control.
 

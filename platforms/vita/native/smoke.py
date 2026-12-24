@@ -190,11 +190,29 @@ def check_jumps(data):
          "71489d6f7cd6fc761a2e0e86c9fb191188eccc37de3d03a757483ba7186df74d"),
         ("climb to top", (1160, 1180, 1195, 1224, 1255, 1278, 1284, 1315),
          "41aef1ea2736fce5a82bc619c39b6c0fa6a121e735a58eff0ec96c5d5fc76b02"),
+        ("normal, early and timed down", (1339, 1340, 1345, 1359, 1390, 1397, 1414, 1415,
+                                          1420, 1434, 1465, 1472, 1489, 1490, 1495, 1505, 1540),
+         "1499090f4366ba377d093abf911f3c60e882e757b0dde6787bc62956073e6f5e"),
+        ("double jump, blocked third press and recharge",
+         (1547, 1563, 1564, 1579, 1581, 1586, 1650, 1657, 1673, 1674, 1689, 1696, 1760),
+         "f5a3e3671d94fee61baa8cc7dc87399956c0e55a1ae5f23b7ab8e645dbe3d5b8"),
+        ("backward aerial jump to left platform", (1767, 1783, 1784, 1799, 1836, 1850),
+         "82d336fe66cf600b5392566bdfdf35157af59c74f0ca3b925e2cfbc559bf974f"),
     )
     # Track the teal shell, not the crest: the upper platform occludes the
     # crest at the apex of the center jump.
     shell_y = {786: 256, 787: 219, 794: 130, 803: 90, 816: 165, 824: 263,
                979: 127, 1080: 256, 1113: 209, 1315: 76}
+    # Above y=38 the camera follows the fighter. Measure travel using the
+    # top platform's underside (4 pixels per unit), not the stationary camera target.
+    offsets = {
+        1339: 269, 1340: 268, 1345: 247, 1359: 120,
+        1414: 269, 1415: 268, 1420: 247, 1434: 120,
+        1489: 269, 1490: 259, 1495: 211, 1505: 120,
+        1563: 269, 1564: 285, 1579: 402, 1586: 379,
+        1673: 269, 1674: 285, 1689: 402, 1696: 379,
+        1799: 402, 1836: 96, 1850: 0,
+    }
     for phase, ticks, expected in phases:
         digest = hashlib.sha256()
         for tick in ticks:
@@ -203,6 +221,10 @@ def check_jumps(data):
                 return f"tick {tick}: missing or malformed jump frame"
             frame = path.read_bytes()
             digest.update(frame)
+            if tick in offsets:
+                i = ((61 + offsets[tick]) * 960 + 403) * 4
+                if frame[i:i + 4] != bytes((110, 86, 155, 255)):
+                    return f"tick {tick}: wrong platform height during {phase}"
             if tick in shell_y:
                 rows = [i // (960 * 4) for i in range(0, 325 * 960 * 4, 4)
                         if frame[i] < 15 and frame[i + 1] > 80 and
@@ -257,6 +279,8 @@ def run(args, root):
             for clip, offset, size in (
                 ("WalkSlow", 31392, 7443), ("WalkMiddle", 38848, 6925),
                 ("WalkFast", 45792, 6759), ("JumpB", 118208, 5536),
+                ("JumpAerialB", 98432, 9982), ("JumpAerialF", 108416, 9786),
+                ("FallAerial", 144672, 4429),
                 ("JumpF", 123744, 6236), ("Fall", 172640, 4383),
                 ("Landing", 177024, 7274), ("Squat", 200384, 6176),
             ):
@@ -312,7 +336,7 @@ def run(args, root):
                             reason = check_frame(data / "MLNAT0001.rgba", bool(args.iso), mode)
                         if reason is None:
                             detail = ("interactive FPS/MS overlay" if args.interactive else
-                                      "41 movement checkpoints" if args.giga_walk else
+                                      "77 movement checkpoints" if args.giga_walk else
                                       "6 frames, ticks 0-200" if args.giga_idle else
                                       "5 frames, ticks 0-400" if args.animated else "full 960x544 frame")
                             print(f"NATIVE PASS {target}: {detail}")

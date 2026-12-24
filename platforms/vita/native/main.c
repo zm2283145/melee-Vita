@@ -74,8 +74,14 @@ static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
     // Vita3K learns which surfaces require CPU synchronization on first read.
     const volatile unsigned int* pixels = fb.base;
     unsigned offset = fighter_camera_offset();
-    unsigned sample = offset ? pixels[(197 + offset) * fb.pitch + 209] :
-                               pixels[(stage ? 330 : 272) * fb.pitch + 480];
+    // A double jump from the top can move both side platforms offscreen.
+    int high = offset >= fb.height - 197;
+    unsigned row = offset ? (high ? 61 : 197) + offset : stage ? 330 : 272;
+    if (row >= fb.height) {
+        report("NATIVE FAIL camera");
+        return 1;
+    }
+    unsigned sample = pixels[row * fb.pitch + (high ? 403 : offset ? 209 : 480)];
     unsigned corner = pixels[16 * fb.pitch + 16];
     if (mode == PrimeReadback) return 0;
     unsigned expected = textured ? RGBA8(248, 246, 251, 255) :
@@ -83,7 +89,7 @@ static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
     if (offset) {
         // Either side platform may be obscured by the fighter.
         expected = RGBA8(110, 86, 155, 255);
-        if (sample != expected) sample = pixels[(197 + offset) * fb.pitch + 597];
+        if (!high && sample != expected) sample = pixels[row * fb.pitch + 597];
     }
     unsigned center = pixels[272 * fb.pitch + 480];
     unsigned expected_corner = textured >= Background ? RGBA8(14, 19, 26, 194) : background;
@@ -151,12 +157,28 @@ static const struct { unsigned until, buttons; unsigned char lx; } inputs[] = {
     // Climb from the right platform to the high center platform.
     {1160, 0, 128}, {1180, 0, 255}, {1195, 0, 128},
     {1224, SCE_CTRL_CROSS, 128}, {1255, 0, 128},
-    {1278, SCE_CTRL_CROSS, 0}, {1284, 0, 128}, {1315, 0, 128}
+    {1278, SCE_CTRL_CROSS, 0}, {1284, 0, 128}, {1315, 0, 128},
+    // Same jump with Cross held, stale Down, then a fresh descent flick.
+    {1339, SCE_CTRL_CROSS, 128}, {1340, SCE_CTRL_CROSS, 128}, {1345, SCE_CTRL_CROSS, 128},
+    {1359, SCE_CTRL_CROSS, 128}, {1390, 0, 128},
+    {1397, SCE_CTRL_CROSS, 128}, {1414, SCE_CTRL_DOWN, 128}, {1415, SCE_CTRL_DOWN, 128},
+    {1420, SCE_CTRL_DOWN, 128}, {1434, 0, 128}, {1465, 0, 128},
+    {1472, SCE_CTRL_CROSS, 128}, {1489, 0, 128}, {1490, SCE_CTRL_DOWN, 128},
+    {1495, 0, 128}, {1505, 0, 128}, {1540, 0, 128},
+    // Compare a rejected third press with a clean double jump after landing.
+    {1547, SCE_CTRL_CROSS, 128}, {1563, 0, 128}, {1564, SCE_CTRL_CROSS, 128},
+    {1579, 0, 128}, {1581, SCE_CTRL_CROSS, 128}, {1586, 0, 128}, {1650, 0, 128},
+    {1657, SCE_CTRL_CROSS, 128}, {1673, 0, 128}, {1674, SCE_CTRL_CROSS, 128},
+    {1689, 0, 128}, {1696, 0, 128}, {1760, 0, 128},
+    // Backward double jump from the top to the left platform.
+    {1767, SCE_CTRL_CROSS, 128}, {1783, 0, 128}, {1784, SCE_CTRL_CROSS, 0},
+    {1799, 0, 0}, {1836, 0, 0}, {1850, 0, 128}
 };
 
 static void update_fighter(const SceCtrlData* pad)
 {
-    move_giga_bowser(horizontal(pad), !!(pad->buttons & SCE_CTRL_CROSS));
+    float down = pad->buttons & SCE_CTRL_DOWN ? 1.0f : (pad->ly - 128) / 127.0f;
+    move_giga_bowser(horizontal(pad), !!(pad->buttons & SCE_CTRL_CROSS), down);
 }
 
 static int capture_pose(const vita2d_color_vertex* stage, int count, enum StageMode mode,
@@ -236,7 +258,7 @@ int main(void)
                 break;
             }
             if (textured == GigaWalk) {
-                SceCtrlData pad = {0};
+                SceCtrlData pad = { .ly = 128 };
                 if (replay) {
                     unsigned i = 1;
                     while (i + 1 < ARRAY_SIZE(inputs) && tick >= inputs[i].until) ++i;
@@ -254,7 +276,7 @@ int main(void)
         // Replay controller samples through the live update, rendering checkpoints only.
         unsigned tick = 0;
         for (unsigned i = 0; i < ARRAY_SIZE(inputs) && !result; ++i) {
-            SceCtrlData pad = { .buttons = inputs[i].buttons, .lx = inputs[i].lx };
+            SceCtrlData pad = { .buttons = inputs[i].buttons, .lx = inputs[i].lx, .ly = 128 };
             for (; tick < inputs[i].until; ++tick) update_fighter(&pad);
             result = capture_pose(stage, count, textured, tick, 0);
         }

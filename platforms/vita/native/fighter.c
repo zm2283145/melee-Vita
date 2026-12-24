@@ -9,7 +9,9 @@ enum { JointCount = 76, ObjectCount = 124, VisibleCount = 50, TriangleCount = 53
 static unsigned char fighter[197037], costume[515320];
 static unsigned char animation[10984], slow[7443], middle[6925], fast[6759];
 static unsigned char squat[6176], jump_f[6236], jump_b[5536], fall[4383], landing[7274];
-enum Motion { Wait, Slow, Middle, Fast, Squat, JumpF, JumpB, Fall, Landing };
+static unsigned char aerial_f[9786], aerial_b[9982], fall_aerial[4429];
+enum Motion { Wait, Slow, Middle, Fast, Squat, JumpF, JumpB, Fall, Landing,
+              JumpAerialF, JumpAerialB, FallAerial };
 static struct {
     unsigned char* data;
     unsigned char* tree;
@@ -17,7 +19,8 @@ static struct {
 } clips[] = {
     {animation, NULL, 141}, {slow, NULL, 144}, {middle, NULL, 144}, {fast, NULL, 144},
     {squat, NULL, 165}, {jump_f, NULL, 165}, {jump_b, NULL, 165},
-    {fall, NULL, 158}, {landing, NULL, 165}
+    {fall, NULL, 158}, {landing, NULL, 165},
+    {aerial_f, NULL, 165}, {aerial_b, NULL, 165}, {fall_aerial, NULL, 158}
 };
 static struct {
     struct Floor floors[FloorCount];
@@ -27,6 +30,8 @@ static struct {
     float y, vy;
     const unsigned char* attrs;
     int held, short_hop;
+    unsigned jumps_used, down_ticks;
+    int fast_fall;
     enum Motion gait;
     int facing;
 } walk;
@@ -244,12 +249,22 @@ static int load_walk(const unsigned char* attrs, Mtx camera, const struct Floor*
         {0x65,0xef,0xda,0x67,0x34,0xd3,0xca,0xc3,0x4d,0x8c,0x24,0xcc,0x23,0xbc,0x5a,0x7b,
          0xa9,0x64,0x69,0x3c,0xd7,0x40,0x28,0x3f,0x37,0x8a,0xd5,0xf3,0x99,0x21,0x2e,0x03},
         {0xd6,0x0d,0x64,0xab,0x16,0x59,0x25,0x3e,0x19,0x19,0x80,0x2c,0xb8,0x36,0xf0,0x15,
-         0x77,0xd9,0x0c,0x65,0x3e,0x67,0x40,0x54,0x56,0x04,0x4f,0x0b,0x08,0x47,0x79,0xf9}
+         0x77,0xd9,0x0c,0x65,0x3e,0x67,0x40,0x54,0x56,0x04,0x4f,0x0b,0x08,0x47,0x79,0xf9},
+        {0xbc,0x66,0x49,0x8e,0xf7,0xc2,0x6b,0xfc,0x2f,0x94,0xc6,0x90,0xbf,0xfb,0x65,0xb0,
+         0xa5,0x81,0x86,0x44,0x91,0xf8,0x0f,0x80,0x64,0xb7,0x99,0xde,0x9f,0xc8,0x2a,0xda},
+        {0x5d,0x10,0x34,0xd8,0x2e,0xd8,0x58,0x34,0x83,0xb9,0x0d,0x14,0x8f,0x38,0xf2,0x63,
+         0x22,0x7c,0x38,0x04,0x4f,0xbe,0x9f,0x67,0xfb,0x98,0x67,0x43,0xcc,0x6a,0xeb,0xfc},
+        {0x7a,0x55,0x42,0xc7,0xfe,0x99,0x5c,0x3f,0x39,0xeb,0x68,0xf0,0xa3,0xe9,0xe4,0xff,
+         0x82,0xfd,0x6d,0x3c,0x68,0xea,0x9f,0xc2,0xa7,0xa4,0x3d,0x3c,0x70,0x98,0xde,0x66}
     };
     static const char* names[] = { "WalkSlow", "WalkMiddle", "WalkFast", "Squat",
-                                   "JumpF", "JumpB", "Fall", "Landing" };
+                                   "JumpF", "JumpB", "Fall", "Landing",
+                                   "JumpAerialF", "JumpAerialB", "FallAerial" };
     static const unsigned sizes[] = { sizeof(slow), sizeof(middle), sizeof(fast), sizeof(squat),
-                                      sizeof(jump_f), sizeof(jump_b), sizeof(fall), sizeof(landing) };
+                                      sizeof(jump_f), sizeof(jump_b), sizeof(fall), sizeof(landing),
+                                      sizeof(aerial_f), sizeof(aerial_b), sizeof(fall_aerial) };
+    _Static_assert(ARRAY_SIZE(names) == ARRAY_SIZE(sizes) && ARRAY_SIZE(names) == ARRAY_SIZE(hashes)
+                   && ARRAY_SIZE(names) + 1 == ARRAY_SIZE(clips), "movement clip table mismatch");
     for (unsigned i = 0; i < ARRAY_SIZE(names); ++i) {
         char path[64], symbol[64];
         snprintf(path, sizeof(path), "ux0:data/PlGk%s.dat", names[i]);
@@ -294,6 +309,7 @@ static void move_ground(float stick)
     if (walk.x <= floor->left || walk.x >= floor->right) {
         if (walk.ground) {
             walk.gait = Fall;
+            walk.jumps_used = 1;
             walk.frame = 0;
             walk.speed = speed;
             return;
@@ -317,7 +333,7 @@ static void move_ground(float stick)
     }
 }
 
-static void move_air(float stick)
+static void move_air(float stick, int pressed, float down)
 {
     const unsigned char* a = walk.attrs;
     if (walk.gait == Squat) {
@@ -327,18 +343,31 @@ static void move_air(float stick)
         walk.speed = fmaxf(-limit, fminf(limit, vx));
         walk.vy = scalar(a + (walk.short_hop ? 0x4c : 0x40));
         walk.gait = stick * walk.facing <= -0.125f ? JumpB : JumpF;
+        walk.jumps_used = 1;
         walk.frame = 0;
     } else {
-        walk.vy = fmaxf(-scalar(a + 0x60), walk.vy - scalar(a + 0x5c));
+        if (pressed && walk.jumps_used < word(a + 0x58)) {
+            // ftCo_JumpAerial_Enter_Basic replaces velocity before this tick's physics.
+            walk.gait = stick * walk.facing <= -0.125f ? JumpAerialB : JumpAerialF;
+            walk.speed = stick * scalar(a + 0x54);
+            walk.vy = scalar(a + 0x40) * scalar(a + 0x50);
+            walk.fast_fall = 0;
+            ++walk.jumps_used;
+            walk.frame = 0;
+        } else if (++walk.frame >= scalar(clips[walk.gait].tree + 8)) {
+            walk.gait = walk.gait >= JumpAerialF ? FallAerial : Fall;
+            walk.frame = 0;
+        }
+        // ftCommon_CheckFallFast checks the incoming velocity, before gravity.
+        if (walk.vy < 0 && down >= 0.6625f && walk.down_ticks <= 4)
+            walk.fast_fall = 1;
+        walk.vy = walk.fast_fall ? -scalar(a + 0x74) :
+                  fmaxf(-scalar(a + 0x60), walk.vy - scalar(a + 0x5c));
         float target = stick * scalar(a + 0x6c);
         float accel = fabsf(stick) * scalar(a + 0x64) + scalar(a + 0x68);
         if (walk.speed * stick >= 0 && fabsf(walk.speed) >= fabsf(target))
             accel = scalar(a + 0x70);
         walk.speed += fmaxf(-accel, fminf(accel, target - walk.speed));
-        if (++walk.frame >= scalar(clips[walk.gait].tree + 8)) {
-            walk.gait = Fall;
-            walk.frame = 0;
-        }
     }
     float old_y = walk.y;
     walk.x += walk.speed;
@@ -349,6 +378,7 @@ static void move_air(float stick)
         if (old_y < floor->y || walk.y > floor->y ||
             walk.x < floor->left || walk.x > floor->right) continue;
         walk.ground = i;
+        walk.jumps_used = walk.fast_fall = 0;
         walk.y = floor->y;
         walk.vy = walk.speed = walk.frame = 0;
         walk.gait = Landing;
@@ -356,6 +386,7 @@ static void move_air(float stick)
     }
     if (walk.y < -60) {
         walk.ground = 0;
+        walk.jumps_used = walk.fast_fall = 0;
         walk.y = walk.floors[0].y;
         walk.x = walk.vy = walk.speed = walk.frame = 0;
         walk.gait = Wait;
@@ -369,10 +400,14 @@ unsigned fighter_camera_offset(void)
     return (unsigned) fmaxf(0, (walk.y - 38) * 4);
 }
 
-void move_giga_bowser(float stick, int jump)
+void move_giga_bowser(float stick, int jump, float down)
 {
     int pressed = jump && !walk.held;
     walk.held = jump;
+    // Rev 2 PlCo +0x0c, +0x88, +0x8c: count from the deadzone crossing,
+    // not the later frame on which the stick reaches the fast-fall threshold.
+    if (down < 0.25f) walk.down_ticks = 0;
+    else if (walk.down_ticks < 5) ++walk.down_ticks;
     if (fabsf(stick) < 0.18f) stick = 0;
     if (walk.gait == Landing && ++walk.frame >= scalar(walk.attrs + 0xe4)) {
         walk.gait = Wait;
@@ -383,10 +418,10 @@ void move_giga_bowser(float stick, int jump)
         walk.frame = 0;
         walk.short_hop = 0;
     } else if (walk.gait == Squat) {
-        if (++walk.frame >= scalar(walk.attrs + 0x38)) move_air(stick);
+        if (++walk.frame >= scalar(walk.attrs + 0x38)) move_air(stick, 0, down);
         else if (!jump) walk.short_hop = 1;
-    } else if (walk.gait >= JumpF && walk.gait <= Fall) {
-        move_air(stick);
+    } else if (walk.jumps_used) {
+        move_air(stick, pressed, down);
     } else if (walk.gait <= Fast) {
         move_ground(stick);
     }

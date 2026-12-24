@@ -1,4 +1,5 @@
 #include "model.h"
+#include "battlefield.h"
 #include "../gx_decoder.h"
 #include "../figatree.h"
 
@@ -6,7 +7,18 @@
 
 enum { JointCount = 76, ObjectCount = 124, VisibleCount = 50, TriangleCount = 5345 };
 static unsigned char fighter[197037], costume[515320];
-static unsigned char animation[10984], *wait_tree;
+static unsigned char animation[10984], slow[7443], middle[6925], fast[6759];
+static struct {
+    unsigned char* data;
+    unsigned char* tree;
+} clips[] = { {animation, NULL}, {slow, NULL}, {middle, NULL}, {fast, NULL} };
+static struct {
+    struct Floor floor;
+    Mtx camera;
+    float x, speed, frame, accel_mul, accel_base, max_speed, friction, rates[3];
+    unsigned gait;
+    int facing;
+} walk;
 static struct melee_vita_joint_pose poses[JointCount + 1];
 static Mtx44 view;
 static Mtx identity = { {1,0,0,0}, {0,1,0,0}, {0,0,1,0} };
@@ -180,7 +192,8 @@ static int skin_mesh(void)
                 C_MTXMultVec(normal_matrix, &local, &world);
                 float st[2];
                 // Apply the same face-right rotation as the fighter camera.
-                project_reflection(world.z, world.y, -world.x, st);
+                int facing = walk.facing ? walk.facing : 1;
+                project_reflection(facing * world.z, world.y, -facing * world.x, st);
                 vertices[i].u = st[0];
                 vertices[i].v = st[1];
             }
@@ -189,20 +202,92 @@ static int skin_mesh(void)
     return 0;
 }
 
-static int sample_idle(unsigned tick)
+static int sample_pose(unsigned gait, float frame)
 {
     uint32_t joints, tracks;
-    unsigned frame = tick % (unsigned) scalar(wait_tree + 8);
-    int result = melee_vita_figatree_sample(wait_tree, animation + 32, word(animation + 4),
+    unsigned char* data = clips[gait].data;
+    int result = melee_vita_figatree_sample(clips[gait].tree, data + 32, word(data + 4),
         frame, poses, ARRAY_SIZE(poses), &joints, &tracks);
-    if (result || joints != JointCount || tracks != 141) return -48;
+    if (result || joints != JointCount || tracks != (gait ? 144u : 141u)) return -48;
     const unsigned char* root = bones[0].joint;
     bone_count = 0;
     if (pose_joints(root, identity, NULL) || bone_count != JointCount) return -41;
     return skin_mesh();
 }
 
-int load_giga_bowser(Mtx camera, int idle)
+static int load_walk(const unsigned char* attrs, Mtx camera, const struct Floor* floor)
+{
+    static const unsigned char hashes[3][32] = {
+        {0x37,0xc3,0xbe,0xbf,0xd4,0xec,0x36,0xa3,0x25,0xf4,0xf6,0xa9,0x7b,0x0e,0xb2,0x28,
+         0x96,0x43,0xcb,0x63,0x35,0xb0,0x1b,0x56,0x35,0x47,0xd9,0x35,0x8d,0xe5,0x0a,0x61},
+        {0x7d,0x82,0x97,0x52,0xa2,0x81,0xfa,0x45,0x2b,0xcd,0xf8,0x41,0x43,0x38,0xea,0xb8,
+         0xb0,0x75,0xe5,0x46,0x52,0x1a,0x13,0x24,0x4f,0x66,0x57,0x9e,0xef,0x5d,0x53,0xfb},
+        {0x94,0x27,0x53,0x5b,0x2d,0x94,0x57,0xfa,0x6b,0xec,0x66,0x39,0xf3,0x1a,0x9f,0x10,
+         0x04,0xfb,0xb7,0x0a,0x58,0x49,0xf9,0x94,0x4c,0x7f,0x12,0xfd,0x65,0x26,0xae,0xff}
+    };
+    static const char* names[] = { "Slow", "Middle", "Fast" };
+    static const unsigned sizes[] = { sizeof(slow), sizeof(middle), sizeof(fast) };
+    for (unsigned i = 0; i < 3; ++i) {
+        char path[64], symbol[64];
+        snprintf(path, sizeof(path), "ux0:data/PlGkWalk%s.dat", names[i]);
+        snprintf(symbol, sizeof(symbol), "PlyGkoopa5K_Share_ACTION_Walk%s_figatree", names[i]);
+        int result = load_archive(path, clips[i+1].data, sizes[i], hashes[i], symbol,
+                                  &clips[i+1].tree);
+        if (result <= 0) return result ? result : -49;
+        walk.rates[i] = scalar(attrs + 12 + i * 4);
+    }
+    walk.accel_mul = scalar(attrs);
+    walk.accel_base = scalar(attrs + 4);
+    walk.max_speed = scalar(attrs + 8);
+    walk.friction = scalar(attrs + 24);
+    walk.floor = *floor;
+    walk.facing = 1;
+    C_MTXCopy(camera, walk.camera);
+    return 0;
+}
+
+void move_giga_bowser(float stick)
+{
+    // ftWalkCommon_800E0060 and ftCommon_CalcGroundAccel_DashRun,
+    // normal ground. Common thresholds are PlCo.dat +0x24 through +0x30.
+    float speed = walk.speed;
+    if (fabsf(stick) >= 0.18f) {
+        walk.facing = stick > 0 ? 1 : -1;
+        float target = fabsf(stick) * walk.max_speed;
+        float forward = speed * walk.facing;
+        float accel = fabsf(stick) * walk.accel_mul + walk.accel_base;
+        if (forward > 0 && forward < target)
+            accel *= (1 - forward / target) * 0.5f;
+        forward = forward + accel > target && forward >= 0 ?
+                  fmaxf(target, forward - walk.friction) : forward + accel;
+        speed = forward * walk.facing;
+    } else {
+        speed = copysignf(fmaxf(0, fabsf(speed) - walk.friction), speed);
+    }
+    walk.x += speed;
+    if (walk.x <= walk.floor.left || walk.x >= walk.floor.right) {
+        walk.x = fminf(walk.floor.right, fmaxf(walk.floor.left, walk.x));
+        speed = 0;
+    }
+    walk.speed = speed;
+    float velocity = fabsf(speed);
+    unsigned gait = !velocity ? 0 : velocity >= 0.8f * walk.max_speed ? 3 :
+                    velocity >= 0.4f * walk.max_speed ? 2 : 1;
+    float length = scalar(clips[gait].tree + 8);
+    if (gait != walk.gait) {
+        // Preserve stride phase only between walking clips (ftWalkCommon_800DFEC8).
+        walk.frame = gait && walk.gait ?
+            floorf(length * (walk.frame / scalar(clips[walk.gait].tree + 8))) : 0;
+        walk.gait = gait;
+    } else {
+        float rate = gait ? fmaxf(0, speed * walk.facing) / walk.rates[gait-1] : 1;
+        walk.frame = fmodf(walk.frame + rate, length);
+    }
+    Mtx model = { {0,0,walk.facing,walk.x}, {0,1,0,walk.floor.y}, {-walk.facing,0,0,0} };
+    C_MTXConcat(walk.camera, model, view);
+}
+
+int load_giga_bowser(Mtx camera, int idle, const struct Floor* floor)
 {
     static const unsigned char fighter_hash[32] = {
         0xd5,0xab,0xcb,0x67,0x3e,0x2d,0xd8,0x31,0x23,0x71,0x34,0x50,0x3a,0xb5,0x73,0xc1,
@@ -276,15 +361,21 @@ int load_giga_bowser(Mtx camera, int idle)
         0x0e,0x7d,0x75,0x62,0x2e,0x0d,0x2e,0xea,0x02,0xa5,0xc7,0x95,0xec,0x5c,0xcd,0x22
     };
     result = load_archive("ux0:data/PlGkWait1.dat", animation, sizeof(animation),
-                          wait_hash, "PlyGkoopa5K_Share_ACTION_Wait1_figatree", &wait_tree);
+                          wait_hash, "PlyGkoopa5K_Share_ACTION_Wait1_figatree", &clips[0].tree);
     if (result <= 0) return result ? result : -47;
-    if (scalar(wait_tree + 8) != 200) return -47;
-    return sample_idle(0);
+    if (scalar(clips[0].tree + 8) != 200) return -47;
+    if (floor) {
+        result = load_walk(link_at(ft), camera, floor);
+        if (result) return result;
+    }
+    return sample_pose(0, 0);
 }
 
 int draw_giga_bowser(unsigned tick)
 {
-    if (wait_tree && tick && sample_idle(tick)) return -48;
+    if (walk.facing) {
+        if (sample_pose(walk.gait, walk.frame)) return -48;
+    } else if (clips[0].tree && tick && sample_pose(0, tick % 200)) return -48;
     for (unsigned i = 0; i < batch_count; ++i) {
         const struct Material* m = &batches[i];
         const vita2d_texture_vertex* src = vertices + m->first;

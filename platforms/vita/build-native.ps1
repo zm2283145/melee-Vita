@@ -56,7 +56,7 @@ Invoke-Tool 'arm-vita-eabi-gcc' @(
     "$PSScriptRoot\gx_decoder.c", "$PSScriptRoot\texture_decoder.c",
     "$PSScriptRoot\figatree.c", '-lmbedcrypto',
     '-Wl,-q', '-Wl,-z,nocopyreloc', '-lvita2d', '-lSceGxm_stub',
-    '-lSceDisplay_stub', '-lSceAppMgr_stub', '-lSceCommonDialog_stub', '-lm',
+    '-lSceDisplay_stub', '-lSceCtrl_stub', '-lSceAppMgr_stub', '-lSceCommonDialog_stub', '-lm',
     '-lSceSysmem_stub', '-lSceLibKernel_stub', '-lSceIofilemgr_stub', '-lSceProcessmgr_stub',
     '-o', "$build\native.elf"
 )

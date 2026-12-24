@@ -1,5 +1,6 @@
 #include <dolphin/mtx.h>
 #include <errno.h>
+#include <psp2/ctrl.h>
 #include <psp2/display.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/kernel/processmgr.h>
@@ -85,7 +86,8 @@ static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
         if (tick == 200) expected_corner = RGBA8(14, 19, 29, 194);
     }
     if (textured == GigaBowser) expected_center = RGBA8(120, 106, 58, 255);
-    int wrong_center = textured == GigaIdle ? center == expected_center : center != expected_center;
+    int wrong_center = textured != GigaWalk &&
+        (textured == GigaIdle ? center == expected_center : center != expected_center);
     if (sample != expected || (!(overlay_time && textured == Animated) &&
         (corner != expected_corner || (stage && wrong_center)))) {
         char message[96];
@@ -95,7 +97,7 @@ static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
         return 1;
     }
     char path[64] = "ux0:data/MLNAT0001.rgba";
-    if ((textured == Animated || textured == GigaIdle) && !overlay_time)
+    if ((textured == Animated || textured == GigaIdle || textured == GigaWalk) && !overlay_time)
         snprintf(path, sizeof(path), "ux0:data/MLNAT0001-%u.rgba", tick);
     int fd = sceIoOpen(path,
                        SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
@@ -118,6 +120,24 @@ static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
     return 0;
 }
 
+static float horizontal(const SceCtrlData* pad)
+{
+    if (pad->buttons & (SCE_CTRL_RIGHT | SCE_CTRL_LEFT))
+        return !!(pad->buttons & SCE_CTRL_RIGHT) - !!(pad->buttons & SCE_CTRL_LEFT);
+    return (pad->lx - 128) / (pad->lx < 128 ? 128.0f : 127.0f);
+}
+
+static int capture_pose(const vita2d_color_vertex* stage, int count, enum StageMode mode,
+                        unsigned tick, uint64_t now)
+{
+    // Prime all three surfaces then capture at a frozen pose and timestamp
+    // so readback stalls never enter the FPS window.
+    for (int i = 1; i <= 6; ++i)
+        if (draw_fixture(stage, count, mode, tick, i == 6 ? Capture : PrimeReadback, now))
+            return 1;
+    return 0;
+}
+
 int main(void)
 {
     if (report("NATIVE START")) return 1;
@@ -126,7 +146,7 @@ int main(void)
     if (mode) {
         int value = fgetc(mode);
         if (value == EOF && feof(mode)) value = Textured;
-        if (fclose(mode) || value < Textured || value > GigaIdle) {
+        if (fclose(mode) || value < Textured || value > GigaWalk) {
             report("NATIVE FAIL mode");
             return 1;
         }
@@ -161,18 +181,39 @@ int main(void)
     }
     int result = 0;
     if (seconds) {
+        if (textured == GigaWalk && sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG) < 0) {
+            report("NATIVE FAIL controller mode");
+            return 1;
+        }
         uint64_t deadline = sceKernelGetProcessTimeWide() + seconds * 1000000ULL;
         for (unsigned tick = 0; !result; ++tick) {
             uint64_t now = sceKernelGetProcessTimeWide();
             if (now >= deadline && tick >= 6) {
-                // Prime and capture all three surfaces at a frozen pose and
-                // timestamp so readback stalls never enter the FPS window.
-                for (int i = 1; i <= 6 && !result; ++i)
-                    result = draw_fixture(stage, count, textured, tick,
-                                          i == 6 ? Capture : PrimeReadback, now);
+                result = capture_pose(stage, count, textured, tick, now);
                 break;
             }
+            if (textured == GigaWalk) {
+                SceCtrlData pad;
+                if (sceCtrlPeekBufferPositive(0, &pad, 1) != 1) {
+                    report("NATIVE FAIL controller read");
+                    return 1;
+                }
+                move_giga_bowser(horizontal(&pad));
+            }
             result = draw_fixture(stage, count, textured, tick, Present, now);
+        }
+    } else if (textured == GigaWalk) {
+        // Replay controller samples through the live update, rendering checkpoints only.
+        static const struct { unsigned until, buttons; unsigned char lx; } inputs[] = {
+            {0, 0, 128}, {2, SCE_CTRL_RIGHT, 128}, {7, SCE_CTRL_RIGHT, 128},
+            {45, SCE_CTRL_RIGHT, 128}, {65, 0, 128}, {95, 0, 128},
+            {140, 0, 0}, {330, 0, 0}, {360, SCE_CTRL_LEFT, 128}, {700, 0, 255}
+        };
+        unsigned tick = 0;
+        for (unsigned i = 0; i < ARRAY_SIZE(inputs) && !result; ++i) {
+            SceCtrlData pad = { .buttons = inputs[i].buttons, .lx = inputs[i].lx };
+            for (; tick < inputs[i].until; ++tick) move_giga_bowser(horizontal(&pad));
+            result = capture_pose(stage, count, textured, tick, 0);
         }
     } else {
         for (int frame = 1; frame <= 60 && !result; ++frame)
@@ -190,7 +231,8 @@ int main(void)
     // The queue is drained. Let process exit reclaim this one-shot context;
     // vita2d_fini hangs on stock Vita3K 4221 after framebuffer readback.
     if (!result)
-        result = report(textured == GigaIdle ? "NATIVE PASS giga-idle" :
+        result = report(textured == GigaWalk ? "NATIVE PASS giga-walk" :
+                        textured == GigaIdle ? "NATIVE PASS giga-idle" :
                         textured == GigaBowser ? "NATIVE PASS giga-bowser" :
                         textured == Animated ? "NATIVE PASS animated" :
                         textured == Background ? "NATIVE PASS background" :

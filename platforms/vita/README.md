@@ -19,6 +19,7 @@ python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --giga-bowser --timeout 40
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --giga-bowser --interactive 30
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --giga-idle
+python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --giga-walk --interactive 60
 ```
 
 Add `--interactive [SECONDS]` to any probe to display the in-game FPS/MS
@@ -32,13 +33,13 @@ to synchronize Vita3K's display buffers and verify the final capture.
 Interactive runs check the panel instead of the deterministic frame hashes.
 Omit `--interactive` for the original overlay-free smoke tests.
 
-`MLNAT0001` builds `C_MTXMultVec`, `C_MTXCopy`, `C_MTXConcat`, `HSD_MtxSRT`
+`MLNAT0001` builds `C_MTXMultVec`, `C_MTXCopy`, `C_MTXConcat`, `C_MTXInvXpose`, `HSD_MtxSRT`
 and the Dolphin matrix headers from the local
 Git object `cf1955f4cc84b60289d83509cea5031749318946`, not the checkout's
 working files. It omits the PowerPC assembly and uses standard C assertions.
 Without `--iso` the probe draws a synthetic triangle. With `--iso` the runner
 reads the GALE01 Rev 2 filesystem and copies `GrNBa.dat` into the temporary
-profile. Both boss modes also read `PlGk.dat` and `PlGkNr.dat`.
+profile. All boss modes also read `PlGk.dat` and `PlGkNr.dat`.
 The guest verifies each exact archive digest before
 relocating pointers (`-12` means a digest mismatch). It follows `map_head`
 to Battlefield foreground model 6, applies the static joint transforms and
@@ -76,7 +77,7 @@ faces right at the stage origin with no extra scale. Model group 0, variant
 (including TEX1 when TEX0 is a bump map). Five bands modulate their diffuse
 color with the shared 32x32 CMPR reflection map using posed normals. The
 five sets of spikes use untextured material color. Bump mapping, fighter
-lighting, collision and controls are not implemented. The runner
+lighting and controls are absent from this bind-pose probe. The runner
 checks the tail, crest, torso, foot and surrounding stage against the fixed
 camera capture, as well as the full frame digest.
 
@@ -90,9 +91,24 @@ idle selection or action state machine. It checks shell movement, foot
 placement and exact frames at ticks 0, 50, 100, 150, 199 and 200, including
 the return to tick 0. Add `--interactive 60` to watch with the FPS/MS panel.
 
+`--giga-walk --interactive 60` reads the Vita D-pad or left stick. Press
+left or right to face and walk that way; release to brake to idle. The
+probe advances once per presented frame. It uses Giga Bowser's movement
+attributes, the Rev 2 common walk thresholds and the original WalkSlow,
+WalkMiddle and WalkFast clips from `PlGkAJ.dat`. It scales playback by
+ground speed and preserves stride phase when changing gaits.
+
+The fighter origin stops at the ends of Battlefield's three connected
+main-floor lines in `coll_data` (x = -85.5 to 85.5, y = 0). The model can
+overhang the edge. Turns are immediate; there is no teeter, falling, jumping,
+platform traversal, combat or match loop. Without `--interactive`, the
+runner replays 700 controller samples through the same update and checks
+the crest position and exact images at ten checkpoints, including release,
+reversal and both edges.
+
 The Windows runner uses stock Vita3K's **windowed** SDL frontend (build 4221)
 and Vulkan. It copies the runtime into a temporary directory, creates a fresh
-portable profile and removes it on exit. The probe reads each displayed
+portable profile and removes it on exit. The noninteractive stage probe reads each displayed
 buffer during warm-up so Vita3K synchronizes it for CPU access. On frame 60
 it checks foreground and background samples, then exports the display buffer
 as RGBA. The runner checks the exact triangle rows or the full Battlefield

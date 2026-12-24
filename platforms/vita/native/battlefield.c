@@ -391,6 +391,21 @@ static int visit(unsigned char* joint, Mtx parent, unsigned* count, enum StageMo
     return 0;
 }
 
+static int find_symbol(unsigned char* archive, const char* name, unsigned char** root)
+{
+    unsigned char* data = archive + 32;
+    const unsigned char* symbols = data + word(archive + 4) + word(archive + 8) * 4;
+    unsigned public_count = word(archive + 12);
+    const char* names = (const char*) symbols + 8 * (public_count + word(archive + 16));
+    for (unsigned i = 0; i < public_count; ++i) {
+        const unsigned char* entry = symbols + i * 8;
+        if (strcmp(names + word(entry + 4), name)) continue;
+        *root = data + word(entry);
+        return 1;
+    }
+    return -14;
+}
+
 int load_archive(const char* path, unsigned char* archive, size_t capacity,
                  const unsigned char expected[32], const char* name, unsigned char** root)
 {
@@ -415,17 +430,32 @@ int load_archive(const char* path, unsigned char* archive, size_t capacity,
         unsigned char* target = data + word(field);
         memcpy(field, &target, sizeof(target));
     }
-    const unsigned char* symbols = reloc + reloc_count * 4;
-    unsigned public_count = word(archive + 12);
-    const char* names =
-        (const char*) symbols + 8 * (public_count + word(archive + 16));
-    for (unsigned i = 0; i < public_count; ++i) {
-        const unsigned char* entry = symbols + i * 8;
-        if (strcmp(names + word(entry + 4), name)) continue;
-        *root = data + word(entry);
-        return 1;
+    return find_symbol(archive, name, root);
+}
+
+static int main_floor(struct Floor* floor)
+{
+    unsigned char* collision;
+    if (find_symbol(archive, "coll_data", &collision) < 0) return -31;
+    const unsigned char* points = link_at(collision);
+    const unsigned char* lines = link_at(collision + 8);
+    // Battlefield's solid floor is the connected MapLine chain 0 -> 1 -> 5.
+    unsigned end = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        const unsigned char* line = lines + 16 * end;
+        const unsigned char* a = points + 8 * (word(line) >> 16);
+        const unsigned char* b = points + 8 * (word(line) & 0xffff);
+        if (!i) {
+            floor->left = floor->right = scalar(a);
+            floor->y = scalar(a + 4);
+        }
+        if (scalar(a) != floor->right || scalar(a + 4) != floor->y ||
+            scalar(b + 4) != floor->y || scalar(b) <= floor->right) return -31;
+        floor->right = scalar(b);
+        end = word(line + 4) & 0xffff;
+        if (end >= word(collision + 12)) return -31;
     }
-    return -14;
+    return 0;
 }
 
 int load_battlefield(const vita2d_color_vertex** vertices, enum StageMode mode)
@@ -483,8 +513,10 @@ int load_battlefield(const vita2d_color_vertex** vertices, enum StageMode mode)
     if (material_count != ARRAY_SIZE(materials) || mapped_count != 5770 * 3 ||
         reflected_count != 424 * 3)
         return -25;
-    if (mode == GigaBowser || mode == GigaIdle) {
-        result = load_giga_bowser(camera, mode == GigaIdle);
+    if (mode >= GigaBowser) {
+        struct Floor floor;
+        if (mode == GigaWalk && main_floor(&floor)) return -31;
+        result = load_giga_bowser(camera, mode >= GigaIdle, mode == GigaWalk ? &floor : NULL);
         if (result) return result;
     }
     return count;

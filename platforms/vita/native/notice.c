@@ -1,0 +1,336 @@
+#include "notice.h"
+#include <sysdolphin/baselib/archive.h>
+#include <sysdolphin/baselib/displayfunc.h>
+#include <sysdolphin/baselib/dobj.h>
+#include <sysdolphin/baselib/jobj.h>
+#include <sysdolphin/baselib/mobj.h>
+#include <sysdolphin/baselib/pobj.h>
+#include <sysdolphin/baselib/sislib_font.h>
+#include <sysdolphin/baselib/tobj.h>
+#include <dolphin/os.h>
+#include <dolphin/vi.h>
+#include <psp2/display.h>
+#include <vita2d.h>
+#include <string.h>
+#include "display_copy.h"
+#include "texture_swizzle.h"
+
+#define CHECK(x) do { if (!(x)) OSPanic(__FILE__, __LINE__, #x); } while (0)
+#define COUNT(a) (sizeof(a) / sizeof((a)[0]))
+int draw_overlay(uint64_t now);
+
+// The stock notice has 13 polygons. Convert the indexed DAT streams once,
+// before HSD loads the objects; the renderer never walks a command stream.
+typedef struct {
+    Vec3 pos;
+    float u, v;
+    GXColor color;
+    unsigned joint;
+} Point;
+
+typedef struct {
+    const void* key;
+    Point points[160];
+    struct { unsigned first, count; SceGxmPrimitiveType type; } parts[24];
+    unsigned count, parts_used;
+} Mesh;
+
+static Mesh meshes[13];
+static unsigned loaded, materials, objects, glyphs, frames;
+static struct { HSD_MObj* owner; vita2d_texture* image; } textures[16];
+static float scale_x, scale_y;
+static vita2d_texture* atlas;
+static vita2d_texture_vertex* batch;
+static unsigned used, tint;
+static uint64_t started, panel_time;
+
+static unsigned word(const u8* p) { return p[0] * 256 + p[1]; }
+
+void notice_mesh(HSD_Archive* a, HSD_PObjDesc* poly)
+{
+    CHECK(loaded < COUNT(meshes));
+    Mesh* mesh = &meshes[loaded++];
+    const u8* p = mesh->key = poly->display;
+    const u8* end = p + poly->n_display * 32;
+    while (p < end) {
+        unsigned primitive = *p++;
+        if (!primitive) continue;
+        CHECK((primitive == 0x98 || primitive == 0x90) && end - p >= 2);
+        unsigned n = word(p);
+        p += 2;
+        CHECK(n >= 3 && n <= COUNT(mesh->points) - mesh->count && mesh->parts_used < COUNT(mesh->parts));
+        unsigned part = mesh->parts_used++;
+        mesh->parts[part].first = mesh->count;
+        mesh->parts[part].count = n;
+        mesh->parts[part].type = primitive == 0x98 ? SCE_GXM_PRIMITIVE_TRIANGLE_STRIP : SCE_GXM_PRIMITIVE_TRIANGLES;
+        while (n--) {
+            Point* v = &mesh->points[mesh->count++];
+            for (HSD_VtxDescList* attr = poly->verts; attr->attr != GX_VA_NULL; ++attr) {
+                CHECK(p < end);
+                if (attr->attr_type == GX_DIRECT) {
+                    if (attr->attr == GX_VA_PNMTXIDX) {
+                        CHECK(*p % 3 == 0 && *p < 12);
+                        v->joint = *p++ / 3;
+                    } else {
+                        CHECK(attr->attr == GX_VA_CLR0 && attr->comp_type == GX_RGBA4 && end - p >= 2);
+                        v->color = (GXColor){(p[0] >> 4)*17, (p[0]&15)*17, (p[1] >> 4)*17, (p[1]&15)*17};
+                        p += 2;
+                    }
+                    continue;
+                }
+                CHECK(attr->attr_type == GX_INDEX8 && attr->frac < 24);
+                size_t off = (uintptr_t)attr->vertex - (uintptr_t)a->data;
+                CHECK(off < a->header.data_size && (*p + 1u) * attr->stride <= a->header.data_size - off);
+                const u8* src = (const u8*)attr->vertex + *p++ * attr->stride;
+                float unit = 1.0f / (1u << attr->frac);
+                if (attr->attr == GX_VA_POS) {
+                    CHECK(attr->stride == 6 && attr->comp_type == GX_S16);
+                    v->pos = (Vec3){(s16)word(src)*unit, (s16)word(src+2)*unit, (s16)word(src+4)*unit};
+                } else if (attr->attr == GX_VA_TEX0) {
+                    CHECK(attr->stride == 4 && attr->comp_type == GX_U16);
+                    v->u = word(src)*unit;
+                    v->v = word(src+2)*unit;
+                } else {
+                    CHECK(attr->attr == GX_VA_CLR0 && attr->stride == 4 && attr->comp_type == GX_RGBA8);
+                    memcpy(&v->color, src, 4);
+                }
+            }
+        }
+    }
+    CHECK(mesh->count);
+}
+
+static unsigned intensity(const u8* data, unsigned w, unsigned x, unsigned y)
+{
+    unsigned tile = (y / 8 * ((w + 7) / 8) + x / 8) * 32;
+    u8 pair = data[tile + (y & 7) * 4 + (x & 7) / 2];
+    return (x & 1 ? pair & 15 : pair >> 4) * 17;
+}
+
+void notice_material(HSD_MObj* m)
+{
+    HSD_TObj* t = m->tobj;
+    if (!t) return;
+    CHECK(materials < COUNT(textures) && !t->next && tobj_colormap(t) == TEX_COLORMAP_MODULATE);
+    CHECK(tobj_alphamap(t) == TEX_ALPHAMAP_MODULATE || !tobj_alphamap(t));
+    HSD_ImageDesc* im = t->imagedesc;
+    unsigned w = im->width, h = im->height;
+    vita2d_texture* image = vita2d_create_empty_texture(w, h);
+    CHECK(image && vita2d_texture_get_stride(image) == w * 4);
+    unsigned* pixels = vita2d_texture_get_datap(image);
+    int mirror = t->wrap_s == GX_MIRROR && t->wrap_t == GX_MIRROR;
+    CHECK(mirror || (t->wrap_s == GX_CLAMP && t->wrap_t == GX_CLAMP));
+    if (mirror) {
+        CHECK(melee_vita_swizzle_supported(w, h));
+        CHECK(!sceGxmTextureInitSwizzled(&image->gxm_tex, pixels, SCE_GXM_TEXTURE_FORMAT_A8B8G8R8, w, h, 0));
+        CHECK(!sceGxmTextureSetUAddrMode(&image->gxm_tex, SCE_GXM_TEXTURE_ADDR_MIRROR));
+        CHECK(!sceGxmTextureSetVAddrMode(&image->gxm_tex, SCE_GXM_TEXTURE_ADDR_MIRROR));
+    }
+    for (unsigned y = 0; y < h; ++y) {
+        for (unsigned x = 0; x < w; ++x) {
+            unsigned i = intensity(im->image_ptr, w, x, y);
+            unsigned rgb = t->tev ? 255 : i;
+            unsigned alpha = tobj_alphamap(t) ? i : 255;
+            if (t->tev && (t->tev->active & TOBJ_TEVREG_ACTIVE_ALPHA_TEV)) alpha = 255 - i;
+            pixels[mirror ? melee_vita_swizzle_index(x,y,w,h) : y*w+x] = RGBA8(rgb,rgb,rgb,alpha);
+        }
+    }
+    vita2d_texture_set_filters(image, SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
+    HSD_TOBJ_METHOD(t)->make_mtx(t);
+    textures[materials].owner = m;
+    textures[materials++].image = image;
+}
+
+void notice_init(void)
+{
+    CHECK(vita2d_init_advanced(1024 * 1024));
+    vita2d_set_clear_color(RGBA8(0,0,0,255));
+    atlas = vita2d_create_empty_texture(576, 648);
+    CHECK(atlas && vita2d_texture_get_stride(atlas) == 576 * 4);
+    unsigned* pixels = vita2d_texture_get_datap(atlas);
+    for (unsigned i = 0; i < COUNT(HSD_SisLib_FontAtlas); ++i) {
+        for (int y = 0; y < 36; ++y) {
+            for (int x = 0; x < 36; ++x) {
+                unsigned a = intensity(HSD_SisLib_FontAtlas[i].data, 32,
+                                       x < 2 ? 0 : x > 33 ? 31 : x - 2,
+                                       y < 2 ? 0 : y > 33 ? 31 : y - 2);
+                pixels[(i/16*36+y)*576+i%16*36+x] = RGBA8(255,255,255,a);
+            }
+        }
+    }
+    vita2d_texture_set_filters(atlas, SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
+}
+
+void notice_camera(Mtx44 p)
+{
+    CHECK((p[3][2] == -1 && p[3][3] == 0) || p[3][3] == 1);
+    scale_x = 362 * p[0][0];
+    scale_y = -272 * p[1][1];
+}
+
+static void project(Mtx m, Vec3 point, float* x, float* y)
+{
+    Vec3 v;
+    C_MTXMultVec(m, &point, &v);
+    CHECK(v.z < 0);
+    *x = 480 + scale_x * v.x / -v.z;
+    *y = 272 + scale_y * v.y / -v.z;
+}
+
+static void* vertices(unsigned size)
+{
+    void* p = vita2d_pool_memalign(size, 16);
+    CHECK(p);
+    return p;
+}
+
+static unsigned ink(GXColor c) { return RGBA8(c.r,c.g,c.b,c.a); }
+
+void notice_draw_object(HSD_DObj* d, Mtx view, Mtx model)
+{
+    HSD_PObj* p = d->pobj;
+    HSD_MObj* m = d->mobj;
+    HSD_TObj* t = m->tobj;
+    unsigned i = 0;
+    while (i < loaded && meshes[i].key != p->display) ++i;
+    CHECK(i < loaded && !p->next && m->mat);
+    Mesh* mesh = &meshes[i];
+    Mtx joints[4], node;
+    unsigned count = 0;
+    if ((p->flags & 0x3000) == POBJ_ENVELOPE) {
+        MtxPtr right = _HSD_mkEnvelopeModelNodeMtx(HSD_JObjGetCurrent(), node);
+        for (HSD_SList* l = p->u.envelope_list; l; l = l->next) {
+            HSD_Envelope* e = l->data;
+            CHECK(count < 4 && e && !e->next && e->weight == 1 && e->jobj);
+            HSD_JObjSetupMatrix(e->jobj);
+            Mtx tmp;
+            MtxPtr world = e->jobj->mtx;
+            if (right) {
+                CHECK(e->jobj->envelopemtx);
+                C_MTXConcat(world, e->jobj->envelopemtx, tmp);
+                C_MTXConcat(tmp, right, tmp);
+                world = tmp;
+            }
+            C_MTXConcat(view, world, joints[count++]);
+        }
+    } else {
+        C_MTXCopy(model, joints[count++]);
+    }
+    GXColor c = m->mat->diffuse;
+    c.a = m->mat->alpha * 255 + 0.5f;
+    if (t) {
+        for (i = 0; i < materials && textures[i].owner != m; ++i) {}
+        CHECK(i < materials);
+        vita2d_texture_vertex* v = vertices(mesh->count * sizeof(*v));
+        for (unsigned j = 0; j < mesh->count; ++j) {
+            Point* pt = &mesh->points[j];
+            CHECK(pt->joint < count);
+            project(joints[pt->joint], pt->pos, &v[j].x, &v[j].y);
+            v[j].z = 0;
+            v[j].u = t->mtx[0][0]*pt->u + t->mtx[0][1]*pt->v + t->mtx[0][3];
+            v[j].v = t->mtx[1][0]*pt->u + t->mtx[1][1]*pt->v + t->mtx[1][3];
+        }
+        for (unsigned j = 0; j < mesh->parts_used; ++j)
+            vita2d_draw_array_textured(textures[i].image, mesh->parts[j].type,
+                                       v + mesh->parts[j].first, mesh->parts[j].count, ink(c));
+    } else {
+        vita2d_color_vertex* v = vertices(mesh->count * sizeof(*v));
+        for (unsigned j = 0; j < mesh->count; ++j) {
+            Point* pt = &mesh->points[j];
+            CHECK(pt->joint < count);
+            project(joints[pt->joint], pt->pos, &v[j].x, &v[j].y);
+            v[j].z = 0;
+            v[j].color = ink(m->rendermode & RENDER_VERTEX ? pt->color : c);
+        }
+        for (unsigned j = 0; j < mesh->parts_used; ++j)
+            vita2d_draw_array(mesh->parts[j].type, v + mesh->parts[j].first, mesh->parts[j].count);
+    }
+    ++objects;
+}
+
+void notice_background(Mtx view, GXColor color, float l, float t, float r, float b, float z)
+{
+    float x, y, x1, y1;
+    project(view, (Vec3){l,t,z}, &x, &y);
+    project(view, (Vec3){r,b,z}, &x1, &y1);
+    vita2d_draw_rectangle(x, y, x1-x, y1-y, ink(color));
+}
+
+void notice_flush_text(void)
+{
+    if (used) vita2d_draw_array_textured(atlas, SCE_GXM_PRIMITIVE_TRIANGLES, batch, used, tint);
+    used = 0;
+}
+
+void notice_glyph(Mtx view, GXColor color, unsigned glyph, float l, float t, float r, float b,
+                  float z, float u0, float v0, float u1, float v1)
+{
+    CHECK(glyph < COUNT(HSD_SisLib_FontAtlas));
+    if (used && (ink(color) != tint || used == 6*128)) notice_flush_text();
+    if (!used) {
+        batch = vertices(6 * 128 * sizeof(*batch));
+        tint = ink(color);
+    }
+    unsigned x = (glyph % 16)*36 + 2, y = (glyph / 16)*36 + 2;
+    vita2d_texture_vertex* v = batch + used;
+    for (unsigned i = 0; i < 4; ++i) {
+        project(view, (Vec3){i & 1 ? r : l, i & 2 ? b : t, z}, &v[i].x, &v[i].y);
+        v[i].z = 0;
+        v[i].u = (x + 32*(i & 1 ? u1 : u0)) / 576;
+        v[i].v = (y + 32*(i & 2 ? v1 : v0)) / 648;
+    }
+    v[4] = v[2];
+    v[5] = v[1];
+    used += 6;
+    ++glyphs;
+}
+
+void notice_begin(void)
+{
+    started = sceKernelGetProcessTimeWide();
+    objects = glyphs = 0;
+    vita2d_start_drawing();
+    vita2d_clear_screen();
+}
+
+void notice_black(void)
+{
+    notice_begin();
+    vita2d_end_drawing();
+    vita2d_wait_rendering_done();
+    vita2d_swap_buffers();
+    CHECK(!sceGxmDisplayQueueFinish());
+}
+
+void notice_present(void)
+{
+    CHECK(!used);
+    if (frames >= 31) CHECK(objects && glyphs && loaded == COUNT(meshes));
+    MARK(panel);
+    CHARGE(draw, started);
+    if (frames < 272) panel_time = started;
+    CHECK(!draw_overlay(panel_time));
+    CHARGE(overlay, panel);
+    MARK(fence);
+    vita2d_end_drawing();
+    vita2d_wait_rendering_done();
+    CHARGE(finish, fence);
+    MARK(swap);
+    vita2d_swap_buffers();
+    CHECK(!sceGxmDisplayQueueFinish());
+    CHARGE(submit, swap);
+    ++frames;
+    if (frames <= 272) {
+        test_presented(sceKernelGetProcessTimeWide());
+    } else {
+        // Prime emulator readback only after the timed frames.
+        SceDisplayFrameBuf fb = { .size = sizeof(fb) };
+        CHECK(!sceDisplayGetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME) && fb.base);
+        (void)*(volatile unsigned*)fb.base;
+    }
+}
+
+void notice_finish(void)
+{
+    CHECK(frames == 278 && objects && glyphs && loaded == 13);
+}

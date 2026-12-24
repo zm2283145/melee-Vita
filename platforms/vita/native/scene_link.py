@@ -84,30 +84,30 @@ def bound_dispatch(root):
     dispatch.write_text(text, encoding="utf-8")
     scene = gm / "gmscene.c"
     text = scene.read_text(encoding="utf-8")
-    start = text.index("            HSD_PerfSetCPUTime();", text.index("void gm_801A4D34("))
-    text = text[:start] + """            HSD_PerfSetCPUTime();
-            if (temp_r25->unk_0 != 1 || temp_r25->unk_8 != 1)
-                OSPanic(__FILE__, __LINE__, "unexpected tick counters");
-            return;
+    start = text.index("    }\n    HSD_VIWaitXFBFlush();", text.index("void gm_801A4D34("))
+    text = text[:start] + """        if (temp_r25->unk_0 != temp_r25->unk_8 || !temp_r25->unk_4)
+            OSPanic(__FILE__, __LINE__, "unexpected frame counters");
+        if (temp_r25->unk_4 == 272) {
+            extern int test_ticks;
+            test_ticks = temp_r25->unk_0;
+            break;
         }
-    }
-    OSPanic(__FILE__, __LINE__, "no card update");
-""" + text[text.index("\n}", start):]
+""" + text[start:]
     text = text.replace("    lbCardGame_InitScene();", """    lbCardGame_InitScene();
     extern void check_card_model(int);
     check_card_model(0);""")
-    for call in ("gm_801A4970(&temp_r25->unk_10.db_input);", "db_CheckScreenshot();"):
+    for call in ("gm_801A4970(&temp_r25->unk_10.db_input);", "db_CheckScreenshot();", "OSCheckActiveThreads();"):
         text = text.replace(call, 'OSPanic(__FILE__, __LINE__, "unexpected debug tick");')
     scene.write_text(text, encoding="utf-8")
+    screenshot = root / "src/melee/db/dbscreenshot.c"
+    text = screenshot.read_text(encoding="utf-8")
+    start = text.index("        HSD_VIWaitXFBFlush();", text.index("void db_TakeScreenshotIfPending("))
+    screenshot.write_text(text[:start] + '        OSPanic(__FILE__, __LINE__, "unexpected USB screenshot");\n' +
+                          text[start:], encoding="utf-8")
     card = gm / "gmscmemcard.c"
     text = card.read_text(encoding="utf-8")
     start = text.index("        if (HSD_PadCopyStatus->trigger", text.index("void gm_Scene_MemCard_OnFrame"))
     text = text[:start] + '        OSPanic(__FILE__, __LINE__, "unexpected card debug input");\n' + text[start:]
-    start = text.index("    case 1:", text.index("    switch (enter_data.decision)"))
-    text = text[:start] + """    default:
-        OSPanic(__FILE__, __LINE__, "unexpected initial card decision");
-    }
-""" + text[text.index("\n}", start):]
     result = "        gmMainLib_8015FA34(temp_r29);"
     if text.count(result) != 1:
         raise ValueError("card result check")
@@ -119,7 +119,7 @@ def bound_dispatch(root):
         unit.write("""
 int test_card_update(void)
 {
-    return !enter_data.unk0.chan && enter_data.decision == tickDecision_1 &&
+    return !enter_data.unk0.chan && enter_data.decision == tickDecision_5 &&
            enter_data.unk8.mode_id == GM_OPENING_MV && !gm_804D6870 && gm_804D6872 == 6;
 }
 """)
@@ -146,26 +146,93 @@ int test_card_archives(void)
         if not n:
             raise ValueError(name)
     dvd.write_text(text, encoding="utf-8")
-    # Registration and simulation are live. Stop before the first render pass.
-    for unit, methods in (("mobj", ("MObjSetupTev", "HSD_MObjSetup")),
-                          ("pobj", ("PObjSetupMtx", "HSD_PObjDisp"))):
-        path = root / f"src/sysdolphin/baselib/{unit}.c"
-        text = path.read_text(encoding="utf-8")
-        for method in methods:
-            start = text.index("\n{", text.index(f"void {method}(")) + 2
-            text = text[:start] + f'\n    OSPanic(__FILE__, __LINE__, "unexpected draw: {method}");' + text[start:]
-        path.write_text(text, encoding="utf-8")
-    for unit, call in (("melee/if/textdraw.c", "HSD_FogSet(NULL);"),
-                       ("sysdolphin/baselib/hsd_3910.c", "if (HSD_CObjSetCurrent(gobj->hsd_obj))")):
-        path = root / "src" / unit
-        text = path.read_text(encoding="utf-8")
-        if text.count(call) != 1:
-            raise ValueError(call)
-        path.write_text(text.replace(call, 'OSPanic(__FILE__, __LINE__, "unexpected draw during setup");\n        ' + call),
-                        encoding="utf-8")
+    path = root / "src/melee/if/textdraw.c"
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text.replace("DevText_Draw(text);",
+        'OSPanic(__FILE__, __LINE__, "unexpected debug text");'), encoding="utf-8")
 
 
-def build(repo, sdk, revision, output, test, dispatch=False):
+def direct_notice(root, main):
+    """Keep the original scheduler, camera traversal, Z lists and SIS layout."""
+    base = root / "src/sysdolphin/baselib"
+    gm = root / "src/melee/gm"
+
+    def section(text, first, after, replacement):
+        start = text.index(first)
+        return text[:start] + replacement + text[text.index(after, start):]
+
+    def adapt(path, edits):
+        text = path.read_text(encoding="utf-8")
+        for edit in edits:
+            if len(edit) == 3:
+                text = section(text, *edit)
+            else:
+                if text.count(edit[0]) != 1:
+                    raise ValueError((path, edit[0]))
+                text = text.replace(*edit)
+        path.write_text('#include "notice.h"\n' + text, encoding="utf-8")
+
+    main = section(main, "    HSD_SetInitParameter(HSD_INIT_XFB", "    HSD_SetInitParameter(HSD_INIT_HEAP", "")
+    main = section(main, "    HSD_AllocateXFB(", "    *HSD_RandSeedPtr", "    HSD_InitComponent();\n")
+    main = section(main, "    HSD_VISetUserPostRetraceCallback", "    lbMemory_8001564C",
+                   "    VISetPostRetraceCallback(&gmMain_8015FDA0);\n")
+    # The handheld has no selectable component-video cable or fog state.
+    adapt(gm / "gm_1A3F.c", [("VIGetDTVStatus() != 0", "NoticeDisplayModes > 1")])
+    adapt(gm / "gmcameramode.c", [("GXGetTexBufferSize(640, 480, 4, 0, 0)", "640 * 480 * sizeof(u16)")])
+    adapt(root / "src/melee/if/textdraw.c", [("        HSD_FogSet(NULL);", "")])
+    adapt(root / "src/melee/lb/lb_0195.c", [
+        ("        VISetBlack(1);\n        VIFlush();", "        notice_black();"),
+        ("    if (lb_804329F0.x48 != 0) {", "    lb_804329F0.x48 = 1;",
+         "    vita_input_schedule(lb_804329F0.x40, fn_800195FC);\n"),
+        ("        OSCancelAlarm(&lb_804329F0.alarm);", "        vita_input_schedule(0, NULL);")])
+    adapt(base / "initialize.c", [
+        ("    HSD_OSInit();", "    HSD_DVDInit();", "    HSD_OSInit();\n    notice_init();\n")])
+    adapt(gm / "gmscene.c", [
+        ("        GXInvalidateVtxCache();", "        HSD_GObj_80390FC0();", "        notice_begin();\n"),
+        ("        HSD_VICopyXFBAsync(HSD_RP_SCREEN);", "        notice_present();"),
+        ("    HSD_VIWaitXFBFlush();", "    notice_finish();"),
+        ("temp_r25->unk_4 == 272", "temp_r25->unk_4 == 278")])
+    adapt(base / "cobj.c", [
+        ("    HSD_RenderPass render_pass;\n    bool result;", "    Mtx44 p;"),
+        ("    render_pass = HSD_GetCurrentRenderPass();", "\n}",
+         """    _HSD_ZListClear();
+    current = cobj;
+    makeProjectionMtx(cobj, p);
+    notice_camera(p);
+    HSD_CObjSetupViewingMtx(cobj);
+    return true;""")])
+    adapt(base / "dobj.c", [
+        ("    HSD_PObj* p;\n\n    HSD_MObjSetCurrent", "\n}", "    notice_draw_object(dobj, vmtx, pmtx);")])
+    adapt(base / "pobj.c", [("    HSD_POBJ_INFO(&hsdPObj)->disp =", "    HSD_POBJ_INFO(&hsdPObj)->load =", "")])
+    adapt(base / "mobj.c", [
+        ("        HSD_MObjCompileTev(mobj);", "        notice_material(mobj);"),
+        ("    HSD_MOBJ_INFO(&hsdMObj)->setup =", "    HSD_MOBJ_INFO(&hsdMObj)->load =", ""),
+        ("    HSD_MOBJ_INFO(&hsdMObj)->make_texp =", "\n}", "")])
+    adapt(base / "tobj.c", [("    HSD_TOBJ_INFO(&hsdTObj)->make_texp = TObjMakeTExp;", "")])
+    adapt(base / "hsd_3A76.c", [
+        ("        if (gobj != NULL) {\n            if (text->x4C", "        // first quad",
+         """        if (!gobj) OSPanic(__FILE__, __LINE__, "unsupported non-scene SIS text");
+        HSD_CObjGetViewingMtx(HSD_CObjGetCurrent(), m);
+        if (text->render_callback) text->render_callback(gobj);
+"""),
+        ("            GXSetTevAlphaIn(", "        if (text->x4E != 0)",
+         """            notice_background(m, text->bg_color, min_x, -min_y, max_x, -max_y, text->pos_z);
+        }
+"""),
+        ("                                        if (glyph_idx < 0x4000U) {\n                                            GXInitTexObj",
+         "                                glyph_draw_done:",
+         """                                        if (glyph_idx >= 0x4000U)
+                                            OSPanic(__FILE__, __LINE__, "unsupported external glyph");
+                                        notice_glyph(m, text->active_color, tex_offset, glyph_x, -quad_top,
+                                            quad_right, -quad_bottom, text->pos_z, uv_left, uv_top, uv_right, uv_bottom);
+                                    }
+"""),
+        ("            HSD_StateInvalidate(-1);", "            notice_flush_text();")])
+    return main
+
+
+def build(repo, sdk, revision, output, test, dispatch=False, reference=False):
+    direct = dispatch and not reference
     output.mkdir(parents=True, exist_ok=True)
     graph = output / "scenes.o"
     unresolved = output / "unresolved.txt"
@@ -194,6 +261,7 @@ def build(repo, sdk, revision, output, test, dispatch=False):
                         "libs/dolphin/src/dolphin/gx/GXAttr.c",
                         "libs/dolphin/src/dolphin/gx/GXMisc.c",
                         "libs/dolphin/src/dolphin/gx/GXTexture.c",
+                        "libs/dolphin/src/dolphin/gx/GXTev.c",
                         "libs/dolphin/src/dolphin/gx/__gx.h",
                         "libs/dolphin/src/dolphin/vi/vi.c",
                         "libs/dolphin/src/dolphin/dvd",
@@ -272,17 +340,22 @@ static inline long DVDGetDriveStatus(void) { return vita_dvd_pending() ? 1 : 0; 
         misc = (gx / "GXMisc.c").read_text(encoding="utf-8")
         scalar = [fifo[fifo.index("void GXInitFifoBase("):fifo.index("void GXSetCPUFifo(")],
                   light[light.index("struct __GXLightObjInt_struct {"):light.index("void GXInitLightAttn(")]]
-        for unit, name in ((light, "GXInitLightAttn"), (light, "GXInitLightPos"),
+        tev = (gx / "GXTev.c").read_text(encoding="utf-8")
+        for unit, name in ((tev, "GXSetTevOp"), (light, "GXInitLightAttn"), (light, "GXInitLightPos"),
                            (light, "GXInitLightDir"), (light, "GXInitLightColor"),
                            (attr, "GXClearVtxDesc"), (misc, "GXSetMisc")):
             start = unit.index(f"void {name}(")
-            scalar.append(unit[start:unit.index("\n}", start) + 2])
+            body = unit[start:unit.index("\n}", start) + 2]
+            if name == "GXClearVtxDesc":
+                body = body.replace("gx->vcdLo = 0;", "vita_clear_desc();\n    gx->vcdLo = 0;")
+            scalar.append(body)
         texture = (gx / "GXTexture.c").read_text(encoding="utf-8")
         scalar.append(texture[texture.index("static void __GXGetTexTileShift("):
                               texture.index("void __GetImageTileCount(")].replace(
                                   "__cntlzw(", "__builtin_clz("))
         (root / "gx_scalar.inc").write_text("\n".join(scalar), encoding="utf-8")
         native = Path(__file__).resolve().parent
+        shutil.copyfile(native.parent / "game/texture_swizzle.h", root / "texture_swizzle.h")
         scalar_math(root)
         archive = root / "src/melee/lb/lbarchive.c"
         text = archive.read_text(encoding="utf-8")
@@ -293,8 +366,15 @@ static inline long DVDGetDriveStatus(void) { return vita_dvd_pending() ? 1 : 0; 
             "    while (true) {\n        symbol = HSD_ArchiveGetExtern",
             "    extern void vita_notice_camera(HSD_Archive*);\n    vita_notice_camera(archive);\n"
             "    while (true) {\n        symbol = HSD_ArchiveGetExtern"), encoding="utf-8")
-        for name in ("startup.c", "crash.c", "gx_startup.c", "display_copy.c", "display_copy.h",
-                     "audio_startup.c", "audio_startup.h", "ax_native.c", "reverb_std.h",
+        # Redirect only the SIS immediate FIFO writers; HSD still supplies every vertex.
+        sis = root / "src/sysdolphin/baselib/hsd_3A76.c"
+        text = sis.read_text(encoding="utf-8")
+        for call in ("GXPosition3f32", "GXTexCoord2f32", "GXEnd"):
+            text = text.replace(call + "(", "vita_" + call + "(")
+        if not direct:
+            sis.write_text('#include "gx_draw.h"\n' + text, encoding="utf-8")
+        for name in ("startup.c", "crash.c", "gx_startup.c", "gx_draw.c", "gx_draw.h", "overlay.c", "display_copy.c", "display_copy.h",
+                     "notice.c", "notice.h", "audio_startup.c", "audio_startup.h", "ax_native.c", "reverb_std.h",
                      "toy_storage.h", "sound_data.h", "card_storage.c", "archive_data.c"):
             shutil.copyfile(native / name, root / name)
         toy = root / "src/melee/ty/toy.c"
@@ -389,8 +469,8 @@ static inline long DVDGetDriveStatus(void) { return vita_dvd_pending() ? 1 : 0; 
                  "-Ilibs/dolphin/src/dolphin/ax",
                  "-fno-short-enums", "-ffp-contract=off", "-I.", "-Isrc", "-Isrc/melee",
                  "-Isrc/sysdolphin", "-Ilibs/dolphin/include", "-Ilibs/doldecomp/include"]
-        # These require the original DOL font tables and MSL FILE internals.
-        # Leave the references unresolved, never supply empty atlases or callbacks.
+        # DVDInit loads the SIS atlas from the DOL. Debug fonts and MSL FILE
+        # internals are still unavailable.
         external = {root / "src/sysdolphin/baselib" / name for name in
                     ("debug.c", "hsd_3915.c", "sislib_font.c")}
         sources = sorted(path.relative_to(root) for pattern in (
@@ -403,9 +483,18 @@ static inline long DVDGetDriveStatus(void) { return vita_dvd_pending() ? 1 : 0; 
         if main.count("int main(void)") != 1:
             raise ValueError("unexpected original entry")
         if test:
+            if not reference:
+                flags.append("-DVITA_MIXER")
+                # Preserve AX voice admission and callbacks, not DSP command lists.
+                ax = ax_dir / "AX.c"
+                ax.write_text(ax.read_text(encoding="utf-8").replace(
+                    "    __AXClInit();", "").replace("    __AXClQuit();", ""), encoding="utf-8")
             if dispatch:
                 bound_dispatch(root)
                 flags.append("-DTEST_DISPATCH")
+                if direct:
+                    main = direct_notice(root, main)
+                    flags.append("-DDIRECT_NOTICE")
             # Keep the ELF within the Windows vita-elf-create converter's limits.
             flags.append("-flto")
             prefix, boundary, _ = main.partition("    gm_801A4510();")
@@ -542,15 +631,23 @@ int main(int argc, char** argv)
                         Path("calendar.c"), Path("card_storage.c"), Path("archive_data.c")))
         sources.extend(sorted(path.relative_to(root) for path in ax_dir.glob("AX*.c")))
         sources.extend((fx / name).relative_to(root) for name in ("axfx.c", "delay.c", "reverb_std.c"))
-        sources.extend(map(Path, ("startup.c", "crash.c", "gx_startup.c", "display_copy.c", "ax_native.c",
+        sources.extend(map(Path, ("startup.c", "crash.c", "gx_startup.c", "gx_draw.c", "overlay.c", "display_copy.c", "ax_native.c",
                                   "audio_startup.c", "libs/dolphin/src/dolphin/ar/arq.c",
                                   "dvdfs.c", "ntsc.c", "src/melee/db/dbinit.c",
                                   "libs/dolphin/src/dolphin/pad/PadClamp.c")))
+
+        if direct:
+            sources = [p for p in sources if p.name not in ("gx_startup.c", "gx_draw.c", "display_copy.c")]
+            sources.append(Path("notice.c"))
+        if test and not reference:
+            sources = [p for p in sources if p.name not in ("AXOut.c", "AXCL.c")]
 
         def compile_unit(path):
             obj = path.with_suffix(".o")
             abi = ["-fno-strict-aliasing"] if path.parent.name == "ax" or path.name in (
                 "ax_native.c", "toy.c", "synth.c", "axdriver.c") else []
+            if path.name == "overlay.c" and not direct:
+                abi.append("-DVITA_XFB")
             result = subprocess.run([gcc, *flags, *abi, "-c", path, "-o", obj], cwd=root,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             return obj, result
@@ -564,9 +661,9 @@ int main(int argc, char** argv)
             raise SystemExit(f"{len(failed)}/{len(sources)} failed: {failed[:6]}; see {log}")
         objects = root / "objects.rsp"
         objects.write_text("".join(f"{obj.as_posix()}\n" for obj, _ in results))
-        libs = ["-lm", "-lSceLibKernel_stub", "-lSceSysmem_stub", "-lSceProcessmgr_stub",
+        libs = ["-lvita2d", "-lm", "-lSceLibKernel_stub", "-lSceSysmem_stub", "-lSceProcessmgr_stub",
                 "-lSceDisplay_stub", "-lSceCtrl_stub", "-lSceIofilemgr_stub", "-lSceGxm_stub",
-                "-lSceAudio_stub", "-lSceAppMgr_stub"]
+                "-lSceAudio_stub", "-lSceAppMgr_stub", "-lSceCommonDialog_stub"]
         link = [gcc, "-fno-short-enums", "-Wl,--gc-sections", "-Wl,-q",
                 "-Wl,-z,max-page-size=4096", "-Wl,-z,nocopyreloc"]
         if test:
@@ -575,6 +672,13 @@ int main(int argc, char** argv)
                                         cwd=root, stderr=log, stdout=log)
             if result.returncode:
                 raise SystemExit(f"Boot dependency link failed. See {output / 'link.log'}")
+            if direct:
+                symbols = subprocess.check_output([nm, output / "native.elf"], text=True)
+                forbidden = re.findall(r"^\w+ [Tt] ((?:GX[A-Z]|DSP[A-Z]|HSD_VICopy|HSD_MObjCompileTev|"
+                                       r"__AXNextFrame|__AXWriteToCommandList|vita_vi_latch)\w*)", symbols, re.M)
+                if forbidden or not all(f" T {s}\n" in symbols for s in
+                                        ("sceGxmDraw", "sceAudioOutOutput", "sceCtrlPeekBufferPositive", "sceIoPread")):
+                    raise SystemExit(f"Unexpected direct guest platform linkage: {forbidden}")
             return
         subprocess.run([ld, "-r", "--gc-sections", "-u", "main", "@objects.rsp",
                         "-o", graph], cwd=root, check=True)
@@ -601,6 +705,8 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--boot-dependencies", action="store_true")
     parser.add_argument("--boot-dispatch", action="store_true")
+    parser.add_argument("--reference-display", action="store_true")
     args = parser.parse_args()
     build(args.repo.resolve(), args.sdk.resolve(), args.revision, args.output.resolve(),
-          args.boot_dependencies or args.boot_dispatch, args.boot_dispatch)
+          args.boot_dependencies or args.boot_dispatch or args.reference_display,
+          args.boot_dispatch or args.reference_display, args.reference_display)

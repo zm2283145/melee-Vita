@@ -4,18 +4,30 @@
 #include <dolphin/ar.h>
 #include <__ax.h>
 #include "audio_startup.h"
+#include "display_copy.h"
+#include <psp2/kernel/processmgr.h>
 #include <string.h>
 
-enum { Samples = 160, PortSamples = 64 };
+enum { Samples = 160 };
 _Static_assert(sizeof(AXPB) == 0xc0, "AX parameter block stride");
 
+#ifdef VITA_MIXER
+enum { PortSamples = VitaPacket };
+static uint64_t next_block;
+static void (*frame_callback)(void);
+static s16 buffers[2][Samples * 2];
+u32 __AXClMode;
+#else
+enum { PortSamples = 64 };
 static DSPTaskInfo* bound;
 static DSPTaskInfo* active;
-static BOOL initialized, address_pending, busy, running, polling;
+static BOOL initialized, address_pending, busy;
 static AIDCallback callback;
+static OSTime deadline;
+#endif
+static BOOL running, polling;
 static const s16* dma;
 static const s16* last;
-static OSTime deadline;
 static u32 frames;
 static s16 packet[PortSamples * 2];
 static unsigned filled;
@@ -74,7 +86,89 @@ static void mix(AXPB* pb, s32* stereo, long* aux[2])
     a->currentAddressLo = pos;
 }
 
-// AXCL's default stereo list. Reject other modes and effects before mixing.
+static void stereo_frame(s16* out, long* aux[2], long* returns[2])
+{
+    AXPB* voices = __AXGetPBs();
+    AXSPB* studio = (AXSPB*) __AXGetStudio();
+    s32 stereo[Samples * 2];
+    s32 left, right;
+    memcpy(&left, &studio->dpopLHi, sizeof(left));
+    memcpy(&right, &studio->dpopRHi, sizeof(right));
+    for (int i = 0; i < Samples; ++i) {
+        stereo[2 * i] = left + i * studio->dpopLDelta;
+        stereo[2 * i + 1] = right + i * studio->dpopRDelta;
+    }
+    for (int i = 0; i < AX_MAX_VOICES; ++i) mix(&voices[i], stereo, aux);
+    for (int bus = 0; bus < 2; ++bus) {
+        if (!returns[bus]) continue;
+        for (int i = 0; i < Samples; ++i) {
+            stereo[2 * i] += returns[bus][i];
+            stereo[2 * i + 1] += returns[bus][Samples + i];
+        }
+    }
+    for (int i = 0; i < Samples * 2; ++i) out[i] = clip(stereo[i]);
+    last = out;
+    ++frames;
+}
+
+#ifdef VITA_MIXER
+static long* sends[2];
+static long* returns[2];
+
+static void route(void)
+{
+    u32 src[2], dst[2];
+    __AXGetAuxAInput(&src[0]);
+    __AXGetAuxBInput(&src[1]);
+    __AXGetAuxAOutput(&dst[0]);
+    __AXGetAuxBOutput(&dst[1]);
+    for (int i = 0; i < 2; ++i) {
+        sends[i] = (long*)src[i];
+        returns[i] = src[i] ? (long*)dst[i] : NULL;
+    }
+}
+
+// Retain the source voice-stealing threshold for stereo and enabled aux buses.
+u32 __AXGetCommandListCycles(void)
+{
+    return 0x1A9 + 0x2E44 + 0x546 + 0x2710 + 2 + 0xDED * (!!sends[0] + !!sends[1]);
+}
+
+void AXRegisterCallback(void (*cb)(void)) { frame_callback = cb; }
+
+void __AXOutInit(void)
+{
+    if (running || !AICheckInit() || !vita_aram()) OSPanic(__FILE__, __LINE__, "mixer startup");
+    frames = filled = 0;
+    last = NULL;
+    frame_callback = NULL;
+    route();
+    next_block = sceKernelGetProcessTimeWide() + 5000;
+    running = TRUE;
+}
+
+void __AXOutQuit(void)
+{
+    AIStopDMA();
+    frame_callback = NULL;
+}
+
+static void render_block(void)
+{
+    if (__AXClMode) OSPanic(__FILE__, __LINE__, "unsupported audio layout");
+    __AXSyncPBs(0);
+    __AXPrintStudio();
+    for (int i = 0; i < 2; ++i)
+        if (sends[i]) memset(sends[i], 0, Samples * 3 * sizeof(long));
+    stereo_frame(buffers[frames & 1], sends, returns);
+    __AXServiceCallbackStack();
+    __AXProcessAux();
+    if (frame_callback) frame_callback();
+    route();
+    dma = last;
+}
+#else
+// Reference target only: AXCL's default stereo list.
 static void execute(const u16* cl)
 {
     AXPB* voices = __AXGetPBs();
@@ -96,27 +190,9 @@ static void execute(const u16* cl)
     if (*cmd != 14 || pair(cmd[1], cmd[2]) != (u32) surround || cmd[5] != 15)
         OSPanic(__FILE__, __LINE__, "unsupported AX output");
     s16* out = (s16*) pair(cmd[3], cmd[4]);
-    s32* stereo = (s32*) active->dram_mmem_addr;
-    // __AXPrintStudio stores native 32-bit volumes across each high/low pair.
-    s32 left, right;
-    memcpy(&left, &studio->dpopLHi, sizeof(left));
-    memcpy(&right, &studio->dpopRHi, sizeof(right));
-    for (int i = 0; i < Samples; ++i) {
+    for (int i = 0; i < Samples; ++i)
         if (surround[i]) OSPanic(__FILE__, __LINE__, "AX surround");
-        stereo[2 * i] = left + i * studio->dpopLDelta;
-        stereo[2 * i + 1] = right + i * studio->dpopRDelta;
-    }
-    for (int i = 0; i < AX_MAX_VOICES; ++i) mix(&voices[i], stereo, aux);
-    for (int bus = 0; bus < 2; ++bus) {
-        if (!returns[bus]) continue;
-        for (int i = 0; i < Samples; ++i) {
-            stereo[2 * i] += returns[bus][i];
-            stereo[2 * i + 1] += returns[bus][Samples + i];
-        }
-    }
-    for (int i = 0; i < Samples * 2; ++i) out[i] = clip(stereo[i]);
-    last = out;
-    ++frames;
+    stereo_frame(out, aux, returns);
 }
 
 void vita_ax_bind(DSPTaskInfo* task)
@@ -184,6 +260,7 @@ void AIInitDMA(u32 address, u32 bytes)
     if (!address || bytes != Samples * 4) OSPanic(__FILE__, __LINE__, "AX DMA buffer");
     dma = (const s16*) address;
 }
+#endif
 
 static void submit(void)
 {
@@ -198,6 +275,7 @@ static void submit(void)
     }
 }
 
+#ifndef VITA_MIXER
 void AIStartDMA(void)
 {
     if (!active || !dma || !callback || running) OSPanic(__FILE__, __LINE__, "AX DMA start");
@@ -205,6 +283,7 @@ void AIStartDMA(void)
     submit();
     running = TRUE;
 }
+#endif
 
 void AIStopDMA(void)
 {
@@ -215,21 +294,37 @@ void AIStopDMA(void)
         filled = 0;
     }
     dma = NULL;
+#ifdef VITA_MIXER
+    vita_audio_drain();
+#endif
 }
 
 void vita_audio_poll(void)
 {
-    if (!running || polling || OSGetTime() < deadline) return;
+    if (!running || polling) return;
+#ifdef VITA_MIXER
+    // Defer work, without advancing the clock, while the device owns all slots.
+    if (sceKernelGetProcessTimeWide() < next_block || vita_audio_full()) return;
+#else
+    if (OSGetTime() < deadline) return;
+#endif
+    MARK(audio);
     polling = TRUE;
     BOOL level = OSDisableInterrupts();
     if (level) {
+#ifdef VITA_MIXER
+        next_block += 5000;
+        render_block();
+#else
         deadline += OSMillisecondsToTicks(5);
         callback();
         if (dma != last) OSPanic(__FILE__, __LINE__, "AX buffer rotation");
+#endif
         submit();
     }
     OSRestoreInterrupts(level);
     polling = FALSE;
+    CHARGE(audio, audio);
 }
 
 u32 vita_audio_frames(void) { return frames; }

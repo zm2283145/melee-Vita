@@ -5,9 +5,15 @@
 #include <dolphin/os/OSAlarm.h>
 #include <dolphin/pad.h>
 #include <dolphin/vi.h>
+#pragma push_macro("TRUE")
+#pragma push_macro("FALSE")
+#include <sysdolphin/baselib/sislib_font.h>
+#pragma pop_macro("FALSE")
+#pragma pop_macro("TRUE")
 #include <psp2/ctrl.h>
 #include <psp2/appmgr.h>
 #include <psp2/display.h>
+#include <psp2/io/fcntl.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
 #include <errno.h>
@@ -24,7 +30,7 @@ enum { MemSize = 24 * 1024 * 1024, DiscSize = 1459978240 };
 u8* vita_mem1;
 static OSTime epoch;
 static u32 first_vblank;
-static FILE* disc;
+static SceUID disc = -1;
 static const char card_dir[] = "ux0:data/MLNAT0001-card";
 static unsigned long reset_code;
 static u32 progressive;
@@ -106,6 +112,20 @@ OSTick OSGetTick(void) { return (OSTick) OSGetTime(); }
 static OSTime deadline;
 static BOOL enabled, initialized, delivering;
 
+#ifdef DIRECT_NOTICE
+static void (*input_tick)(void);
+static uint64_t input_epoch, input_period, input_count;
+
+void vita_input_schedule(s64 period, void (*tick)(void))
+{
+    if (period < 0 || (!!period != !!tick)) OSPanic(__FILE__, __LINE__, "input timer");
+    input_tick = tick;
+    input_epoch = sceKernelGetProcessTimeWide();
+    input_period = period;
+    input_count = 1;
+}
+#endif
+
 static void SetTimer(OSAlarm* alarm) { deadline = alarm->fire; }
 static OSTime __OSGetSystemTime(void) { return elapsed(); }
 static OSTime __OSTimeToSystemTime(OSTime time) { return time - epoch; }
@@ -124,6 +144,14 @@ static void poll_alarms(void)
 {
     if (!enabled || delivering) return;
     delivering = TRUE;
+#ifdef DIRECT_NOTICE
+    // Retain fractional microseconds across samples. Never discard an elapsed tick.
+    uint64_t now = sceKernelGetProcessTimeWide();
+    while (input_tick && now - input_epoch >= OSTicksToMicroseconds(input_count * input_period)) {
+        ++input_count;
+        input_tick();
+    }
+#endif
     while (AlarmQueue.head && elapsed() >= deadline) {
         OSAlarm* alarm = AlarmQueue.head;
         OSAlarmHandler handler = alarm->handler;
@@ -192,33 +220,66 @@ u32 VIGetRetraceCount(void)
 
 void VIWaitForRetrace(void)
 {
+    MARK(start);
     if (sceDisplayWaitVblankStart() < 0) OSPanic(__FILE__, __LINE__, "vblank");
+    CHARGE(wait, start);
     u32 count = VIGetRetraceCount();
     BOOL previous = OSDisableInterrupts();
     if (PreCB) PreCB(count);
+#ifndef DIRECT_NOTICE
     vita_vi_latch();
+#endif
     if (PostCB) PostCB(count);
     OSRestoreInterrupts(previous);
 }
 
 void __DVDFSInit(void);
 
+TextGlyphTexture HSD_SisLib_FontAtlas[287] __attribute__((aligned(32)));
+
+static void load_sis_atlas(u32 dol)
+{
+    // GALE01 symbols.txt: 0x8040CD40, 287 tiled 32x32 I4 glyphs.
+    const u32 address = 0x8040cd40, size = sizeof(HSD_SisLib_FontAtlas);
+    u32 sections[54];
+    if (dol > DiscSize - sizeof(sections) || sceIoPread(disc, sections, sizeof(sections), dol) != sizeof(sections))
+        OSPanic(__FILE__, __LINE__, "DOL header");
+    for (int i = 7; i < 18; ++i) {
+        u32 base = __builtin_bswap32(sections[18 + i]);
+        u32 length = __builtin_bswap32(sections[36 + i]);
+        if (base > address || length < size || address - base > length - size) continue;
+        uint64_t offset = (uint64_t) dol + __builtin_bswap32(sections[i]) + (address - base);
+        if (offset > DiscSize - size || sceIoPread(disc, HSD_SisLib_FontAtlas, size, offset) != (int)size)
+            OSPanic(__FILE__, __LINE__, "SIS atlas read");
+        u32 crc = ~0u;
+        for (u32 j = 0; j < size; ++j) {
+            crc ^= ((const u8*) HSD_SisLib_FontAtlas)[j];
+            for (int bit = 0; bit < 8; ++bit)
+                crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320u : 0);
+        }
+        if (~crc != 0xc51d945bu) OSPanic(__FILE__, __LINE__, "Rev 2 SIS atlas mismatch");
+        return;
+    }
+    OSPanic(__FILE__, __LINE__, "missing SIS atlas section");
+}
+
 void DVDInit(void)
 {
-    if (disc) return;
+    if (disc >= 0) return;
     OSBootInfo* info = (OSBootInfo*) vita_mem1;
-    disc = fopen("ux0:data/GALE01.iso", "rb");
-    u32 header[2];
-    if (!disc || fseek(disc, 0, SEEK_END) || ftell(disc) != DiscSize ||
-        fseek(disc, 0, SEEK_SET) || fread(&info->DVDDiskID, 32, 1, disc) != 1 ||
-        memcmp(&info->DVDDiskID, "GALE01\0\2", 8) || fseek(disc, 0x424, SEEK_SET) ||
-        fread(header, sizeof(header), 1, disc) != 1)
+    disc = sceIoOpen("ux0:data/GALE01.iso", SCE_O_RDONLY, 0);
+    u32 header[3];
+    if (disc < 0 || sceIoLseek(disc, 0, SCE_SEEK_END) != DiscSize ||
+        sceIoPread(disc, &info->DVDDiskID, 32, 0) != 32 ||
+        memcmp(&info->DVDDiskID, "GALE01\0\2", 8) ||
+        sceIoPread(disc, header, sizeof(header), 0x420) != sizeof(header))
         OSPanic(__FILE__, __LINE__, "GALE01 Rev 2 disc");
-    u32 offset = __builtin_bswap32(header[0]), size = __builtin_bswap32(header[1]);
+    load_sis_atlas(__builtin_bswap32(header[0]));
+    u32 offset = __builtin_bswap32(header[1]), size = __builtin_bswap32(header[2]);
     if (size < 12 || size > 1024 * 1024 || offset > DiscSize - size)
         OSPanic(__FILE__, __LINE__, "disc table range");
     u32* table = OSAllocFromArenaHi(size, 32);
-    if (fseek(disc, offset, SEEK_SET) || fread(table, size, 1, disc) != 1)
+    if (sceIoPread(disc, table, size, offset) != (int)size)
         OSPanic(__FILE__, __LINE__, "disc table read");
     u32 count = __builtin_bswap32(table[2]);
     if (!count || count > (size - 1) / 12 || __builtin_bswap32(table[0]) >> 24 != 1)
@@ -248,9 +309,8 @@ long DVDReadPrio(DVDFileInfo* file, void* dst, long length, long offset, long pr
 {
     (void) priority;
     if (!file || !dst || offset < 0 || length < 0 || (u32) offset > file->length ||
-        (u32) length > OSRoundUp32B(file->length) - offset || !disc ||
-        fseek(disc, file->startAddr + offset, SEEK_SET) ||
-        fread(dst, 1, length, disc) != (size_t) length) return -1;
+        (u32) length > OSRoundUp32B(file->length) - offset || disc < 0 ||
+        sceIoPread(disc, dst, length, (SceOff)file->startAddr + offset) != length) return -1;
     file->cb.transferredSize = length;
     return length;
 }
@@ -265,7 +325,7 @@ BOOL DVDClose(DVDFileInfo* file)
 
 BOOL vita_dvd_pending(void)
 {
-    if (!disc || ferror(disc)) OSPanic(__FILE__, __LINE__, "ISO unavailable");
+    if (disc < 0) OSPanic(__FILE__, __LINE__, "ISO unavailable");
     BOOL previous = OSDisableInterrupts();
     OSRestoreInterrupts(previous);
     return pending_read != NULL;
@@ -304,7 +364,7 @@ void DCFlushRange(void* addr, u32 length)
 }
 
 static u32 pad_spec = PAD_SPEC_5;
-static OSTime sample_interval, next_sample;
+static uint64_t sample_interval, next_sample;
 static SceCtrlData sample;
 
 void PADSetSpec(u32 spec)
@@ -318,7 +378,7 @@ unsigned long PADGetSpec(void) { return pad_spec; }
 void PADSetSamplingRate(unsigned long ms)
 {
     if (ms > 11) OSPanic(__FILE__, __LINE__, "PAD sampling interval");
-    sample_interval = OSMillisecondsToTicks(ms);
+    sample_interval = 1000 * ms;
     next_sample = 0;
 }
 
@@ -357,7 +417,7 @@ u32 PADRead(PADStatus* pads)
 {
     memset(pads, 0, sizeof(*pads) * PAD_MAX_CONTROLLERS);
     for (int i = 1; i < PAD_MAX_CONTROLLERS; ++i) pads[i].err = PAD_ERR_NO_CONTROLLER;
-    OSTime now = OSGetTime();
+    uint64_t now = sceKernelGetProcessTimeWide();
     if (now >= next_sample) {
         if (sceCtrlPeekBufferPositive(0, &sample, 1) != 1) {
             pads->err = PAD_ERR_NOT_READY;

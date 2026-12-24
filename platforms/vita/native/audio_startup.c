@@ -1,9 +1,13 @@
 #include "audio_startup.h"
+#include "display_copy.h"
 #include <dolphin.h>
 #include <dolphin/ai.h>
 #include <dolphin/ar.h>
 #include <psp2/audioout.h>
 #include <psp2/kernel/sysmem.h>
+#ifdef VITA_MIXER
+#include <psp2/kernel/threadmgr.h>
+#endif
 #include <string.h>
 
 static ARQCallback __AR_Callback;
@@ -100,7 +104,12 @@ void AISetStreamVolRight(u8 value) { set_volume(1, value); }
 static void open_dsp(u32 rate)
 {
     int hz = rate == AI_SAMPLERATE_32KHZ ? 32000 : 48000;
-    dsp = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_VOICE, 64, hz, SCE_AUDIO_OUT_MODE_STEREO);
+#ifdef VITA_MIXER
+    int samples = VitaPacket;
+#else
+    int samples = 64;
+#endif
+    dsp = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_VOICE, samples, hz, SCE_AUDIO_OUT_MODE_STEREO);
     if (dsp < 0) OSPanic(__FILE__, __LINE__, "DSP open %d Hz: %08x", hz, dsp);
     dsp_rate = rate;
 }
@@ -127,10 +136,81 @@ u32 OSGetSoundMode(void)
     return OS_SOUND_MODE_STEREO;
 }
 
+#ifdef VITA_MIXER
+// Only copied PCM crosses threads. Game callbacks and voice ownership stay
+// on the game thread; a full queue applies backpressure rather than dropping audio.
+enum { QueueSize = 4 };
+static struct {
+    SceUID thread, free, ready;
+    unsigned write, queued;
+    struct { s16 pcm[VitaPacket * 2]; int stop; } slots[QueueSize];
+} output;
+
+int vita_audio_full(void)
+{
+    return __atomic_load_n(&output.queued, __ATOMIC_ACQUIRE) == QueueSize;
+}
+
+static int output_thread(SceSize size, void* args)
+{
+    for (unsigned i = 0; ; i = (i + 1) % QueueSize) {
+        if (sceKernelWaitSema(output.ready, 1, NULL) < 0)
+            OSPanic(__FILE__, __LINE__, "audio queue wait");
+        if (output.slots[i].stop) return 0;
+        if (sceAudioOutOutput(dsp, output.slots[i].pcm) < 0 ||
+            sceKernelSignalSema(output.free, 1) < 0)
+            OSPanic(__FILE__, __LINE__, "Vita PCM output");
+        __atomic_sub_fetch(&output.queued, 1, __ATOMIC_RELEASE);
+    }
+}
+
+static void enqueue(const s16* samples)
+{
+    if (sceKernelWaitSema(output.free, 1, NULL) < 0)
+        OSPanic(__FILE__, __LINE__, "audio backpressure");
+    unsigned i = output.write;
+    output.slots[i].stop = !samples;
+    if (samples) {
+        memcpy(output.slots[i].pcm, samples, sizeof(output.slots[i].pcm));
+        __atomic_add_fetch(&output.queued, 1, __ATOMIC_RELEASE);
+    }
+    output.write = (i + 1) % QueueSize;
+    if (sceKernelSignalSema(output.ready, 1) < 0)
+        OSPanic(__FILE__, __LINE__, "audio queue signal");
+}
+
+void vita_audio_drain(void)
+{
+    if (!output.thread) return;
+    enqueue(NULL);
+    int status;
+    if (sceKernelWaitThreadEnd(output.thread, &status, NULL) < 0 || status ||
+        sceKernelDeleteThread(output.thread) < 0 || sceKernelDeleteSema(output.ready) < 0 ||
+        sceKernelDeleteSema(output.free) < 0)
+        OSPanic(__FILE__, __LINE__, "audio worker shutdown");
+    output.thread = 0;
+}
+#endif
+
 void vita_audio_submit(const s16* samples)
 {
+    MARK(start);
+#ifdef VITA_MIXER
+    if (!output.thread) {
+        output.write = 0;
+        output.free = sceKernelCreateSema("PCM space", 0, QueueSize, QueueSize, NULL);
+        output.ready = sceKernelCreateSema("PCM ready", 0, 0, QueueSize, NULL);
+        output.thread = sceKernelCreateThread("Vita PCM", output_thread, 0x10000100, 0x10000, 0, 0, NULL);
+        if (output.free < 0 || output.ready < 0 || output.thread < 0 ||
+            sceKernelStartThread(output.thread, 0, NULL) < 0)
+            OSPanic(__FILE__, __LINE__, "audio worker startup");
+    }
+    enqueue(samples);
+#else
     if (sceAudioOutOutput(dsp, samples) < 0)
         OSPanic(__FILE__, __LINE__, "AX audio output");
+#endif
+    CHARGE(output, start);
 }
 
 void AISetDSPSampleRate(u32 rate)
@@ -139,6 +219,9 @@ void AISetDSPSampleRate(u32 rate)
         OSPanic(__FILE__, __LINE__, "invalid DSP rate %u", rate);
     if (dsp < 0) OSPanic(__FILE__, __LINE__, "DSP port closed");
     if (rate == dsp_rate) return;
+#ifdef VITA_MIXER
+    vita_audio_drain();
+#endif
     // Stock Vita3K rejects switching back to 32 kHz via SetConfig.
     if (sceAudioOutReleasePort(dsp) < 0) OSPanic(__FILE__, __LINE__, "DSP release");
     open_dsp(rate);
@@ -153,6 +236,9 @@ u32 AIGetDSPSampleRate(void)
 void AIReset(void)
 {
     if (dsp < 0) return;
+#ifdef VITA_MIXER
+    AIStopDMA();
+#endif
     if (sceAudioOutReleasePort(dsp) < 0 || sceAudioOutReleasePort(stream) < 0)
         OSPanic(__FILE__, __LINE__, "audio port release");
     dsp = stream = -1;

@@ -13,17 +13,16 @@ compile working-tree edits or use the hybrid game units.
 .\platforms\vita\build-native.ps1 -Decomp D:\Claude\melee -BootDependencies
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\boot\native.vpk --boot-dependencies --iso D:\Claude\Vita3K\GALE01.iso --timeout 45
 .\platforms\vita\build-native.ps1 -Decomp D:\Claude\melee -BootDispatch
-python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\dispatch\native.vpk --boot-dispatch --iso D:\Claude\Vita3K\GALE01.iso --timeout 45
+python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\dispatch\native.vpk --boot-dispatch --iso D:\Claude\Vita3K\GALE01.iso
 .\platforms\vita\build-native.ps1 -Decomp D:\Claude\melee -SceneLink
 ```
 
 `-BootDispatch` runs a separate cold launch through `gm_801A4510`. The
 bounded build keeps all mode and scene IDs in `gmscdata.c` order, all 25
 mode initializer calls, the original boot state table and the memory-card
-entry and frame callbacks. It omits registry fields not read in the first
-tick, including unrelated modes' state tables and scene exit callbacks.
-Unexpected routes, debug input, host packets, stage/fighter/effect preloads
-and drawing fail the test.
+entry and frame callbacks. It omits unrelated modes' state tables and scene
+exit callbacks. Unexpected routes, debug input, host packets and
+stage/fighter/effect preloads fail the test.
 The full `-SceneLink` build does not apply these test restrictions.
 
 The original dispatcher selects `GM_BOOT` on the NTSC interlaced VI path.
@@ -36,10 +35,24 @@ the Rev 2 `NtMemAc.usd` model. The guest checks both joints, four materials,
 two I4 textures and three color tracks. The first controller tick runs
 `gm_Scene_MemCard_OnFrame`: the isolated card returns `LbCardResult_NoFile`,
 `gmMainLib_8015FA34` applies defaults and the scene selects decision 1.
-`HSD_GObj_RunProcs` advances the material animation from frame 0 to 1.
-The test stops at `HSD_PerfSetCPUTime`, **before rendering**. It does not
-run the next decision, force the save icon on, or display a prompt. The
-original GX draw operations and SIS font atlas are still required.
+`HSD_GObj_RunProcs` advances the material animation. Decision 5 displays
+the original Create Game Data prompt. The test checks the icon, three
+lines of text, both choices, selection, border and overlay in `dispatch\card.png`.
+
+`notice.c` draws the original HSD camera, joint, material and SIS layout
+through Vita2D/GXM. It decodes the 13 notice meshes and I4 textures at
+load time and batches glyphs from the Rev 2 DOL atlas (CRC32 `c51d945b`).
+This renderer supports the notice assets only. It does not run GX, TEV,
+EFB/XFB copies or CPU scanout. The build checks the linked ELF for those
+legacy paths. For comparison only, add `-ReferenceDisplay` to `-BootDispatch`
+and use `reference\native.vpk` with `--boot-dispatch --reference-display`.
+There is no runtime fallback.
+
+The guest times 240 display-queue completion intervals after 32 presentations.
+It freezes the 30-frame panel and primes emulator readback only after timing.
+This measures guest presentation, not physical display refresh or gameplay.
+`submit` includes the display wait; `output` is included in `audio`. Timers
+can overlap. The reference measures successful immediate display submissions.
 
 `-BootDependencies` is a bounded startup test, not a playable build. It runs
 the beginning of `gmmain.c` in source order through `HSD_InitComponent`,
@@ -63,12 +76,13 @@ delivery on retrace and interrupt restoration, not hardware interrupts.
 `VIWaitForRetrace` calls the registered pre/post callbacks on the game
 thread with the same Vita vblank count. It does not emulate interrupts
 between waits.
-The original periodic alarm samples the HSD five-entry controller queue
+The direct guest schedules the original controller callback from Vita process
+time. The dependency test uses the original periodic alarm. Each samples the HSD five-entry controller queue
 and probes the card slots. Start+Select+L+R maps to the reset switch.
 Only cold launch is tested, not process relaunch or external controllers.
-The DVD adapter reads synchronously and defers one outstanding completion
-until interrupt restoration. Slot A uses a process-private 8 MiB card, not
-the user's saves. The guest checks the original LB queue's missing-file result,
+The DVD adapter uses read-only `sceIoPread` and defers one outstanding completion
+until interrupt restoration. Slot A uses private files in `ux0:data/MLNAT0001-card`
+and process-local metadata, not the user's saves. The dependency guest checks the original LB queue's missing-file result,
 then creates, writes, remounts, reads and deletes one 8 KiB test file through
 the CARD adapter. It also checks rejection of an out-of-range read. Contents
 do not persist across launches. This does not test an original game save.
@@ -80,14 +94,14 @@ signals. ARM diagnostics replace the PowerPC crash display. This does not
 catch kernel faults or provide resumable PowerPC contexts. The guest checks
 the registration mask, software signal delivery and HSD report line count.
 
+Only the reference and dependency checks use the legacy display path.
 HSD reserves two 640x480 framebuffers and a 256 KiB FIFO. `GXInit` creates
 a native GXM context using whole pages inside the FIFO for its command ring.
 `HSD_VIInit` configures NTSC 480i and issues the first copy. The Vita adapter
 uses a linear GXM color surface, CPU filtering and packed YUYV conversion,
 then scales to a pillarboxed 960x544 display. Only non-AA, unit-scale,
 gamma 1.0 copies are supported. Color conversion is approximate. Copies
-complete synchronously; there is no GPU geometry submission or lighting
-shader yet. The eight XF light slots are stored as CPU state.
+complete synchronously. The reference submits unlit geometry to GXM.
 
 The guest checks the heaps, initial XFB contents, light and vertex state,
 HSD ID allocation and collisions, and newlib stdout forwarding. A separate
@@ -112,13 +126,14 @@ The guest checks 348 sound records, compares all 3,030,400 encoded bytes
 in ARAM against the disc and checks 4,035 relocated `smash2.sem` pointers.
 These checks do not play the banks.
 
-`HSD_SynthInit` calls Dolphin's `AXInit`. The Vita backend binds the AX task
-to a CPU command processor instead of uploading GameCube DSP microcode.
-It uses the original AX voice tables, list builder, output rotation and
-callbacks. Initialization follows task memory setup; resume follows synchronous
-mixing. The game thread services 5 ms deadlines cooperatively, not through
-hardware interrupts. It packs 160 stereo sample pairs into 64-pair Vita output
-blocks, retaining the remainder across calls to `sceAudioOutOutput`.
+`HSD_SynthInit` calls `AXInit`. Both direct and dependency guests use the
+original voice tables, voice priorities, effects and callbacks without AX
+command lists or DSP tasks. The game thread mixes 160 stereo pairs every
+5 ms and queues 320-pair packets to a Vita audio thread. A full four-packet
+queue defers mixing without advancing its deadline. Only the reference and
+unbounded link audit retain the command processor. The original memory arena,
+ARAM/ARQ addressing, controller structures, CARD and DVD callbacks still
+need higher-level replacements; this is not a fully native game.
 
 The guest checks synthetic big-endian PCM16 at native rate, stereo gain,
 voice stop, buffer rotation, 80 driver clock increments and the first returns
@@ -142,8 +157,8 @@ executable link**. `build-vita\native\scenes` contains the partial ARM object,
 `compile.log`, the pre-SDK `unresolved.txt`, the SDK `link.log` and distinct
 undefined references in `missing.txt`. The partial object includes the mode
 registry, scene dispatch, Player, HSD scheduling, menus and results.
-GX viewport operations, debug drawing and the DOL-backed SIS font atlas
-remain unresolved in that build.
+Unresolved dependencies include camera functions, additional GX operations,
+development file I/O, chorus and high reverb.
 The game uses 32-bit enums; VitaSDK reports a different enum ABI in its
 libraries. Do not assume cross-library structure compatibility.
 
@@ -209,8 +224,9 @@ not just GPU execution.
 
 ### Probe timing and data
 
-Add `--interactive [SECONDS]` to any probe to display the in-game FPS/MS
-panel for 1-255 seconds (default 30). Direct launches also default to 30
+All visual probes display the FPS/MS panel by default (five seconds under
+`smoke.py`). `--interactive [SECONDS]` selects 1-255 seconds (default 30).
+Direct diagnostic launches also default to 30
 seconds with the panel. Both readings use the last 30 guest frame-start
 intervals from `sceKernelGetProcessTimeWide`, including rendering and swap
 waits. They are not simulation speed or isolated GPU timings. Interactive
@@ -218,7 +234,7 @@ frames wait for the shared vertex pool but do not read the display. At the
 deadline the probe freezes the pose and timing window for six extra draws
 to synchronize Vita3K's display buffers and verify the final capture.
 Interactive runs check the panel instead of the deterministic frame hashes.
-Omit `--interactive` for the original overlay-free smoke tests.
+Use `--pixel-test` explicitly for the original overlay-free reference checks.
 
 `MLNAT0001` builds `C_MTXMultVec`, `C_MTXCopy`, `C_MTXConcat`, `C_MTXInvXpose`, `HSD_MtxSRT`
 and the Dolphin matrix headers from the local

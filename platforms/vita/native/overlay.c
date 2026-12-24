@@ -1,7 +1,17 @@
-#include <vita2d.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef VITA_XFB
+#include "display_copy.h"
+#define RGBA8(r,g,b,a) ((r) | (g) << 8 | (b) << 16 | (unsigned)(a) << 24)
+typedef uint32_t* Canvas;
+#else
+#include <vita2d.h>
+#ifndef DIRECT_NOTICE
 #include "match.h"
+#endif
+typedef vita2d_color_vertex** Canvas;
+#endif
 
 // Five-bit rows keep the probe independent of installed firmware fonts.
 static const unsigned char glyphs[][7] = {
@@ -15,8 +25,13 @@ static const unsigned char glyphs[][7] = {
     {14,17,17,31,17,17,17}, {30,17,17,30,20,18,17}, {30,17,17,17,17,17,30}
 };
 
-static void quad(vita2d_color_vertex** next, int x, int y, int w, int h, unsigned color)
+static void quad(Canvas next, int x, int y, int w, int h, unsigned color)
 {
+#ifdef VITA_XFB
+    for (int row = y; row < y + h; ++row)
+        for (int col = x; col < x + w; ++col)
+            next[row * 960 + col] = color;
+#else
     vita2d_color_vertex* v = *next;
     v[0] = (vita2d_color_vertex){ x, y, 0, color };
     v[1] = (vita2d_color_vertex){ x + w, y, 0, color };
@@ -25,9 +40,10 @@ static void quad(vita2d_color_vertex** next, int x, int y, int w, int h, unsigne
     v[4] = v[1];
     v[5] = (vita2d_color_vertex){ x + w, y + h, 0, color };
     *next += 6;
+#endif
 }
 
-static void text(vita2d_color_vertex** next, int x, int top, const char* value, unsigned color)
+static void text(Canvas next, int x, int top, const char* value, unsigned color)
 {
     static const char alphabet[] = "0123456789.FPSM-%WINTARD";
     for (; *value; ++value, x += 12) {
@@ -40,6 +56,8 @@ static void text(vita2d_color_vertex** next, int x, int top, const char* value, 
     }
 }
 
+#ifndef VITA_XFB
+#ifndef DIRECT_NOTICE
 int draw_match_hud(void)
 {
     vita2d_color_vertex* v = vita2d_pool_memalign(6 * (7 + 44 * 35) * sizeof(*v), 16);
@@ -70,7 +88,11 @@ int draw_match_hud(void)
     return 0;
 }
 
+#endif
 int draw_overlay(uint64_t now)
+#else
+void vita_scanout_overlay(uint32_t* canvas, uint64_t now)
+#endif
 {
     enum { Window = 30 };
     static uint64_t previous, intervals[Window], total;
@@ -91,18 +113,23 @@ int draw_overlay(uint64_t now)
         snprintf(fps, sizeof(fps), "%5u.%u", rate / 10, rate % 10);
         snprintf(ms, sizeof(ms), "%5u.%u", duration / 10, duration % 10);
     }
+#ifndef VITA_XFB
     vita2d_color_vertex* vertices = vita2d_pool_memalign(
         (2 + (5 + strlen(fps) + strlen(ms)) * 35) * 6 * sizeof(*vertices), 16);
     if (!vertices) return -1;
     vita2d_color_vertex* next = vertices;
+    Canvas canvas = &next;
+#endif
     unsigned accent = RGBA8(73, 225, 197, 255);
     unsigned white = RGBA8(245, 248, 255, 255);
-    quad(&next, 24, 12, 266, 34, RGBA8(5, 11, 20, 255));
-    quad(&next, 24, 12, 3, 34, accent);
-    text(&next, 36, 22, "FPS", accent);
-    text(&next, 70, 22, fps, white);
-    text(&next, 166, 22, "MS", accent);
-    text(&next, 194, 22, ms, white);
+    quad(canvas, 24, 12, 266, 34, RGBA8(5, 11, 20, 255));
+    quad(canvas, 24, 12, 3, 34, accent);
+    text(canvas, 36, 22, "FPS", accent);
+    text(canvas, 70, 22, fps, white);
+    text(canvas, 166, 22, "MS", accent);
+    text(canvas, 194, 22, ms, white);
+#ifndef VITA_XFB
     vita2d_draw_array(SCE_GXM_PRIMITIVE_TRIANGLES, vertices, next - vertices);
     return 0;
+#endif
 }

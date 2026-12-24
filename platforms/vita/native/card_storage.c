@@ -1,14 +1,17 @@
 #include <dolphin.h>
 #include <dolphin/card.h>
-#include <stdlib.h>
+#include <psp2/io/fcntl.h>
+#include <psp2/kernel/processmgr.h>
+#include <stdio.h>
 #include <string.h>
 #include "icon.inc"
 
-// A process-private card. Unmount retains its contents; exit discards them.
+// Only the disposable test profile owns these files. Game filenames never
+// become paths; metadata lives for one process, including across remounts.
 enum { Sector = CARD_SYSTEM_BLOCK_SIZE, Capacity = (1024 - CARD_NUM_SYSTEM_BLOCK) * Sector };
 static struct {
     CARDStat stat;
-    u8* data;
+    char path[80];
 } slots[CARD_MAX_FILE];
 static BOOL mounted, pending;
 static CARDCallback completion;
@@ -61,7 +64,7 @@ s32 CARDFreeBlocks(s32 chan, s32* bytes, s32* files)
     if (result) return result;
     int space = Capacity, count = CARD_MAX_FILE;
     for (int i = 0; i < CARD_MAX_FILE; ++i) {
-        if (!slots[i].data) continue;
+        if (!slots[i].path[0]) continue;
         space -= slots[i].stat.length;
         --count;
     }
@@ -75,22 +78,24 @@ s32 CARDCheckAsync(s32 chan, CARDCallback cb)
     int result = CARDFreeBlocks(chan, NULL, NULL);
     if (result) return result;
     for (int i = 0; i < CARD_MAX_FILE; ++i)
-        if (slots[i].data && (!slots[i].stat.length || slots[i].stat.length % Sector))
+        if (slots[i].path[0] && (!slots[i].stat.length || slots[i].stat.length % Sector))
             return CARD_RESULT_BROKEN;
     return finish(cb, 0);
 }
 
-static void erase(int i)
+static int erase(int i)
 {
-    free(slots[i].data);
+    if (slots[i].path[0] && sceIoRemove(slots[i].path) < 0) return CARD_RESULT_IOERROR;
     memset(&slots[i], 0, sizeof(slots[i]));
+    return CARD_RESULT_READY;
 }
 
 s32 CARDFormatAsync(s32 chan, CARDCallback cb)
 {
     int result = ready(chan);
     if (result) return result;
-    for (int i = 0; i < CARD_MAX_FILE; ++i) erase(i);
+    for (int i = 0; i < CARD_MAX_FILE; ++i)
+        if (erase(i)) return CARD_RESULT_IOERROR;
     return finish(cb, 0);
 }
 
@@ -102,7 +107,7 @@ static int find(int chan, const char* name)
     if (strnlen(name, CARD_FILENAME_MAX + 1) > CARD_FILENAME_MAX)
         return CARD_RESULT_NAMETOOLONG;
     for (int i = 0; i < CARD_MAX_FILE; ++i)
-        if (slots[i].data && !strncmp(name, slots[i].stat.fileName, CARD_FILENAME_MAX)) return i;
+        if (slots[i].path[0] && !strncmp(name, slots[i].stat.fileName, CARD_FILENAME_MAX)) return i;
     return CARD_RESULT_NOFILE;
 }
 
@@ -110,7 +115,7 @@ static int lookup(int chan, int i)
 {
     int result = ready(chan);
     if (result) return result;
-    return i >= 0 && i < CARD_MAX_FILE && slots[i].data ? CARD_RESULT_READY : CARD_RESULT_NOFILE;
+    return i >= 0 && i < CARD_MAX_FILE && slots[i].path[0] ? CARD_RESULT_READY : CARD_RESULT_NOFILE;
 }
 
 s32 CARDFastOpen(s32 chan, s32 i, CARDFileInfo* file)
@@ -146,10 +151,20 @@ s32 CARDCreateAsync(s32 chan, const char* name, u32 size, CARDFileInfo* file, CA
     if (result) return result;
     if (size > (u32) bytes) return CARD_RESULT_INSSPACE;
     for (int i = 0; i < CARD_MAX_FILE; ++i) {
-        if (slots[i].data) continue;
-        slots[i].data = malloc(size);
-        if (!slots[i].data) return CARD_RESULT_IOERROR;
-        memset(slots[i].data, 0xff, size);
+        if (slots[i].path[0]) continue;
+        char path[sizeof(slots[i].path)];
+        snprintf(path, sizeof(path), "ux0:data/MLNAT0001-card/test-%u-%d.bin",
+                 (unsigned)sceKernelGetProcessTimeWide(), i);
+        SceUID fd = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_EXCL, 0600);
+        if (fd < 0) return CARD_RESULT_IOERROR;
+        static const u8 blank[Sector] = { [0 ... Sector-1] = 0xff };
+        u32 off = 0;
+        while (off < size && sceIoWrite(fd, blank, Sector) == Sector) off += Sector;
+        if (sceIoClose(fd) < 0 || off != size) {
+            if (sceIoRemove(path) < 0) OSPanic(__FILE__, __LINE__, "test file cleanup");
+            return CARD_RESULT_IOERROR;
+        }
+        strcpy(slots[i].path, path);
         CARDStat* st = &slots[i].stat;
         strncpy(st->fileName, name, CARD_FILENAME_MAX);
         memcpy(st->gameName, DVDGetCurrentDiskID()->gameName, sizeof(st->gameName));
@@ -167,7 +182,7 @@ s32 CARDDeleteAsync(s32 chan, char* name, CARDCallback cb)
 {
     int i = find(chan, name);
     if (i < 0) return i;
-    erase(i);
+    if (erase(i)) return CARD_RESULT_IOERROR;
     return finish(cb, 0);
 }
 
@@ -219,12 +234,11 @@ static int transfer(CARDFileInfo* file, void* buf, int len, int off, CARDCallbac
     if (off < 0 || len <= 0 || off % unit || len % unit ||
         (u32) off > slots[i].stat.length || (u32) len > slots[i].stat.length - off)
         return CARD_RESULT_LIMIT;
-    if (write) {
-        memcpy(slots[i].data + off, buf, len);
-        slots[i].stat.time = OSTicksToSeconds(OSGetTime());
-    } else {
-        memcpy(buf, slots[i].data + off, len);
-    }
+    SceUID fd = sceIoOpen(slots[i].path, write ? SCE_O_WRONLY : SCE_O_RDONLY, 0);
+    if (fd < 0) return CARD_RESULT_IOERROR;
+    int bytes = write ? sceIoPwrite(fd, buf, len, off) : sceIoPread(fd, buf, len, off);
+    if (sceIoClose(fd) < 0 || bytes != len) return CARD_RESULT_IOERROR;
+    if (write) slots[i].stat.time = OSTicksToSeconds(OSGetTime());
     file->offset = off + len;
     file->length = 0;
     return finish(cb, len);

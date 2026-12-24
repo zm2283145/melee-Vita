@@ -3,12 +3,14 @@ param(
     [string]$VitaSdk = $env:VITASDK,
     [switch]$BootDependencies,
     [switch]$BootDispatch,
+    [switch]$ReferenceDisplay,
     [switch]$SceneLink
 )
 
 $ErrorActionPreference = 'Stop'
 $revision = 'cf1955f4cc84b60289d83509cea5031749318946'
 $build = [IO.Path]::GetFullPath("$PSScriptRoot\..\..\build-vita\native")
+if ($ReferenceDisplay -and !$BootDispatch) { throw 'ReferenceDisplay requires BootDispatch' }
 if ($SceneLink) {
     if ($BootDependencies -or $BootDispatch) { throw 'Select only one original startup target' }
     & python "$PSScriptRoot\native\scene_link.py" $Decomp $VitaSdk $revision "$build\scenes"
@@ -16,7 +18,8 @@ if ($SceneLink) {
     return
 }
 if ($BootDispatch -and $BootDependencies) { throw 'Select only one boot target' }
-if ($BootDispatch) { $build = "$build\dispatch" }
+if ($ReferenceDisplay) { $build = "$build\reference" }
+elseif ($BootDispatch) { $build = "$build\dispatch" }
 elseif ($BootDependencies) { $build = "$build\boot" }
 New-Item -ItemType Directory -Force "$build\include\dolphin" | Out-Null
 
@@ -32,7 +35,7 @@ function Invoke-Tool([string]$Name, [string[]]$Arguments) {
 }
 
 if ($BootDependencies -or $BootDispatch) {
-    $target = if ($BootDispatch) { '--boot-dispatch' } else { '--boot-dependencies' }
+    $target = if ($ReferenceDisplay) { '--reference-display' } elseif ($BootDispatch) { '--boot-dispatch' } else { '--boot-dependencies' }
     & python "$PSScriptRoot\native\scene_link.py" $Decomp $VitaSdk $revision $build $target
     if ($LASTEXITCODE) { throw 'Boot dependency build failed' }
     $title = 'Original Boot Dependency Test'

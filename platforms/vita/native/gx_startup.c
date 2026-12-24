@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <__gx.h>
+#include "gx_draw.h"
 #include <gx_scalar.inc>
 #include "display_copy.h"
 
@@ -14,6 +15,20 @@ static struct __GXData_struct registers;
 struct __GXData_struct* gx = &registers;
 _Static_assert(sizeof(registers) == 0x4f4, "GX register ABI");
 _Static_assert(sizeof(struct __GXLightObjInt_struct) == sizeof(GXLightObj), "light ABI");
+
+void GXSetProjection(f32 m[4][4], GXProjectionType type)
+{
+    if (type != GX_PERSPECTIVE && type != GX_ORTHOGRAPHIC)
+        OSPanic(__FILE__, __LINE__, "unknown projection");
+    int column = type == GX_ORTHOGRAPHIC ? 3 : 2;
+    gx->projType = type;
+    gx->projMtx[0] = m[0][0];
+    gx->projMtx[1] = m[0][column];
+    gx->projMtx[2] = m[1][1];
+    gx->projMtx[3] = m[1][column];
+    gx->projMtx[4] = m[2][2];
+    gx->projMtx[5] = m[2][3];
+}
 
 // The XF light bank is CPU-side state until a shader consumes it. The first
 // three words are reserved and the original upload writes zero, not stack data.

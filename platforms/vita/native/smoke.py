@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import time
 import zipfile
+import zlib
 
 
 def read_archive(iso, filename, expected_size):
@@ -309,6 +310,47 @@ def check_overlay(path):
     return None
 
 
+def check_card_frame(frame):
+    if len(frame) != 960 * 544 * 4:
+        return "incomplete card scanout"
+
+    def count(x, y, w, h, match):
+        return sum(match(*frame[i:i+3]) for row in range(y, y + h)
+                   for i in range(4 * (960 * row + x), 4 * (960 * row + x + w), 4))
+
+    def gold(r, g, b):
+        return r > 170 and g > 125 and b < 100
+
+    if count(208, 148, 87, 76, gold) < 2000:
+        return "missing warning icon"
+    for y, w, minimum in ((171, 393, 2000), (200, 394, 2000), (228, 264, 1250)):
+        if count(302, y, w, 27, lambda r, g, b: min(r, g, b) > 185) < minimum:
+            return f"missing SIS message line at y={y}"
+    if count(300, 276, 165, 55, gold) < 3000 or count(496, 276, 164, 55, gold) > 100:
+        return "wrong initial selection"
+    if count(496, 276, 164, 55, lambda r, g, b: 74 < r < 136 and abs(r-g) < 10 and abs(r-b) < 10) < 2700:
+        return "missing No button"
+    if count(230, 129, 502, 230, lambda r, g, b: b > 130 and b > r + 38) < 5500:
+        return "missing message window"
+    return None
+
+
+def save_scanout(path, frame):
+    # Display alpha is unused. Encode RGB so the pillarboxes remain opaque.
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    rows = bytearray()
+    for start in range(0, len(frame), 960 * 4):
+        row = bytearray(frame[start:start+960*4])
+        del row[3::4]
+        rows.append(0)
+        rows.extend(row)
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" +
+                     chunk(b"IHDR", struct.pack(">II5B", 960, 544, 8, 2, 0, 0, 0)) +
+                     chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
 def stage_boot_disc(iso, data):
     for name, size, digest in (
         ("LbRb.dat", 1045, "b4d2241deb42f29ffda94dc421641cd58afe290dc49740fcaf5cd7d4c4ce7936"),
@@ -376,6 +418,8 @@ def run(args, root):
         (data / "MLNAT0001.textured").write_bytes(bytes([mode]))
     app = profile / "ux0" / "app" / "MLNAT0001"
     with zipfile.ZipFile(args.vpk) as package:
+        if sorted(f.filename for f in package.infolist() if not f.is_dir()) != ["eboot.bin", "sce_sys/param.sfo"]:
+            raise ValueError("expected executable and SFO only")
         for member in ("eboot.bin", "sce_sys/param.sfo"):
             package.extract(member, app)
     user = profile / "ux0" / "user" / "00"
@@ -417,7 +461,20 @@ def run(args, root):
                         print(lines.pop(1))
                     expected = ["NATIVE START"]
                     if args.boot_dispatch:
-                        expected.append("NATIVE GM 25 initializers GM_BOOT GS_MEMCARD NoFile decision 1 GObj animation 0->1")
+                        timing = re.fullmatch(r"CARD presents=272 intervals=240 us=(\d+) max_us=(\d+) over20=(\d+) ticks=(\d+)",
+                                              lines[1] if len(lines) > 1 else "")
+                        if not timing or not int(timing[1]) or int(timing[4]) < 272:
+                            reason = "missing card presentation timing"
+                            break
+                        ms = int(timing[1]) / 240000
+                        print(lines.pop(1), f"{1000/ms:.2f} FPS {ms:.2f} ms")
+                        if len(lines) < 2 or not re.fullmatch(
+                                r"PROFILE us/frame draw=\d+ finish=\d+ copy=\d+ clear=\d+ scan=\d+ overlay=\d+ submit=\d+ wait=\d+ audio=\d+ output=\d+ blocks=[1-9]\d*", lines[1]):
+                            reason = "missing presentation profile"
+                            break
+                        print(lines.pop(1))
+                        renderer = "HSD XFB" if args.reference_display else "GXM DObj SIS"
+                        expected.append("NATIVE GM 25 initializers GM_BOOT GS_MEMCARD NoFile decision 5 " + renderer)
                     elif args.boot_dependencies:
                         timing = re.fullmatch(r"NATIVE AX PCM16 reverb delay 80 callbacks in (\d+) us",
                                               lines[1] if len(lines) > 1 else "")
@@ -430,11 +487,18 @@ def run(args, root):
                                          "NATIVE ARCHIVES ready"])
                     if status == 0 and lines == [*expected, f"NATIVE PASS {target}"]:
                         if args.boot_dependencies:
-                            if not (data / "MLNAT0001-card").is_dir() or (data / "melee").exists():
+                            card = data / "MLNAT0001-card"
+                            if not card.is_dir() or any(card.iterdir()) or (data / "melee").exists():
                                 reason = "card isolation"
                                 break
                             if args.boot_dispatch:
-                                print("NATIVE PASS boot-dispatch:", expected[-1], "before rendering")
+                                frame = (data / "card.rgba").read_bytes()
+                                reason = check_card_frame(frame) or check_overlay(data / "card.rgba")
+                                if reason:
+                                    break
+                                capture = args.vpk.with_name("card.png")
+                                save_scanout(capture, frame)
+                                print("NATIVE PASS boot-dispatch:", expected[-1], capture)
                                 return 0
                             print("NATIVE PASS boot-dependencies: HSD components, XFB copy and swap, "
                                   "ARAM transfers, three banks, 96 AX driver entries, AX stereo output, "
@@ -500,21 +564,27 @@ if __name__ == "__main__":
     modes.add_argument("--jab", action="store_true", help="replay Giga Bowser's grounded jab")
     modes.add_argument("--match", action="store_true", help="play a two-fighter stock match")
     parser.add_argument("--replay", action="store_true", help="show movement test inputs with the timing panel")
+    parser.add_argument("--reference-display", action="store_true", help="expect the separate XFB reference build")
+    parser.add_argument("--pixel-test", action="store_true", help="disable the panel for exact diagnostic captures")
     parser.add_argument("--interactive", type=int, nargs="?", const=30, metavar="SECONDS",
                         help="show guest FPS and frame time for 1-255 seconds (default 30)")
     parser.add_argument("--timeout", type=int)
     args = parser.parse_args()
     args.boot_dependencies |= args.boot_dispatch
+    if args.reference_display and not args.boot_dispatch:
+        parser.error("--reference-display requires --boot-dispatch")
+    if args.pixel_test and (args.boot_dependencies or args.interactive is not None or args.replay):
+        parser.error("--pixel-test is for non-interactive diagnostics only")
     if args.boot_dependencies and (not args.iso or args.interactive is not None or args.replay):
         parser.error("boot tests require --iso and are not interactive")
     args.giga_walk |= args.jab or args.match
     if args.interactive is not None and not 1 <= args.interactive <= 255:
         parser.error("--interactive requires 1-255 seconds")
-    args.interactive = args.interactive or 0
+    args.interactive = 0 if args.pixel_test or args.boot_dependencies else args.interactive or 5
     if args.replay and not (args.giga_walk and args.interactive):
         parser.error("--replay requires --giga-walk, --jab or --match with --interactive")
     if args.timeout is None:
-        args.timeout = args.interactive + 20 if args.interactive else (
+        args.timeout = 90 if args.boot_dispatch else args.interactive + 20 if args.interactive else (
             180 if args.animated or args.giga_idle or args.giga_walk else 20)
     if (args.textured or args.reflections or args.background or args.animated
             or args.giga_bowser or args.giga_idle or args.giga_walk) and not args.iso:

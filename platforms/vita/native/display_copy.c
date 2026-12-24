@@ -1,9 +1,11 @@
 #include "display_copy.h"
+#include "gx_draw.h"
 #include <dolphin.h>
 #include <dolphin/gx.h>
 #include <dolphin/vi.h>
 #include <psp2/display.h>
 #include <psp2/kernel/sysmem.h>
+#include <psp2/kernel/processmgr.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -11,6 +13,8 @@ enum { Width = 640, Height = 480, Pitch = 960, Lines = 544, View = 724 };
 
 static struct {
     SceGxmContext* context;
+    SceGxmRenderTarget* target;
+    BOOL drawing;
     SceGxmColorSurface color;
     SceGxmDepthStencilSurface depth;
     u32* z;
@@ -30,6 +34,9 @@ static struct VideoState {
 } pending, flushed;
 static int latch, back;
 static u32* display[2];
+#ifdef TEST_DISPATCH
+static uint64_t scene_start;
+#endif
 
 static void* memory(const char* name, unsigned bytes, int mapped)
 {
@@ -86,12 +93,67 @@ void VIFlush(void)
     latch = 1;
 }
 
+u32 VIGetNextField(void)
+{
+    return (VIGetRetraceCount() + 1) & 1;
+}
+
+void GXSetPixelFmt(GXPixelFmt fmt, GXZFmt16 z)
+{
+    if (fmt != GX_PF_RGB8_Z24 || z != GX_ZC_LINEAR)
+        OSPanic(__FILE__, __LINE__, "unsupported EFB format");
+    if (!efb.target) {
+        SceGxmRenderTargetParams params = {
+            .width = Width, .height = Height, .scenesPerFrame = 1,
+            .multisampleMode = SCE_GXM_MULTISAMPLE_NONE, .driverMemBlock = -1
+        };
+        if (sceGxmCreateRenderTarget(&params, &efb.target) < 0)
+            OSPanic(__FILE__, __LINE__, "GXM screen target");
+        vita_draw_init(efb.context, memory);
+    }
+}
+
+void GXSetFieldMode(GXBool field, GXBool half)
+{
+    if (field || half || !efb.target)
+        OSPanic(__FILE__, __LINE__, "unsupported EFB field mode");
+#ifdef TEST_DISPATCH
+    if (!efb.drawing) scene_start = sceKernelGetProcessTimeWide();
+#endif
+    if (!efb.drawing && sceGxmBeginScene(efb.context, 0, efb.target, NULL, NULL, NULL,
+                                        &efb.color, &efb.depth) < 0)
+        OSPanic(__FILE__, __LINE__, "GXM screen begin");
+    efb.drawing = TRUE;
+}
+
+void GXSetViewportJitter(f32 left, f32 top, f32 width, f32 height, f32 nearz, f32 farz, u32 field)
+{
+    if (!efb.drawing || width <= 0 || height <= 0 || field > 1)
+        OSPanic(__FILE__, __LINE__, "invalid EFB viewport");
+    if (!field) top -= 0.5f;
+    sceGxmSetViewport(efb.context, left + width / 2, width / 2, top + height / 2,
+                      -height / 2, nearz, farz - nearz);
+}
+
+void GXSetViewport(f32 left, f32 top, f32 width, f32 height, f32 nearz, f32 farz)
+{
+    GXSetViewportJitter(left, top, width, height, nearz, farz, 1);
+}
+
+void GXSetScissor(u32 left, u32 top, u32 width, u32 height)
+{
+    if (!efb.drawing || left || top || width != Width || height != Height)
+        OSPanic(__FILE__, __LINE__, "unsupported EFB scissor %u %u %u %u", left, top, width, height);
+    sceGxmSetRegionClip(efb.context, SCE_GXM_REGION_CLIP_NONE, 0, 0, Width - 1, Height - 1);
+}
+
 static inline int clip(int c) { return c < 0 ? 0 : c > 255 ? 255 : c; }
 
 // The GameCube XFB is packed Y0 Cb Y1 Cr, not a Vita RGBA buffer.
 void vita_vi_latch(void)
 {
     if (!latch) return;
+    MARK(scan);
     u32* dst = display[back];
     if (flushed.black) {
         memset(dst, 0, Pitch * Lines * 4);
@@ -111,10 +173,19 @@ void vita_vi_latch(void)
             }
         }
     }
+    CHARGE(scan, scan);
+    MARK(panel);
+    if (!flushed.black) vita_scanout_overlay(dst, sceKernelGetProcessTimeWide());
+    CHARGE(overlay, panel);
+    MARK(submit);
     SceDisplayFrameBuf frame = { sizeof(frame), dst, Pitch,
         SCE_DISPLAY_PIXELFORMAT_A8B8G8R8, Pitch, Lines };
     if (sceDisplaySetFrameBuf(&frame, SCE_DISPLAY_SETBUF_IMMEDIATE) < 0)
         OSPanic(__FILE__, __LINE__, "VI scanout");
+    CHARGE(submit, submit);
+#ifdef TEST_DISPATCH
+    if (!flushed.black) test_presented(sceKernelGetProcessTimeWide());
+#endif
     back ^= 1;
     latch = 0;
 }
@@ -194,9 +265,20 @@ static inline GXColor filtered(const GXColor* row, int above, int below)
 
 void GXCopyDisp(void* dest, GXBool clear)
 {
+    if (efb.drawing) {
+        CHARGE(draw, scene_start);
+        MARK(fence);
+        if (sceGxmEndScene(efb.context, NULL, NULL) < 0)
+            OSPanic(__FILE__, __LINE__, "GXM screen end");
+        sceGxmFinish(efb.context);
+        CHARGE(finish, fence);
+        vita_draw_complete();
+        efb.drawing = FALSE;
+    }
     if (!dest || !efb.width || efb.width > efb.stride || efb.lines != efb.height ||
         (clear && efb.write_z && (efb.width != Width || efb.height != Height)))
         OSPanic(__FILE__, __LINE__, "unsupported display copy");
+    MARK(copy);
     GXColor* pixels = sceGxmColorSurfaceGetData(&efb.color);
     if (!pixels) OSPanic(__FILE__, __LINE__, "missing EFB");
     for (int y = 0; y < efb.height; ++y) {
@@ -215,7 +297,11 @@ void GXCopyDisp(void* dest, GXBool clear)
             dst[3] = 128 + ((112 * r - 94 * g - 18 * b + 256) >> 9);
         }
     }
+    CHARGE(copy, copy);
     if (!clear) return;
+    MARK(reset);
+    if (efb.write_z)
+        sceGxmDepthStencilSurfaceSetBackgroundDepth(&efb.depth, efb.clear_z / 16777215.0f);
     for (int y = 0; y < efb.height; ++y) {
         GXColor* row = pixels + (efb.top + y) * Width + efb.left;
         for (int x = 0; x < efb.width; ++x) {
@@ -225,10 +311,11 @@ void GXCopyDisp(void* dest, GXBool clear)
             if (efb.write_z) efb.z[y * Width + x] = efb.clear_z;
         }
     }
+    CHARGE(clear, reset);
 }
 
-// Copies currently finish on the game thread. Publish CPU writes before HSD
-// changes ownership of the XFB. GPU drawing will require a submission fence.
+// GXCopyDisp fences GXM before the CPU reads the surface. Publish the XFB
+// writes before HSD changes ownership.
 void GXPixModeSync(void) { __sync_synchronize(); }
 void GXWaitDrawDone(void) { GXPixModeSync(); }
 

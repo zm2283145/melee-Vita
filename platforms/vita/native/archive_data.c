@@ -46,6 +46,9 @@ void vita_prepare_archive(u32* words, size_t size)
     }
 }
 
+#ifdef DIRECT_NOTICE
+#include "notice.h"
+#endif
 static void require_range(HSD_Archive* archive, const void* ptr, size_t size)
 {
     uintptr_t offset = (uintptr_t) ptr - (uintptr_t) archive->data;
@@ -64,7 +67,7 @@ static void swap_words(void* data, unsigned count)
     }
 }
 
-static void card_texture(HSD_Archive* archive, HSD_TObjDesc* tex)
+static void notice_texture(HSD_Archive* archive, HSD_TObjDesc* tex)
 {
     require_range(archive, tex, sizeof(*tex));
     if (tex->class_name || tex->next || tex->tlutdesc || tex->lod)
@@ -83,8 +86,7 @@ static void card_texture(HSD_Archive* archive, HSD_TObjDesc* tex)
     if (image->format != GX_TF_I4 || image->mipmap || !image->width || !image->height ||
         image->width > 1024 || image->height > 1024)
         OSPanic(__FILE__, __LINE__, "invalid card image");
-    require_range(archive, image->image_ptr,
-                  GXGetTexBufferSize(image->width, image->height, image->format, 0, 1));
+    require_range(archive, image->image_ptr, ((image->width + 7) / 8) * ((image->height + 7) / 8) * 32);
 }
 
 static void card_animation(HSD_Archive* archive, HSD_MatAnimJoint** animations)
@@ -117,6 +119,25 @@ static void card_animation(HSD_Archive* archive, HSD_MatAnimJoint** animations)
     if (track) OSPanic(__FILE__, __LINE__, "extra card tracks");
 }
 
+static void notice_draw(HSD_Archive* archive, HSD_DObjDesc* draw)
+{
+    require_range(archive, draw, sizeof(*draw));
+    HSD_MObjDesc* material = draw->mobjdesc;
+    HSD_PObjDesc* poly = draw->pobjdesc;
+    require_range(archive, material, sizeof(*material));
+    require_range(archive, poly, sizeof(*poly));
+    require_range(archive, material->mat, sizeof(*material->mat));
+    swap_words(&material->rendermode, 1);
+    swap_words(&material->mat->alpha, 2);
+    if (material->texdesc) notice_texture(archive, material->texdesc);
+    poly->flags = __builtin_bswap16(poly->flags);
+    poly->n_display = __builtin_bswap16(poly->n_display);
+    if (draw->class_name || material->class_name || material->renderdesc || material->pedesc ||
+        poly->class_name || poly->next || !poly->n_display)
+        OSPanic(__FILE__, __LINE__, "unsupported notice polygon");
+    require_range(archive, poly->display, poly->n_display * 32);
+}
+
 static void card_model(HSD_Archive* archive, SceneDesc* scene)
 {
     _Static_assert(sizeof(HSD_Joint) == 64 && sizeof(HSD_VtxDescList) == 24 &&
@@ -143,24 +164,18 @@ static void card_model(HSD_Archive* archive, SceneDesc* scene)
     HSD_DObjDesc* draw = joint->u.dobjdesc;
     HSD_VtxDescList* tables[2] = { NULL, NULL };
     for (int i = 0; i < 4; ++i, draw = draw->next) {
-        require_range(archive, draw, sizeof(*draw));
-        HSD_MObjDesc* material = draw->mobjdesc;
+        notice_draw(archive, draw);
         HSD_PObjDesc* poly = draw->pobjdesc;
-        require_range(archive, material, sizeof(*material));
-        require_range(archive, poly, sizeof(*poly));
-        require_range(archive, material->mat, sizeof(*material->mat));
-        swap_words(&material->rendermode, 1);
-        swap_words(&material->mat->alpha, 2);
-        if (material->texdesc) card_texture(archive, material->texdesc);
-        poly->flags = __builtin_bswap16(poly->flags);
-        poly->n_display = __builtin_bswap16(poly->n_display);
-        if (draw->class_name || material->class_name || material->renderdesc || material->pedesc ||
-            poly->class_name || poly->next || poly->u.joint || poly->n_display != 1)
+        if (poly->u.joint || poly->n_display != 1)
             OSPanic(__FILE__, __LINE__, "unsupported card polygon");
-        require_range(archive, poly->display, poly->n_display * 32);
         // Both textured polygons share one table; both solid polygons share the other.
-        int textured = material->texdesc != NULL;
-        if (tables[textured] && tables[textured] == poly->verts) continue;
+        int textured = draw->mobjdesc->texdesc != NULL;
+        if (tables[textured] && tables[textured] == poly->verts) {
+#ifdef DIRECT_NOTICE
+            notice_mesh(archive, poly);
+#endif
+            continue;
+        }
         if (tables[textured]) OSPanic(__FILE__, __LINE__, "unexpected card vertex table");
         tables[textured] = poly->verts;
         require_range(archive, poly->verts, (2 + textured) * sizeof(*poly->verts));
@@ -172,9 +187,139 @@ static void card_model(HSD_Archive* archive, SceneDesc* scene)
                 OSPanic(__FILE__, __LINE__, "card vertex attribute");
             if (v->attr != GX_VA_NULL) require_range(archive, v->vertex, v->stride);
         }
+#ifdef DIRECT_NOTICE
+        notice_mesh(archive, poly);
+#endif
     }
     if (draw || !tables[0] || !tables[1]) OSPanic(__FILE__, __LINE__, "card draw list");
     card_animation(archive, model->matanims);
+}
+
+// NtMsgWin shares both vertex descriptors and single-joint weight lists.
+struct WindowData {
+    void* tables[6];
+    void* weights[9];
+    unsigned joints, draws, animations, tracks;
+};
+
+static int first_reference(void** entries, unsigned count, void* value)
+{
+    for (unsigned i = 0; i < count; ++i) {
+        if (entries[i] == value) return 0;
+        if (!entries[i]) {
+            entries[i] = value;
+            return 1;
+        }
+    }
+    OSPanic(__FILE__, __LINE__, "unexpected window data sharing");
+}
+
+static void window_polygon(HSD_Archive* a, struct WindowData* data, HSD_PObjDesc* p)
+{
+    if (!p->verts) OSPanic(__FILE__, __LINE__, "missing window vertices");
+    if (first_reference(data->tables, 6, p->verts)) {
+        for (int i = 0; ; ++i) {
+            if (i > 3) OSPanic(__FILE__, __LINE__, "window vertex table");
+            HSD_VtxDescList* v = &p->verts[i];
+            require_range(a, v, sizeof(*v));
+            swap_words(&v->attr, 4);
+            v->stride = __builtin_bswap16(v->stride);
+            if (v->attr == GX_VA_NULL) break;
+            if (v->attr_type == GX_INDEX8) {
+                if (v->stride != 4 && v->stride != 6)
+                    OSPanic(__FILE__, __LINE__, "window vertex stride");
+                require_range(a, v->vertex, v->stride);
+            } else if (v->attr_type != GX_DIRECT) {
+                OSPanic(__FILE__, __LINE__, "window vertex mode");
+            }
+        }
+    }
+    if ((p->flags & 0x3000) == POBJ_ENVELOPE) {
+        for (int i = 0; ; ++i) {
+            require_range(a, &p->u.envelope_p[i], sizeof(HSD_EnvelopeList));
+            HSD_EnvelopeDesc* e = p->u.envelope_p[i];
+            if (!e) break;
+            if (i >= 4) OSPanic(__FILE__, __LINE__, "extra window envelope");
+            if (!first_reference(data->weights, 9, e)) continue;
+            require_range(a, e, sizeof(*e) * 2);
+            require_range(a, e->joint, sizeof(*e->joint));
+            swap_words(&e->weight, 1);
+            if (e->weight != 1 || e[1].joint)
+                OSPanic(__FILE__, __LINE__, "invalid window weight");
+        }
+    } else if ((p->flags & 0x3000) != POBJ_SKIN || p->u.joint) {
+        OSPanic(__FILE__, __LINE__, "unexpected window skin");
+    }
+}
+
+static void window_joints(HSD_Archive* a, struct WindowData* data, HSD_Joint* j)
+{
+    for (; j; j = j->next) {
+        require_range(a, j, sizeof(*j));
+        swap_words(&j->flags, 1);
+        if (++data->joints > 21 || j->class_name || j->robjdesc ||
+            (j->flags & (JOBJ_PTCL | JOBJ_SPLINE)))
+            OSPanic(__FILE__, __LINE__, "invalid window joint");
+        swap_words(&j->rotation, 9);
+        if (j->mtx) {
+            require_range(a, j->mtx, sizeof(Mtx));
+            swap_words(j->mtx, 12);
+        }
+        for (HSD_DObjDesc* d = j->u.dobjdesc; d; d = d->next) {
+            if (++data->draws > 9) OSPanic(__FILE__, __LINE__, "extra window draw");
+            notice_draw(a, d);
+            window_polygon(a, data, d->pobjdesc);
+#ifdef DIRECT_NOTICE
+            notice_mesh(a, d->pobjdesc);
+#endif
+        }
+        window_joints(a, data, j->child);
+    }
+}
+
+static void window_animation(HSD_Archive* a, struct WindowData* data, HSD_AnimJoint* j)
+{
+    for (; j; j = j->next) {
+        require_range(a, j, sizeof(*j));
+        if (++data->animations > 12 || j->robj_anim)
+            OSPanic(__FILE__, __LINE__, "invalid window animation");
+        swap_words(&j->flags, 1);
+        HSD_AObjDesc* anim = j->aobjdesc;
+        if (anim) {
+            require_range(a, anim, sizeof(*anim));
+            swap_words(&anim->flags, 2);
+            HSD_FObjDesc* f = anim->fobjdesc;
+            require_range(a, f, sizeof(*f));
+            swap_words(&f->length, 2);
+            if (anim->obj_id || anim->end_frame != 10 || f->next ||
+                f->type != HSD_A_J_TRAX || !f->length)
+                OSPanic(__FILE__, __LINE__, "invalid window track");
+            require_range(a, f->ad, f->length);
+            ++data->tracks;
+        }
+        window_animation(a, data, j->child);
+    }
+}
+
+static void window_models(HSD_Archive* a, SceneDesc* scene)
+{
+    struct WindowData data = { 0 };
+    require_range(a, scene->models, 3 * sizeof(*scene->models));
+    if (scene->models[2]) OSPanic(__FILE__, __LINE__, "extra window model");
+    for (int i = 0; i < 2; ++i) {
+        DynamicModelDesc* model = scene->models[i];
+        require_range(a, model, sizeof(*model));
+        if (model->matanims || model->shapeanims || (!i && model->anims))
+            OSPanic(__FILE__, __LINE__, "unexpected window model");
+        window_joints(a, &data, model->joint);
+        if (i) {
+            require_range(a, model->anims, 2 * sizeof(*model->anims));
+            if (model->anims[1]) OSPanic(__FILE__, __LINE__, "extra window animation");
+            window_animation(a, &data, model->anims[0]);
+        }
+    }
+    if (data.joints != 21 || data.draws != 9 || data.animations != 12 || data.tracks != 2)
+        OSPanic(__FILE__, __LINE__, "window model layout");
 }
 
 // NtMemAc and NtMsgWin use a perspective camera and two static world points.
@@ -209,4 +354,6 @@ void vita_notice_camera(HSD_Archive* archive)
     }
     if (archive->header.file_size == 4159 && archive->header.data_size == 3820)
         card_model(archive, scene);
+    else if (archive->header.file_size == 11887)
+        window_models(archive, scene);
 }

@@ -8,6 +8,7 @@
 #include <dolphin/ai.h>
 #include <dolphin/ax.h>
 #include "audio_startup.h"
+#include "display_copy.h"
 #include <dolphin/ar.h>
 #include <dolphin/os/OSError.h>
 #include <dolphin/pad.h>
@@ -441,6 +442,32 @@ static void check_defaults(void)
 #include <sysdolphin/baselib/aobj.h>
 #include <sysdolphin/baselib/fobj.h>
 unsigned test_init_count;
+int test_ticks;
+static unsigned presents, over20;
+struct FrameCosts costs;
+static struct FrameCosts measured;
+static unsigned audio_start, audio_frames;
+static uint64_t first, last, longest;
+
+void test_presented(uint64_t now)
+{
+    ++presents;
+    if (presents == 32) {
+        audio_start = vita_audio_frames();
+        memset(&costs, 0, sizeof(costs));
+        first = last = now;
+    } else if (presents > 32) {
+        if (now <= last) fail("non-monotonic presentation");
+        uint64_t delta = now - last;
+        if (delta > longest) longest = delta;
+        if (delta > 20000) ++over20;
+        last = now;
+        if (presents == 272) {
+            measured = costs;
+            audio_frames = vita_audio_frames() - audio_start;
+        }
+    }
+}
 int test_card_archives(void);
 int test_card_update(void);
 
@@ -463,11 +490,16 @@ void check_card_model(int frame)
         fail("card camera or joint");
     HSD_DObj* draw = root->child->u.dobj;
     for (int i = 0; i < 4; ++i, draw = draw->next) {
-        if (!draw || !draw->pobj || !draw->mobj || !draw->mobj->tevdesc ||
+        if (!draw || !draw->pobj || !draw->mobj ||
+#ifdef DIRECT_NOTICE
+            draw->mobj->tevdesc ||
+#else
+            !draw->mobj->tevdesc ||
+#endif
             draw->pobj->n_display != 1 || !draw->pobj->display || !draw->pobj->verts ||
             draw->pobj->display[0] != 0x98 ||
             draw->pobj->verts[0].stride != 6 || draw->pobj->verts[0].frac != 12)
-            fail("card polygon or TEV");
+            fail("card polygon or material");
         HSD_TObj* texture = draw->mobj->tobj;
         if ((texture != NULL) != (i % 2)) fail("card material order");
         if (texture && (!texture->imagedesc || texture->imagedesc->width != (i == 1 ? 56 : 48) ||
@@ -512,8 +544,34 @@ __attribute__((noreturn)) void test_scene(GameMode* mode, GameModeState* state, 
     if (eye.z != 64 || HSD_CObjGetNear(camera) != 10 || HSD_CObjGetFar(camera) != 5000 ||
         HSD_CObjGetFov(camera) != 41.539f || HSD_CObjGetAspect(camera) != 1.18f)
         fail("message camera");
-    check_card_model(1);
-    report("NATIVE GM 25 initializers GM_BOOT GS_MEMCARD NoFile decision 1 GObj animation 0->1");
+    check_card_model(test_ticks % 20);
+    if (presents != 272 || !first || last <= first || last - first > UINT32_MAX)
+        fail("presentation count");
+    char timing[128];
+    snprintf(timing, sizeof(timing), "CARD presents=%u intervals=%u us=%u max_us=%u over20=%u ticks=%d",
+             presents, presents-32, (unsigned)(last-first), (unsigned)longest, over20, test_ticks);
+    report(timing);
+    char profile[224];
+    snprintf(profile, sizeof(profile),
+             "PROFILE us/frame draw=%u finish=%u copy=%u clear=%u scan=%u overlay=%u submit=%u wait=%u audio=%u output=%u blocks=%u",
+             (unsigned)(measured.draw/240), (unsigned)(measured.finish/240),
+             (unsigned)(measured.copy/240), (unsigned)(measured.clear/240),
+             (unsigned)(measured.scan/240), (unsigned)(measured.overlay/240),
+             (unsigned)(measured.submit/240), (unsigned)(measured.wait/240),
+             (unsigned)(measured.audio/240), (unsigned)(measured.output/240), audio_frames);
+    report(profile);
+    SceDisplayFrameBuf frame = { .size = sizeof(frame) };
+    if (sceDisplayGetFrameBuf(&frame, SCE_DISPLAY_SETBUF_IMMEDIATE) < 0 ||
+        !frame.base || frame.width != 960 || frame.height != 544 || frame.pitch != 960)
+        fail("card scanout");
+    FILE* out = fopen("ux0:data/card.rgba", "wb");
+    if (!out || fwrite(frame.base, 960 * 544 * 4, 1, out) != 1 || fclose(out))
+        fail("card capture");
+#ifdef DIRECT_NOTICE
+    report("NATIVE GM 25 initializers GM_BOOT GS_MEMCARD NoFile decision 5 GXM DObj SIS");
+#else
+    report("NATIVE GM 25 initializers GM_BOOT GS_MEMCARD NoFile decision 5 HSD XFB");
+#endif
     if (sceGxmDisplayQueueFinish() < 0) fail("display queue");
     AIReset();
     report("NATIVE PASS boot-dispatch");

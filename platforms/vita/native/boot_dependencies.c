@@ -1,6 +1,8 @@
 #include <melee/gm/gmboot.c>
 #include <melee/gm/gmevent.h>
 #include <melee/lb/lbarchive.h>
+#include <melee/lb/lbcardnew.h>
+#include <melee/ty/toy.h>
 #include <sysdolphin/baselib/archive.h>
 #include <dolphin/card.h>
 #include <dolphin/ai.h>
@@ -26,6 +28,8 @@ int vita_gx_boot_state(void);
 int test_audio_driver(void);
 int test_driver_ticks(void);
 int test_bank_bytes(void);
+int test_sem(void);
+int test_group(int bank, int entry, int first, int count, int bytes);
 void vita_launch(int argc, char** argv);
 #include <melee/gm/startup.inc>
 
@@ -256,6 +260,38 @@ static void check_pcm(u32 block)
     AXFreeVoice(voice);
 }
 
+static void check_banks(void)
+{
+    static const struct {
+        const char* name;
+        int bank, first, count, bytes;
+    } groups[] = {
+        { "/audio/us/main.ssm", 0, 0, 246, 2045824 },
+        { "/audio/us/nr_name.ssm", 1, 1476, 52, 335552 },
+        { "/audio/us/pokemon.ssm", 1, 246, 44, 494464 },
+        { "/audio/us/end.ssm", 1, 1533, 1, 1536 },
+        { "/audio/us/nr_title.ssm", 2, 290, 5, 153024 },
+    };
+    if (!test_sem() || HSD_SynthSFXGetPendingLoadCount()) fail("SEM or pending SSM");
+    static u8 chunk[16384] __attribute__((aligned(32)));
+    for (unsigned i = 0; i < ARRAY_SIZE(groups); ++i) {
+        const typeof(*groups)* g = &groups[i];
+        int entry = DVDConvertPathToEntrynum(g->name);
+        int base = test_group(g->bank, entry, g->first, g->count, g->bytes);
+        DVDFileInfo file;
+        if (entry < 0 || base < 0 || !DVDFastOpen(entry, &file) || file.length < g->bytes)
+            fail(g->name);
+        int start = file.length - g->bytes;
+        for (int j = 0; j < g->bytes; j += sizeof(chunk)) {
+            int n = g->bytes - j;
+            if (n > sizeof(chunk)) n = sizeof(chunk);
+            if (DVDReadPrio(&file, chunk, n, start + j, 2) != n ||
+                memcmp(chunk, vita_aram() + base + j, n)) fail(g->name);
+        }
+        if (!DVDClose(&file)) fail("SSM close");
+    }
+}
+
 static void check_audio(void)
 {
     if (!AICheckInit() || AIGetDSPSampleRate() != AI_SAMPLERATE_32KHZ)
@@ -287,6 +323,7 @@ static void check_audio(void)
     if (block != ARGetBaseAddress() + 0x500 + bank_size + 0x30000 ||
         transfers != 2 || memcmp(src, dst, sizeof(src))) fail("ARAM round trip");
     check_pcm(block);
+    check_banks();
     if (ARFree(&size) != block || size != sizeof(src)) fail("ARAM release");
     AISetDSPSampleRate(AI_SAMPLERATE_48KHZ);
     AISetDSPSampleRate(AI_SAMPLERATE_32KHZ);
@@ -356,11 +393,80 @@ static void check_swap(void)
     if (HSD_VISetUserGXDrawDoneCallback(NULL) != HSD_VIDrawDoneXFB) fail("draw callback");
 }
 
+static int card_callbacks;
+
+static void card_done(s32 chan, s32 result)
+{
+    if (chan || result != CARD_RESULT_READY) fail("card callback");
+    ++card_callbacks;
+}
+
+static void wait_card(int result)
+{
+    if (result || card_callbacks) fail("card submission");
+    OSRestoreInterrupts(OSDisableInterrupts());
+    if (card_callbacks != 1) fail("card completion");
+    card_callbacks = 0;
+}
+
+static void check_card(void)
+{
+    static u8 work[CARD_WORKAREA_SIZE] __attribute__((aligned(32)));
+    static u8 sector[CARD_SYSTEM_BLOCK_SIZE] __attribute__((aligned(32)));
+    CARDFileInfo file;
+    char name[] = "native-card-test";
+    lbCardNew_AllocWorkArea();
+    if (lb_8001B7E0(0, name, NULL, NULL, NULL) != LbCardResult_NoFile)
+        fail("LB empty card");
+    wait_card(CARDMountAsync(0, work, NULL, card_done));
+    wait_card(CARDCreateAsync(0, name, sizeof(sector), &file, card_done));
+    for (unsigned i = 0; i < sizeof(sector); ++i) sector[i] = (u8) (i ^ (i >> 8));
+    wait_card(CARDWriteAsync(&file, sector, sizeof(sector), 0, card_done));
+    if (CARDClose(&file) || CARDUnmount(0)) fail("card unmount");
+    wait_card(CARDMountAsync(0, work, NULL, card_done));
+    if (CARDOpen(0, name, &file) ||
+        CARDReadAsync(&file, sector, sizeof(sector), CARD_READ_SIZE, card_done) != CARD_RESULT_LIMIT)
+        fail("card open or bounds");
+    memset(sector, 0, sizeof(sector));
+    wait_card(CARDReadAsync(&file, sector, sizeof(sector), 0, card_done));
+    for (unsigned i = 0; i < sizeof(sector); ++i)
+        if (sector[i] != (u8) (i ^ (i >> 8))) fail("card data");
+    if (CARDClose(&file)) fail("card close");
+    wait_card(CARDDeleteAsync(0, name, card_done));
+    if (CARDOpen(0, name, &file) != CARD_RESULT_NOFILE || CARDUnmount(0))
+        fail("card delete");
+}
+
+static void check_defaults(void)
+{
+    if (!lbLang_IsSavedLanguageUS() || *(u32*) gmMainLib_GetPowerCount() != 1 ||
+        *gmMainLib_GetTrophyCount() || *(u16*) gmMainLib_GetTrophyCategoryFlags())
+        fail("save defaults");
+    for (int i = 0; i < GM_NAMETAG_BANK_COUNT * GM_NAMETAG_BANK_SIZE; ++i) {
+        struct NameTagData* data = GetPersistentNameData(i);
+        if (!data->rumble_enabled || data->namedata[0]) fail("name defaults");
+    }
+    // Poison only the scratch state after startup and verify the reset's exact write set.
+    VitaToyStorage saved = vita_toy;
+    memset(&vita_toy, 0xa5, sizeof(vita_toy));
+    Toy_80311960();
+    for (unsigned i = 0; i < sizeof(vita_toy); ++i) {
+        int cleared = i == 0x197 || (i >= 0x19a && i < 0x3ee);
+        if (((u8*) &vita_toy)[i] != (cleared ? 0 : 0xa5)) fail("trophy reset bounds");
+    }
+    vita_toy = saved;
+}
+
 int main(int argc, char** argv)
 {
+    extern int db_ScreenshotNumber;
+    extern unsigned int db_ScreenshotPending;
     report("NATIVE START");
     vita_launch(argc, argv);
+    db_ScreenshotNumber = db_ScreenshotPending = 1;
     startup();
+    if (!db_AreItemSpawnsEnabled() || db_ScreenshotPending || db_ScreenshotNumber)
+        fail("pre-dispatch settings");
     if (gmMainLib_8046B0F0.skip_intro || !gmMainLib_8046B0F0.x10 ||
         lbSnap_8001D338(0) || lbSnap_8001D338(1)) fail("GM cold boot or card probes");
     if (!free_head || free_head->size != 0xc000 - sizeof(SisBlock) || used_head)
@@ -373,6 +479,9 @@ int main(int argc, char** argv)
     check_startup();
     check_components();
     check_audio();
+    check_defaults();
+    check_card();
+    report("NATIVE PRE-DISPATCH defaults card roundtrip 5 SSM 348 sounds 4035 SEM pointers");
     if (DbLevel != DbLKind_Master || !arena_size) fail("launch settings");
     OSAlarm alarm;
     OSCreateAlarm(&alarm);

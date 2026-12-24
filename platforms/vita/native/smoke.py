@@ -420,7 +420,8 @@ def run(args, root):
                             reason = "AX callback timing"
                             break
                         print(lines.pop(1))
-                        expected.extend(["NATIVE STARTUP HSD XFB AX PAD LB card GM SIS",
+                        expected.extend(["NATIVE PRE-DISPATCH defaults card roundtrip 5 SSM 348 sounds 4035 SEM pointers",
+                                         "NATIVE STARTUP HSD XFB AX PAD LB card GM SIS",
                                          "NATIVE ARCHIVES ready"])
                     if status == 0 and lines == [*expected, f"NATIVE PASS {target}"]:
                         if args.boot_dependencies:
@@ -429,7 +430,8 @@ def run(args, root):
                                 break
                             print("NATIVE PASS boot-dependencies: HSD components, XFB copy and swap, "
                                   "ARAM transfers, three banks, 96 AX driver entries, AX stereo output, "
-                                  "pad queue, card probes, GM cold start, SIS heap, "
+                                  "pad queue, card roundtrip, GM defaults, SIS heap, 5 SSM payloads, "
+                                  "SEM, startup through db_ClearFPUExceptions, "
                                   "isolated bootOnLoad (both branches), "
                                   "5 archives, 87 roots; no scene dispatch or rendering")
                             return 0

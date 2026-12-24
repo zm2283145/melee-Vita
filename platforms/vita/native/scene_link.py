@@ -26,6 +26,8 @@ def build(repo, sdk, revision, output, test):
                         "libs/dolphin/src/dolphin/os/OSArena.c",
                         "libs/dolphin/src/dolphin/os/OSAlloc.c",
                         "libs/dolphin/src/dolphin/os/OSAlarm.c",
+                        "libs/dolphin/src/dolphin/os/OSTime.c",
+                        "libs/dolphin/src/dolphin/card/CARDStat.c",
                         "libs/dolphin/src/dolphin/db/db.c",
                         "libs/dolphin/src/dolphin/ar",
                         "libs/dolphin/src/dolphin/ax",
@@ -74,6 +76,14 @@ def build(repo, sdk, revision, output, test):
         if not sep or b"BOOL DVDFastOpen(" not in prefix:
             raise ValueError("unexpected DVDFS boundary")
         (root / "dvdfs.c").write_bytes(prefix)
+        # The read-only ISO has no tray. Expose its two live states to the
+        # compiler so physical drive error rendering isn't pulled into boot.
+        dvd_header = root / "libs/dolphin/include/dolphin/dvd.h"
+        text = dvd_header.read_text(encoding="utf-8")
+        dvd_header.write_text(text.replace("long DVDGetDriveStatus();", """
+BOOL vita_dvd_pending(void);
+static inline long DVDGetDriveStatus(void) { return vita_dvd_pending() ? 1 : 0; }
+"""), encoding="utf-8")
         # Keep the original queue insertion, periodic alignment and cancellation;
         # the Gekko decrementer/exception handler is replaced by Vita polling.
         alarm = (root / "libs/dolphin/src/dolphin/os/OSAlarm.c").read_text(encoding="utf-8")
@@ -81,12 +91,22 @@ def build(repo, sdk, revision, output, test):
         operations = alarm[alarm.index("void OSCreateAlarm("):alarm.index(
             "static void DecrementerExceptionCallback(", alarm.index("void OSCreateAlarm("))]
         (root / "alarms.inc").write_text(queue + operations)
+        clock = (root / "libs/dolphin/src/dolphin/os/OSTime.c").read_text(encoding="utf-8")
+        (root / "calendar.c").write_text(
+            "#include <dolphin.h>\n#include <dolphin/os/OSTime.h>\n" +
+            clock[clock.index("static int YearDays"):clock.index("asm long long OSGetTime")] +
+            clock[clock.index("static int IsLeapYear"):], encoding="utf-8")
+        status = (root / "libs/dolphin/src/dolphin/card/CARDStat.c").read_text(encoding="utf-8")
+        (root / "icon.inc").write_text(status[status.index("static void UpdateIconOffsets"):
+                                             status.index("s32 CARDGetStatus")], encoding="utf-8")
         vi = (root / "libs/dolphin/src/dolphin/vi/vi.c").read_text(encoding="utf-8")
         start = vi.index("VIRetraceCallback VISetPreRetraceCallback(")
         end = vi.index("\n}", vi.index("VIRetraceCallback VISetPostRetraceCallback(", start))
         (root / "retrace.inc").write_text(vi[start:end + 2], encoding="utf-8")
         modes = (root / "libs/dolphin/src/dolphin/gx/GXFrameBuf.c").read_text(encoding="utf-8")
-        ntsc = modes[modes.index("GXRenderModeObj GXNtsc480IntDf ="):modes.index("GXRenderModeObj GXNtsc480Int =")]
+        ntsc = "".join(modes[modes.index(f"GXRenderModeObj GXNtsc480{name} ="):
+                             modes.index(f"GXRenderModeObj GXNtsc480{end} =")]
+                       for name, end in (("IntDf", "IntAa"), ("Prog", "ProgAa")))
         (root / "ntsc.c").write_text("#include <dolphin/gx.h>\n" + ntsc)
         gx = root / "libs/dolphin/src/dolphin/gx"
         fifo = (gx / "GXFifo.c").read_text(encoding="utf-8")
@@ -103,8 +123,28 @@ def build(repo, sdk, revision, output, test):
         (root / "gx_scalar.inc").write_text("\n".join(scalar), encoding="utf-8")
         native = Path(__file__).resolve().parent
         for name in ("startup.c", "crash.c", "gx_startup.c", "display_copy.c", "display_copy.h",
-                     "audio_startup.c", "audio_startup.h", "ax_native.c", "reverb_std.h"):
+                     "audio_startup.c", "audio_startup.h", "ax_native.c", "reverb_std.h",
+                     "toy_storage.h", "sound_data.h", "card_storage.c"):
             shutil.copyfile(native / name, root / name)
+        toy = root / "src/melee/ty/toy.c"
+        text = toy.read_text(encoding="utf-8")
+        start = text.index("/* 4A26B8 */ static struct _Toy_804A26B8_t")
+        end = text.index("/* 4D5A40 */", start)
+        text = text[:start] + "VitaToyStorage vita_toy;\n" + text[end:]
+        text = text.replace("&_Toy_804A26B8.x0", "&_Toy_804A26B8")
+        start = text.index("void Toy_80311960(void)")
+        end = text.index("\n}", start)
+        reset = text[start:end].replace("u8* base;", "Toy26B8* base;").replace(
+            "(u8*) &_Toy_804A26B8", "&_Toy_804A26B8").replace(
+            "((u16*) (base + 0x194))[i + 5]", "base->trophy_flags[i]")
+        for index, field in (("CE", "x19C"), ("CD", "x19A"), ("1F4", "selectedIdx"),
+                             ("1F5", "selectedTrophyId"), ("1F6", "trophy_count")):
+            reset = reset.replace(f"((u16*) base)[0x{index}]", f"base->{field}")
+        toy.write_text(text[:start] + reset + text[end:], encoding="utf-8")
+        header = toy.with_suffix(".h")
+        text = header.read_text(encoding="utf-8")
+        text = text.replace("extern u16 Toy_804A284C[302];", '#include "toy_storage.h"')
+        header.write_text(text.replace("extern ToyAnimState Toy_804A2AA8;", ""), encoding="utf-8")
         ax_dir = root / "libs/dolphin/src/dolphin/ax"
         # Keep the AX scheduler and mailbox protocol, not the GameCube IRAM image.
         ax_out = ax_dir / "AXOut.c"
@@ -125,7 +165,17 @@ def build(repo, sdk, revision, output, test):
         driver = root / "src/sysdolphin/baselib/axdriver.c"
         text = driver.read_text(encoding="utf-8").replace(
             "static void AXDriverCallback(void)", "static void AXDriverCallback(int tick)")
-        driver.write_text(text, encoding="utf-8")
+        text = text.replace("    DVDClose(&fileInfo);", """    DVDClose(&fileInfo);
+    vita_sem(AXDriver_804D7798, AXDriver_804D779C);""")
+        driver.write_text('#include "sound_data.h"\n' + text, encoding="utf-8")
+        synth = root / "src/sysdolphin/baselib/synth.c"
+        text = synth.read_text(encoding="utf-8")
+        text = text.replace("static u32 hsd_SynthSFXLoadBuf[", "static _Alignas(32) u32 hsd_SynthSFXLoadBuf[")
+        text = text.replace("        HSD_ASSERTREPORT(0xCD,", """        vita_ssm_header(hsd_SynthSFXLoadBuf, hsd_SynthSFXBankHead[bankID + 1] - hsd_SynthSFXBank[bankID]);
+        HSD_ASSERTREPORT(0xCD,""")
+        text = text.replace("        bankID = HSD_Synth_804C2A60[0].bankID;", """        vita_ssm_records(HSD_Synth_804D7734, hsd_SynthSFXLoadBuf);
+        bankID = HSD_Synth_804C2A60[0].bankID;""")
+        synth.write_text('#include "sound_data.h"\n' + text, encoding="utf-8")
         devcom = root / "src/sysdolphin/baselib/devcom.c"
         text = devcom.read_text(encoding="utf-8")
         devcom.write_text(text.replace("static int HSD_DevCom_804C6330_bufs[",
@@ -149,10 +199,6 @@ def build(repo, sdk, revision, output, test):
             encoding="utf-8")
         db = (root / "libs/dolphin/src/dolphin/db/db.c").read_text(encoding="utf-8")
         error = (root / "src/melee/db/dberror.c").read_text(encoding="utf-8")
-        (root / "src/melee/db/dberror.c").write_text(
-            error[:error.index("/* 228AB4 */")]
-            + error[error.index("void db_ClearFPUExceptions("):error.index("\nstatic void fn_HSDPanicHandler(")],
-            encoding="utf-8")
         debug = (root / "src/sysdolphin/baselib/debug.c").read_text(encoding="utf-8")
         # Keep the original registration loop, debugger query and HSD callbacks.
         # MSL stdout internals and PowerPC exception reporting are platform-specific.
@@ -188,9 +234,13 @@ def build(repo, sdk, revision, output, test):
         if test:
             # Keep the ELF within the Windows vita-elf-create converter's limits.
             flags.append("-flto")
-            prefix, boundary, _ = main.partition("    gmMainLib_8015FBA4();")
+            prefix, boundary, _ = main.partition("    gm_801A4510();")
             if not boundary or prefix.count("int main(void)") != 1:
                 raise ValueError("unexpected startup boundary")
+            # The bounded master-disc test cannot connect to a development EXI server.
+            start = prefix.index(" &&\n        hsd_803931A4(-1)")
+            end = prefix.index("    db_InitScreenshot();", start)
+            prefix = prefix[:start] + ')\n        OSPanic(__FILE__, __LINE__, "EXI debugger requested");\n\n' + prefix[end:]
             (root / "src/melee/gm/startup.inc").write_text(
                 prefix.replace("int main(void)", "static void startup(void)") + "}\n", encoding="utf-8")
             source = driver.read_text(encoding="utf-8")
@@ -207,6 +257,18 @@ def build(repo, sdk, revision, output, test):
 
 int test_driver_ticks(void) { return AXDriver_804D778C; }
 
+int test_sem(void)
+{
+    if (AXDriver_804D779C != 132184 || AXDriver_804D77B0 != 55 ||
+        AXDriver_804D77B8 != 4035 || !AXDriver_804D77BC ||
+        AXDriver_804D77B4[1] != 528) return 0;
+    for (int i = 0; i < AXDriver_804D77B8; ++i) {
+        uintptr_t offset = (uintptr_t) AXDriver_804D77BC[i] - (uintptr_t) AXDriver_804D7798;
+        if (offset < 16380 || offset > AXDriver_804D779C - 4 || (offset & 3)) return 0;
+    }
+    return 1;
+}
+
 int test_audio_driver(void)
 {
     HSD_SM* prev = NULL;
@@ -220,13 +282,32 @@ int test_audio_driver(void)
     return entry || (AXDriver_804D603C & 0xff00) != 0x4200 ? -1 : 0;
 }
 """, encoding="utf-8")
-            synth = root / "src/sysdolphin/baselib/synth.c"
             with synth.open("a", encoding="utf-8") as unit:
                 unit.write("""
 int test_bank_bytes(void)
 {
     return hsd_SynthSFXBankNum == 3 && hsd_SynthSFXBankHead[3] == hsd_SynthSFXBankAREnd
         ? hsd_SynthSFXBankAREnd - hsd_SynthSFXBankHead[0] : -1;
+}
+
+int test_group(int bank, int entry, int first, int count, int bytes)
+{
+    struct SfxLoadStreamNode* node = (void*) HSD_Synth_804C2AE0[bank];
+    while (node && node->x4 != entry) node = node->x0;
+    if (!node || node->x8 != first || node->xC != count || node->x14 != bytes ||
+        node->x10 < hsd_SynthSFXBankHead[bank] ||
+        node->x10 + bytes > hsd_SynthSFXBank[bank]) return -1;
+    for (int i = first; i < first + count; ++i) {
+        struct SfxLoadStreamNode* sound = hsd_SynthSFXDataHash[i & 31];
+        while (sound && sound->x4 != i) sound = sound->x0;
+        if (!sound || sound->x8 < 1 || sound->x8 > 2 || sound->xC <= 0) return -1;
+        for (int ch = 0; ch < sound->x8; ++ch) {
+            u32* voice = (u32*) ((u8*) sound + 16 + 64 * ch);
+            if (voice[3] < node->x10 * 2 || voice[3] > voice[2] ||
+                voice[2] >= (node->x10 + bytes) * 2) return -1;
+        }
+    }
+    return node->x10;
 }
 """)
             menu = (root / "src/melee/mn/mnmain.c").read_text(encoding="utf-8")
@@ -246,12 +327,14 @@ int test_bank_bytes(void)
                 "libs/dolphin/src/dolphin/os/OSArena.c",
                 "libs/dolphin/src/dolphin/os/OSAlloc.c")]
             sources.extend(Path("src/sysdolphin/baselib") / f"{name}.c" for name in (
-                "aobj", "axdriver", "card", "controller", "devcom", "displayfunc", "fobj", "id",
+                "aobj", "axdriver", "card", "controller", "crypt", "devcom", "displayfunc", "fobj", "id",
                 "list", "lobj", "memory", "mtx", "rumble", "sislib",
                 "pobj", "random", "robj", "shadow", "tev"))
             sources.extend(Path("src/melee/lb") / f"{name}.c" for name in (
                 "lb_0195", "lbarq", "lbcardgame", "lbcardnew", "lbdvd", "lbheap", "lbmemory", "lbsnap",
-                "lbtime", "lbmthp"))
+                "lbtime", "lbmthp", "lblanguage", "lb_00B0", "lb_0192"))
+            sources.extend(map(Path, ("src/melee/gm/gm_1601.c", "src/melee/gm/gmvs.c",
+                                      "src/melee/mn/mnname.c", "src/melee/mn/mnnamenew.c")))
         else:
             entry.write_text(main.replace("int main(void)", "static int game_main(void)") + """
 void vita_launch(int argc, char** argv);
@@ -261,7 +344,8 @@ int main(int argc, char** argv)
     return game_main();
 }
 """, encoding="utf-8")
-            sources.append(Path("src/melee/db/dberror.c"))
+        sources.extend(map(Path, ("src/melee/db/dbitem.c", "src/melee/db/dbscreenshot.c")))
+        sources.extend((toy.relative_to(root), Path("calendar.c"), Path("card_storage.c")))
         sources.extend(sorted(path.relative_to(root) for path in ax_dir.glob("AX*.c")))
         sources.extend((fx / name).relative_to(root) for name in ("axfx.c", "delay.c", "reverb_std.c"))
         sources.extend(map(Path, ("startup.c", "crash.c", "gx_startup.c", "display_copy.c", "ax_native.c",
@@ -271,7 +355,8 @@ int main(int argc, char** argv)
 
         def compile_unit(path):
             obj = path.with_suffix(".o")
-            abi = ["-fno-strict-aliasing"] if path.parent.name == "ax" or path.name == "ax_native.c" else []
+            abi = ["-fno-strict-aliasing"] if path.parent.name == "ax" or path.name in (
+                "ax_native.c", "toy.c", "synth.c", "axdriver.c") else []
             result = subprocess.run([gcc, *flags, *abi, "-c", path, "-o", obj], cwd=root,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             return obj, result

@@ -1,0 +1,243 @@
+#include <dolphin.h>
+#include <dolphin/card.h>
+#include <stdlib.h>
+#include <string.h>
+#include "icon.inc"
+
+// A process-private card. Unmount retains its contents; exit discards them.
+enum { Sector = CARD_SYSTEM_BLOCK_SIZE, Capacity = (1024 - CARD_NUM_SYSTEM_BLOCK) * Sector };
+static struct {
+    CARDStat stat;
+    u8* data;
+} slots[CARD_MAX_FILE];
+static BOOL mounted, pending;
+static CARDCallback completion;
+static s32 transferred;
+
+static int ready(int chan)
+{
+    if (chan != 0 || !mounted) return CARD_RESULT_NOCARD;
+    return pending ? CARD_RESULT_BUSY : CARD_RESULT_READY;
+}
+
+static int finish(CARDCallback cb, int bytes)
+{
+    transferred = bytes;
+    completion = cb;
+    pending = TRUE;
+    return CARD_RESULT_READY;
+}
+
+void vita_card_dispatch(void)
+{
+    while (pending) {
+        CARDCallback cb = completion;
+        completion = NULL;
+        pending = FALSE;
+        if (cb) cb(0, CARD_RESULT_READY);
+    }
+}
+
+s32 CARDMountAsync(s32 chan, void* work, CARDCallback detach, CARDCallback cb)
+{
+    if (!CARDProbe(chan)) return CARD_RESULT_NOCARD;
+    if (!work) return CARD_RESULT_FATAL_ERROR;
+    if (pending || mounted) return CARD_RESULT_BUSY;
+    mounted = TRUE;
+    return finish(cb, 0);
+}
+
+s32 CARDUnmount(s32 chan)
+{
+    int result = ready(chan);
+    if (result) return result;
+    mounted = FALSE;
+    return CARD_RESULT_READY;
+}
+
+s32 CARDFreeBlocks(s32 chan, s32* bytes, s32* files)
+{
+    int result = ready(chan);
+    if (result) return result;
+    int space = Capacity, count = CARD_MAX_FILE;
+    for (int i = 0; i < CARD_MAX_FILE; ++i) {
+        if (!slots[i].data) continue;
+        space -= slots[i].stat.length;
+        --count;
+    }
+    if (bytes) *bytes = space;
+    if (files) *files = count;
+    return space < 0 ? CARD_RESULT_BROKEN : CARD_RESULT_READY;
+}
+
+s32 CARDCheckAsync(s32 chan, CARDCallback cb)
+{
+    int result = CARDFreeBlocks(chan, NULL, NULL);
+    if (result) return result;
+    for (int i = 0; i < CARD_MAX_FILE; ++i)
+        if (slots[i].data && (!slots[i].stat.length || slots[i].stat.length % Sector))
+            return CARD_RESULT_BROKEN;
+    return finish(cb, 0);
+}
+
+static void erase(int i)
+{
+    free(slots[i].data);
+    memset(&slots[i], 0, sizeof(slots[i]));
+}
+
+s32 CARDFormatAsync(s32 chan, CARDCallback cb)
+{
+    int result = ready(chan);
+    if (result) return result;
+    for (int i = 0; i < CARD_MAX_FILE; ++i) erase(i);
+    return finish(cb, 0);
+}
+
+static int find(int chan, const char* name)
+{
+    int result = ready(chan);
+    if (result) return result;
+    if (!name || !*name) return CARD_RESULT_FATAL_ERROR;
+    if (strnlen(name, CARD_FILENAME_MAX + 1) > CARD_FILENAME_MAX)
+        return CARD_RESULT_NAMETOOLONG;
+    for (int i = 0; i < CARD_MAX_FILE; ++i)
+        if (slots[i].data && !strncmp(name, slots[i].stat.fileName, CARD_FILENAME_MAX)) return i;
+    return CARD_RESULT_NOFILE;
+}
+
+static int lookup(int chan, int i)
+{
+    int result = ready(chan);
+    if (result) return result;
+    return i >= 0 && i < CARD_MAX_FILE && slots[i].data ? CARD_RESULT_READY : CARD_RESULT_NOFILE;
+}
+
+s32 CARDFastOpen(s32 chan, s32 i, CARDFileInfo* file)
+{
+    int result = lookup(chan, i);
+    if (result) return result;
+    if (!file) return CARD_RESULT_FATAL_ERROR;
+    *file = (CARDFileInfo) { .chan = chan, .fileNo = i };
+    return CARD_RESULT_READY;
+}
+
+s32 CARDOpen(s32 chan, const char* name, CARDFileInfo* file)
+{
+    int i = find(chan, name);
+    return i < 0 ? i : CARDFastOpen(chan, i, file);
+}
+
+s32 CARDClose(CARDFileInfo* file)
+{
+    if (!file) return CARD_RESULT_FATAL_ERROR;
+    int result = lookup(file->chan, file->fileNo);
+    if (!result) file->chan = -1;
+    return result;
+}
+
+s32 CARDCreateAsync(s32 chan, const char* name, u32 size, CARDFileInfo* file, CARDCallback cb)
+{
+    int result = find(chan, name);
+    if (result != CARD_RESULT_NOFILE) return result < 0 ? result : CARD_RESULT_EXIST;
+    if (!file || !size || size % Sector) return CARD_RESULT_FATAL_ERROR;
+    s32 bytes;
+    result = CARDFreeBlocks(chan, &bytes, NULL);
+    if (result) return result;
+    if (size > (u32) bytes) return CARD_RESULT_INSSPACE;
+    for (int i = 0; i < CARD_MAX_FILE; ++i) {
+        if (slots[i].data) continue;
+        slots[i].data = malloc(size);
+        if (!slots[i].data) return CARD_RESULT_IOERROR;
+        memset(slots[i].data, 0xff, size);
+        CARDStat* st = &slots[i].stat;
+        strncpy(st->fileName, name, CARD_FILENAME_MAX);
+        memcpy(st->gameName, DVDGetCurrentDiskID()->gameName, sizeof(st->gameName));
+        memcpy(st->company, DVDGetCurrentDiskID()->company, sizeof(st->company));
+        st->length = size;
+        st->time = OSTicksToSeconds(OSGetTime());
+        st->iconAddr = st->commentAddr = 0xffffffff;
+        *file = (CARDFileInfo) { .chan = chan, .fileNo = i };
+        return finish(cb, 0);
+    }
+    return CARD_RESULT_NOENT;
+}
+
+s32 CARDDeleteAsync(s32 chan, char* name, CARDCallback cb)
+{
+    int i = find(chan, name);
+    if (i < 0) return i;
+    erase(i);
+    return finish(cb, 0);
+}
+
+s32 CARDRenameAsync(s32 chan, const char* from, const char* to, CARDCallback cb)
+{
+    int i = find(chan, from);
+    if (i < 0) return i;
+    int result = find(chan, to);
+    if (result != CARD_RESULT_NOFILE) return result < 0 ? result : CARD_RESULT_EXIST;
+    strncpy(slots[i].stat.fileName, to, CARD_FILENAME_MAX);
+    return finish(cb, 0);
+}
+
+s32 CARDGetStatus(s32 chan, s32 i, CARDStat* st)
+{
+    int result = lookup(chan, i);
+    if (result) return result;
+    if (!st) return CARD_RESULT_FATAL_ERROR;
+    *st = slots[i].stat;
+    CARDDir dir = { .iconAddr = st->iconAddr, .iconFormat = st->iconFormat,
+                    .bannerFormat = st->bannerFormat };
+    UpdateIconOffsets(&dir, st);
+    return CARD_RESULT_READY;
+}
+
+s32 CARDSetStatusAsync(s32 chan, s32 i, CARDStat* st, CARDCallback cb)
+{
+    int result = lookup(chan, i);
+    if (result) return result;
+    CARDStat* dst = &slots[i].stat;
+    if (!st || (st->iconAddr != 0xffffffff && st->iconAddr >= Sector) ||
+        (st->commentAddr != 0xffffffff && st->commentAddr > dst->length - CARD_COMMENT_SIZE))
+        return CARD_RESULT_FATAL_ERROR;
+    dst->bannerFormat = st->bannerFormat;
+    dst->iconAddr = st->iconAddr;
+    dst->iconFormat = st->iconFormat;
+    dst->iconSpeed = st->iconSpeed;
+    dst->commentAddr = st->commentAddr;
+    dst->time = OSTicksToSeconds(OSGetTime());
+    return finish(cb, 0);
+}
+
+static int transfer(CARDFileInfo* file, void* buf, int len, int off, CARDCallback cb, BOOL write)
+{
+    if (!file || !buf) return CARD_RESULT_FATAL_ERROR;
+    int result = lookup(file->chan, file->fileNo);
+    if (result) return result;
+    int i = file->fileNo, unit = write ? Sector : CARD_READ_SIZE;
+    if (off < 0 || len <= 0 || off % unit || len % unit ||
+        (u32) off > slots[i].stat.length || (u32) len > slots[i].stat.length - off)
+        return CARD_RESULT_LIMIT;
+    if (write) {
+        memcpy(slots[i].data + off, buf, len);
+        slots[i].stat.time = OSTicksToSeconds(OSGetTime());
+    } else {
+        memcpy(buf, slots[i].data + off, len);
+    }
+    file->offset = off + len;
+    file->length = 0;
+    return finish(cb, len);
+}
+
+s32 CARDReadAsync(CARDFileInfo* file, void* buf, s32 len, s32 off, CARDCallback cb)
+{
+    return transfer(file, buf, len, off, cb, FALSE);
+}
+
+s32 CARDWriteAsync(CARDFileInfo* file, void* buf, s32 len, s32 off, CARDCallback cb)
+{
+    return transfer(file, buf, len, off, cb, TRUE);
+}
+
+long CARDGetXferredBytes(long chan) { return chan == 0 && mounted ? transferred : CARD_RESULT_NOCARD; }

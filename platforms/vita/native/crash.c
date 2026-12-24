@@ -14,6 +14,15 @@ static struct { OSContext context; } HSD_Debug_804C2608;
 static OSErrorHandler handlers[16];
 static FILE* output;
 
+void db_ClearFPUExceptions(void)
+{
+    // ARM FPSCR cumulative exceptions (IDC and IXC through IOC), not control bits.
+    unsigned fpscr;
+    __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr));
+    fpscr &= ~0x9fu;
+    __asm__ volatile("vmsr fpscr, %0" : : "r"(fpscr) : "memory");
+}
+
 static int write_report(void* stream, const char* text, int size)
 {
     if (reportCallback) reportCallback((const unsigned char*) text, size);

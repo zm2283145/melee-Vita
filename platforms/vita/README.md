@@ -20,7 +20,15 @@ the beginning of `gmmain.c` in source order through `HSD_InitComponent`,
 the full `lbAudioAx_8002838C`, controller initialization, LB heaps, DVD
 preload state, ARQ, card and snapshot state, GM cold-start settings, movie
 state and `HSD_SisLib_803A6048(0xC000)`. It checks allocation and release
-in the 48 KiB SIS text heap. It stops before `gmMainLib_8015FBA4`.
+in the 48 KiB SIS text heap. It runs `gmMainLib_8015FBA4`, screenshot
+initialization, the startup report, item-spawn setup and ARM floating-point
+exception clearing. It stops immediately before `gm_801A4510`. The bounded
+guest rejects requests for the development EXI server.
+
+The guest checks US save defaults, power count, name slots and trophy state.
+`toy_storage.h` groups five adjacent GameCube globals in one allocation with
+compile-time offset checks. The test fills that allocation with a sentinel,
+runs `Toy_80311960`, checks every changed and unchanged byte, then restores it.
 
 The Vita adapters provide an arena,
 clock, vblank waits, built-in controller input, a read-only disc and an
@@ -33,7 +41,11 @@ The original periodic alarm samples the HSD five-entry controller queue
 and probes the card slots. Start+Select+L+R maps to the reset switch.
 Only cold launch is tested, not process relaunch or external controllers.
 The DVD adapter reads synchronously and defers one outstanding completion
-until interrupt restoration. Card mounting and save transfers are not implemented.
+until interrupt restoration. Slot A uses a process-private 8 MiB card, not
+the user's saves. The guest checks the original LB queue's missing-file result,
+then creates, writes, remounts, reads and deletes one 8 KiB test file through
+the CARD adapter. It also checks rejection of an out-of-range read. Contents
+do not persist across launches. This does not test an original game save.
 
 The original `db_SetupCrashHandler` installs the HSD report buffer and
 registers 12 handlers, including index 15 (one past the SDK table). The
@@ -68,6 +80,12 @@ stereo stream and DSP ports at requested rates of 48 and 32 kHz. It reopens
 the DSP port for rate changes. Stock Vita3K returned zero for the frequency
 query, so actual sample rates were not independently measured.
 
+`lbAudioAx_80028690` loads the US `main`, `nr_name`, `pokemon`, `end` and
+`nr_title` SSM files. The adapter converts the metadata, not the samples.
+The guest checks 348 sound records, compares all 3,030,400 encoded bytes
+in ARAM against the disc and checks 4,035 relocated `smash2.sem` pointers.
+These checks do not play the banks.
+
 `HSD_SynthInit` calls Dolphin's `AXInit`. The Vita backend binds the AX task
 to a CPU command processor instead of uploading GameCube DSP microcode.
 It uses the original AX voice tables, list builder, output rotation and
@@ -97,13 +115,10 @@ converted, not the typed UI payloads. This does **not** enter `GM_BOOT`, run
 executable link**. `build-vita\native\scenes` contains the partial ARM object,
 `compile.log`, the pre-SDK `unresolved.txt`, the SDK `link.log` and distinct
 undefined references in `missing.txt`. The partial object includes the mode
-registry, scene dispatch, Player, HSD scheduling, menus and results. The next
-initializer sets save defaults and calls `lbAudioAx_80028690` to load the
-first sound banks and `smash2.sem`. Its dependencies include card operations,
-calendar conversion, and the original trophy state. `Toy_80311960` addresses
-adjacent GameCube globals through a 12-byte base object; that layout is not
-valid with separately placed ARM globals. Do not run it unchanged.
-The DOL-backed font units are not linked.
+registry, scene dispatch, Player, HSD scheduling, menus and results.
+`gm_801A4510` runs the registered mode initializers before it selects the
+boot or progressive-scan path. `VIGetDTVStatus`, `OSGetProgressiveMode`,
+GX viewport operations and the DOL-backed SIS font atlas remain unresolved.
 The game uses 32-bit enums; VitaSDK reports a different enum ABI in its
 libraries. Do not assume cross-library structure compatibility.
 

@@ -134,6 +134,7 @@ BOOL OSDisableInterrupts(void)
 
 static DVDFileInfo* pending_read;
 static s32 read_result;
+void vita_card_dispatch(void);
 
 static void dispatch_reads(void)
 {
@@ -151,6 +152,9 @@ BOOL OSRestoreInterrupts(BOOL level)
     BOOL previous = enabled;
     enabled = level;
     if (level) {
+        enabled = FALSE;
+        vita_card_dispatch();
+        enabled = TRUE;
         dispatch_reads();
         vita_ar_dispatch();
         vita_audio_poll();
@@ -235,11 +239,27 @@ long DVDReadPrio(DVDFileInfo* file, void* dst, long length, long offset, long pr
 {
     (void) priority;
     if (!file || !dst || offset < 0 || length < 0 || (u32) offset > file->length ||
-        (u32) length > file->length - offset || !disc ||
+        (u32) length > OSRoundUp32B(file->length) - offset || !disc ||
         fseek(disc, file->startAddr + offset, SEEK_SET) ||
         fread(dst, 1, length, disc) != (size_t) length) return -1;
     file->cb.transferredSize = length;
     return length;
+}
+
+BOOL DVDClose(DVDFileInfo* file)
+{
+    if (!file || pending_read == file) return FALSE;
+    file->callback = NULL;
+    file->length = 0;
+    return TRUE;
+}
+
+BOOL vita_dvd_pending(void)
+{
+    if (!disc || ferror(disc)) OSPanic(__FILE__, __LINE__, "ISO unavailable");
+    BOOL previous = OSDisableInterrupts();
+    OSRestoreInterrupts(previous);
+    return pending_read != NULL;
 }
 
 BOOL DVDReadAsyncPrio(DVDFileInfo* file, void* dst, s32 length, s32 offset,
@@ -247,6 +267,7 @@ BOOL DVDReadAsyncPrio(DVDFileInfo* file, void* dst, s32 length, s32 offset,
 {
     if (pending_read || !file || !callback) return FALSE;
     read_result = DVDReadPrio(file, dst, length, offset, priority);
+    if (read_result != length) OSPanic(__FILE__, __LINE__, "DVD read %d at %d", length, offset);
     file->callback = callback;
     pending_read = file;
     return TRUE;

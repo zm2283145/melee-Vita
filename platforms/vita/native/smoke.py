@@ -1,4 +1,4 @@
-"""Run the triangle or static Battlefield probe in a disposable Windows Vita3K."""
+"""Run native stage and fighter probes in a disposable Windows Vita3K."""
 
 import argparse
 import hashlib
@@ -12,7 +12,7 @@ import time
 import zipfile
 
 
-def read_battlefield(iso):
+def read_archive(iso, filename, expected_size):
     with iso.open("rb") as disc:
         if iso.stat().st_size != 1459978240 or disc.read(8) != b"GALE01\x00\x02":
             raise ValueError("expected a full GALE01 Rev 2 ISO")
@@ -27,16 +27,16 @@ def read_battlefield(iso):
             raise ValueError("invalid filesystem table")
         for entry in range(1, count):
             name, start, length = struct.unpack_from(">III", table, entry * 12)
-            if name >> 24 or not table.startswith(b"GrNBa.dat\0", count * 12 + name):
+            if name >> 24 or not table.startswith(filename.encode() + b"\0", count * 12 + name):
                 continue
-            if length != 452171:
-                raise ValueError("unexpected Battlefield archive length")
+            if length != expected_size:
+                raise ValueError(f"unexpected {filename} length")
             disc.seek(start)
             archive = disc.read(length)
             if len(archive) != length:
-                raise ValueError("truncated Battlefield archive")
+                raise ValueError(f"truncated {filename}")
             return archive
-    raise ValueError("missing GrNBa.dat")
+    raise ValueError(f"missing {filename}")
 
 
 def check_frame(path, battlefield=False, textured=0, tick=0):
@@ -69,6 +69,17 @@ def check_frame(path, battlefield=False, textured=0, tick=0):
                 offset = (360 * 960 + 618) * 4
                 if frame[offset:offset + 3] != bytes((193, 151, 234)):
                     return "main platform reflection mismatch"
+            if textured == 5:
+                # Tail, crest, torso and foot within the independently projected
+                # bind silhouette, plus untouched sky and platform below the foot.
+                for x, y, rgb in (
+                    (400, 282, (115, 101, 57)), (525, 180, (179, 55, 24)),
+                    (480, 220, (84, 69, 35)), (480, 310, (94, 80, 36)),
+                    (480, 150, (17, 20, 29)), (480, 320, (0, 0, 0)),
+                ):
+                    offset = (y * 960 + x) * 4
+                    if frame[offset:offset + 3] != bytes(rgb):
+                        return f"Giga Bowser placement mismatch at ({x}, {y})"
             if textured == 3:
                 sky = {
                     0: ((14, 19, 26), (16, 20, 28)),
@@ -88,6 +99,7 @@ def check_frame(path, battlefield=False, textured=0, tick=0):
                 (3, 100): "8b19b4cbfbff59f6b2433f0f31a1a8be28f72946371a5069ecf9e149e899a500",
                 (3, 200): "96eb704b69cd8f7a74b2b037c53a206a1fa5769f10b41d4baa53a32334cf55a7",
                 (3, 300): "68e6f387bb8633d03ec80da778d194ab5a404cf1622a703105320d791744a4c6",
+                (5, 0): "a29ba8790a3771a0631f9aad802d4e52ed19a544157b248e6330aafb471852a6",
             }
             if digest != digests[textured, tick]:
                 return f"unexpected textured frame {digest}"
@@ -126,8 +138,11 @@ def run(args, root):
     data = profile / "ux0" / "data"
     data.mkdir(parents=True)
     if args.iso:
-        (data / "GrNBa.dat").write_bytes(read_battlefield(args.iso))
-    mode = (4 if args.animated else 3 if args.background else
+        (data / "GrNBa.dat").write_bytes(read_archive(args.iso, "GrNBa.dat", 452171))
+    if args.giga_bowser:
+        for filename, size in (("PlGk.dat", 197037), ("PlGkNr.dat", 515320)):
+            (data / filename).write_bytes(read_archive(args.iso, filename, size))
+    mode = (5 if args.giga_bowser else 4 if args.animated else 3 if args.background else
             2 if args.reflections else int(args.textured))
     if mode:
         (data / "MLNAT0001.textured").write_bytes(bytes([mode]))
@@ -155,7 +170,7 @@ def run(args, root):
     ]
     marker = data / "MLNAT0001.txt"
     target = ("Battlefield" if args.iso else "pixels", "textured", "reflections",
-              "background", "animated")[mode]
+              "background", "animated", "giga-bowser")[mode]
     deadline = time.monotonic() + args.timeout
     with subprocess.Popen(command, cwd=root, env=env) as process:
         try:
@@ -202,11 +217,13 @@ if __name__ == "__main__":
     modes.add_argument("--reflections", action="store_true", help="include secondary layers")
     modes.add_argument("--background", action="store_true", help="include reflections and sky")
     modes.add_argument("--animated", action="store_true", help="play the first sky rotation loop")
+    modes.add_argument("--giga-bowser", action="store_true", help="draw Giga Bowser in bind pose")
     parser.add_argument("--timeout", type=int)
     args = parser.parse_args()
     if args.timeout is None:
         args.timeout = 180 if args.animated else 20
-    if (args.textured or args.reflections or args.background or args.animated) and not args.iso:
+    if (args.textured or args.reflections or args.background or args.animated
+            or args.giga_bowser) and not args.iso:
         parser.error("Battlefield material modes require --iso")
     with tempfile.TemporaryDirectory(prefix="native-vita-") as temp:
         raise SystemExit(run(args, Path(temp)))

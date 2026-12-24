@@ -77,6 +77,7 @@ static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
         if (tick == 100 || tick == 300) expected_corner = RGBA8(17, 20, 29, 194);
         if (tick == 200) expected_corner = RGBA8(14, 19, 29, 194);
     }
+    if (textured == GigaBowser) expected_center = RGBA8(120, 106, 58, 255);
     if (sample != expected || corner != expected_corner ||
         (stage && center != expected_center)) {
         char message[96];
@@ -117,7 +118,7 @@ int main(void)
     if (mode) {
         int value = fgetc(mode);
         if (value == EOF && feof(mode)) value = Textured;
-        if (fclose(mode) || value < Textured || value > Animated) {
+        if (fclose(mode) || value < Textured || value > GigaBowser) {
             report("NATIVE FAIL mode");
             return 1;
         }
@@ -149,7 +150,8 @@ int main(void)
     // The queue is drained. Let process exit reclaim this one-shot context;
     // vita2d_fini hangs on stock Vita3K 4221 after framebuffer readback.
     if (!result)
-        result = report(textured == Animated ? "NATIVE PASS animated" :
+        result = report(textured == GigaBowser ? "NATIVE PASS giga-bowser" :
+                        textured == Animated ? "NATIVE PASS animated" :
                         textured == Background ? "NATIVE PASS background" :
                         textured == Reflections ? "NATIVE PASS reflections" :
                         textured ? "NATIVE PASS textured" :

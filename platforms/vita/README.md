@@ -16,6 +16,7 @@ python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --reflections --timeout 30
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --background --timeout 30
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --animated
+python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --giga-bowser --timeout 40
 ```
 
 `MLNAT0001` builds `C_MTXMultVec`, `C_MTXCopy`, `C_MTXConcat`, `HSD_MtxSRT`
@@ -23,8 +24,9 @@ and the Dolphin matrix headers from the local
 Git object `cf1955f4cc84b60289d83509cea5031749318946`, not the checkout's
 working files. It omits the PowerPC assembly and uses standard C assertions.
 Without `--iso` the probe draws a synthetic triangle. With `--iso` the runner
-reads the GALE01 Rev 2 filesystem and copies only `GrNBa.dat` into the
-temporary profile. The guest verifies the exact archive digest before
+reads the GALE01 Rev 2 filesystem and copies `GrNBa.dat` into the temporary
+profile. Only `--giga-bowser` also reads `PlGk.dat` and `PlGkNr.dat`.
+The guest verifies each exact archive digest before
 relocating pointers (`-12` means a digest mismatch). It follows `map_head`
 to Battlefield foreground model 6, applies the static joint transforms and
 expands the indexed polygon data once. The 7,920 triangles use a fixed
@@ -52,6 +54,17 @@ It checks full frames and sky samples at ticks 0, 100, 200, 300 and 400.
 The endpoints must match `--background` exactly. This mode defaults to a
 180-second timeout. It does not run the event track, sky transitions, full
 GameCube lighting or texture combiner, game boot or gameplay.
+
+`--giga-bowser` uses `ftDataGkoopa` and `PlyGkoopa5K_Share_joint` from
+the boss archives named by `ftGigaKoopa/ftgkoopa.c`. The 76-joint bind pose
+faces right at the stage origin with no extra scale. Model group 0, variant
+0 selects 50 of 124 drawables: 64 envelope and 12 rigid polygon objects,
+5,345 triangles in 50 fighter draws. Forty drawables use CMPR diffuse maps
+(including TEX1 when TEX0 is a bump map). Five are untextured and five
+reflection-only materials use diffuse color instead. Bump mapping, fighter
+lighting, animation, collision and controls are not implemented. The runner
+checks the tail, crest, torso, foot and surrounding stage against the fixed
+camera capture, as well as the full frame digest.
 
 The Windows runner uses stock Vita3K's **windowed** SDL frontend (build 4221)
 and Vulkan. It copies the runtime into a temporary directory, creates a fresh

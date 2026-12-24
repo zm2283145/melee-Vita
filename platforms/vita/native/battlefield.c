@@ -1,4 +1,4 @@
-#include <dolphin/mtx.h>
+#include "model.h"
 #include "battlefield.h"
 #include "../gx_decoder.h"
 #include "../texture_decoder.h"
@@ -8,8 +8,6 @@
 #include <math.h>
 #include <mbedtls/sha256.h>
 #include <stdlib.h>
-
-void HSD_MtxSRT(Mtx m, Vec3* scale, Vec3* rotation, Vec3* position, Vec3* parent);
 
 enum { StripTriangles = 7054, QuadTriangles = 866, ArchiveSize = 452171 };
 static unsigned char archive[ArchiveSize];
@@ -31,18 +29,6 @@ static struct {
 } sky_anim;
 static vita2d_texture_vertex reflected[142 * 3];
 static unsigned reflected_vertices;
-
-struct Material {
-    unsigned first, count;
-    unsigned color;
-    int translucent;
-    int reflection;
-    const unsigned char* image;
-    const unsigned char* palette;
-    vita2d_texture* texture;
-    float scale_s, scale_t, offset_s, offset_t;
-    unsigned reflection_start, reflection_repeat;
-};
 
 static struct Material materials[54];
 static struct Material sky;
@@ -72,43 +58,24 @@ static int prepare_multiply(void)
         (const SceGxmProgram*) texture_v_gxp_start, &multiply);
 }
 
-static uint32_t word(const unsigned char* p)
+int load_map(struct Material* material, const unsigned char* t,
+             const struct Material* cache, unsigned count)
 {
-    return (uint32_t) p[0] << 24 | (uint32_t) p[1] << 16 |
-           (uint32_t) p[2] << 8 | p[3];
-}
-
-static unsigned char* link_at(const unsigned char* p)
-{
-    unsigned char* result;
-    memcpy(&result, p, sizeof(result));
-    return result;
-}
-
-static float scalar(const unsigned char* p)
-{
-    uint32_t bits = word(p);
-    float value;
-    memcpy(&value, &bits, sizeof(value));
-    return value;
-}
-
-static Vec vector(const unsigned char* p)
-{
-    return (Vec){ scalar(p), scalar(p + 4), scalar(p + 8) };
-}
-
-static int load_image(struct Material* material, const unsigned char* t)
-{
+    // HSD TObjMakeMtx for unrotated UV maps.
+    material->scale_s = t[0x3c] / scalar(t + 0x1c);
+    material->scale_t = t[0x3d] / scalar(t + 0x20);
+    material->offset_s = -scalar(t + 0x28);
+    material->offset_t = -scalar(t + 0x2c);
+    if (word(t + 0x38) == 2) material->offset_t -= 1 / material->scale_t;
     const unsigned char* image = link_at(t + 0x4c);
     const unsigned char* tlut = link_at(t + 0x50);
     material->image = link_at(image);
     material->palette = tlut ? link_at(tlut) : NULL;
     // Shared image/palette pairs in this pinned model also share wrap modes.
-    for (unsigned i = 0; i < material_count; ++i) {
-        if (materials[i].image == material->image &&
-            materials[i].palette == material->palette) {
-            material->texture = materials[i].texture;
+    for (unsigned i = 0; i < count; ++i) {
+        if (cache[i].image == material->image &&
+            cache[i].palette == material->palette) {
+            material->texture = cache[i].texture;
             return 0;
         }
     }
@@ -158,19 +125,13 @@ static int load_material(const unsigned char* m, unsigned first, enum StageMode 
     const unsigned char* t = link_at(m + 8);
     if (t) {
         material->reflection = (word(t + 0x40) & 0xf) == 1;
-        // HSD TObjMakeMtx, specialized for the unrotated TEX0 maps on model 6.
-        material->scale_s = t[0x3c] / scalar(t + 0x1c);
-        material->scale_t = t[0x3d] / scalar(t + 0x20);
-        material->offset_s = -scalar(t + 0x28);
-        material->offset_t = -scalar(t + 0x2c);
-        if (word(t + 0x38) == 2) material->offset_t -= 1 / material->scale_t;
-        int result = load_image(material, t);
+        int result = load_map(material, t, materials, material_count);
         if (result) return result;
         const unsigned char* layer = link_at(t + 4);
         if (mode >= Reflections && layer) {
             if (word(layer + 0x40) != 0x40081 || layer[0x3d] != 1) return -28;
             if (!gradient.texture) {
-                result = load_image(&gradient, layer);
+                result = load_map(&gradient, layer, materials, material_count);
                 if (result) return result;
             } else if (gradient.image != link_at(link_at(layer + 0x4c))) {
                 return -28;
@@ -309,6 +270,7 @@ int draw_textured_battlefield(unsigned tick)
                 vita2d_draw_array(SCE_GXM_PRIMITIVE_TRIANGLES, vertices, m->count);
             }
         }
+        if (!pass && draw_giga_bowser()) return -3;
     }
     sceGxmSetFrontDepthFunc(context, SCE_GXM_DEPTH_FUNC_ALWAYS);
     sceGxmSetBackDepthFunc(context, SCE_GXM_DEPTH_FUNC_ALWAYS);
@@ -346,7 +308,7 @@ static int visit(unsigned char* joint, Mtx parent, unsigned* count, enum StageMo
                 const unsigned char* m = link_at(d + 8);
                 const unsigned char* t = link_at(m + 8);
                 if (word(t + 0x40) != 0x30081 || scalar(t + 0x44) != 1) return -30;
-                int result = load_image(&sky, t);
+                int result = load_map(&sky, t, materials, material_count);
                 if (result) return result;
                 unsigned alpha = (unsigned) (scalar(link_at(m + 12) + 12) * 255 + 0.5f);
                 sky.color = RGBA8(255, 255, 255, alpha);
@@ -424,27 +386,22 @@ static int visit(unsigned char* joint, Mtx parent, unsigned* count, enum StageMo
     return 0;
 }
 
-int load_battlefield(const vita2d_color_vertex** vertices, enum StageMode mode)
+int load_archive(const char* path, unsigned char* archive, size_t capacity,
+                 const unsigned char expected[32], const char* name, unsigned char** root)
 {
-    FILE* file = fopen("ux0:data/GrNBa.dat", "rb");
+    FILE* file = fopen(path, "rb");
     if (!file) return errno == ENOENT ? 0 : -10;
-    size_t size = fread(archive, 1, sizeof(archive), file);
+    size_t size = fread(archive, 1, capacity, file);
     int extra = fgetc(file);
     int failed = ferror(file);
-    if (fclose(file) || failed || size != sizeof(archive) || extra != EOF)
+    if (fclose(file) || failed || size != capacity || extra != EOF)
         return -11;
 
-    // Only this exact GALE01 Rev 2 graph has been checked for rigid joints,
-    // valid pointer ranges and acyclic child/sibling lists.
-    static const unsigned char expected[32] = {
-        0x5b, 0x91, 0x4b, 0x8f, 0x28, 0xc0, 0xdc, 0x16,
-        0xb1, 0xba, 0xfa, 0xd6, 0x87, 0x04, 0xe7, 0x43,
-        0xd4, 0x95, 0xea, 0xd4, 0x1f, 0x0b, 0x95, 0x4c,
-        0xca, 0x84, 0x47, 0x9d, 0x68, 0x68, 0xa3, 0xb7
-    };
+    // Only the pinned Rev 2 graphs are safe to relocate and traverse.
+    unsigned char* data = archive + 32;
     unsigned char digest[32];
     if (mbedtls_sha256(archive, size, digest, 0) ||
-        memcmp(expected, digest, sizeof(expected))) return -12;
+        memcmp(expected, digest, sizeof(digest))) return -12;
 
     const unsigned char* reloc = data + word(archive + 4);
     unsigned reloc_count = word(archive + 8);
@@ -459,43 +416,35 @@ int load_battlefield(const vita2d_color_vertex** vertices, enum StageMode mode)
         (const char*) symbols + 8 * (public_count + word(archive + 16));
     for (unsigned i = 0; i < public_count; ++i) {
         const unsigned char* entry = symbols + i * 8;
-        if (strcmp(names + word(entry + 4), "map_head")) continue;
-        // grBattle_OnInit creates GObj 6 for the foreground (UnkStageDat_x8_t).
-        unsigned char* models = link_at(data + word(entry) + 8);
-        Mtx camera = { { 4, 0, 0, 480 }, { 0, -4, 0.7f, 308 },
-                       { 0, 0.175f, 1, 0 } };
-        unsigned count = 0;
-        int result = visit(link_at(models + 6 * 0x34), camera, &count, mode, 0);
-        if (result) return result;
-        if (count != ARRAY_SIZE(mesh)) return -13;
-        *vertices = mesh;
-        if (mode != Geometry) {
-            if (mode >= Reflections) {
-                if (reflected_vertices != ARRAY_SIZE(reflected)) return -29;
-                if (prepare_multiply() < 0) return -27;
-            }
-            if (mode >= Background) {
-                unsigned sky_count = 0;
-                result = visit(link_at(models + 0x34), camera, &sky_count, mode, 1);
-                if (result) return result;
-                if (sky_count != ARRAY_SIZE(sky_vertices)) return -30;
-                if (mode == Animated) {
-                    result = load_sky_animation(models + 0x34);
-                    if (result) return result;
-                } else {
-                    transform_sky(sky_anim.rotation.z);
-                }
-            }
-            unsigned mapped_count = 0, reflected_count = 0;
-            for (unsigned j = 0; j < material_count; ++j) {
-                if (materials[j].reflection) reflected_count += materials[j].count;
-                else if (materials[j].texture) mapped_count += materials[j].count;
-            }
-            if (material_count != ARRAY_SIZE(materials) || mapped_count != 5770 * 3 ||
-                reflected_count != 424 * 3)
-                return -25;
-            return count;
-        }
+        if (strcmp(names + word(entry + 4), name)) continue;
+        *root = data + word(entry);
+        return 1;
+    }
+    return -14;
+}
+
+int load_battlefield(const vita2d_color_vertex** vertices, enum StageMode mode)
+{
+    static const unsigned char expected[32] = {
+        0x5b, 0x91, 0x4b, 0x8f, 0x28, 0xc0, 0xdc, 0x16,
+        0xb1, 0xba, 0xfa, 0xd6, 0x87, 0x04, 0xe7, 0x43,
+        0xd4, 0x95, 0xea, 0xd4, 0x1f, 0x0b, 0x95, 0x4c,
+        0xca, 0x84, 0x47, 0x9d, 0x68, 0x68, 0xa3, 0xb7
+    };
+    unsigned char* root;
+    int loaded = load_archive("ux0:data/GrNBa.dat", archive, sizeof(archive),
+                              expected, "map_head", &root);
+    if (loaded <= 0) return loaded;
+    // grBattle_OnInit creates GObj 6 for the foreground (UnkStageDat_x8_t).
+    unsigned char* models = link_at(root + 8);
+    Mtx camera = { { 4, 0, 0, 480 }, { 0, -4, 0.7f, 308 },
+                   { 0, 0.175f, 1, 0 } };
+    unsigned count = 0;
+    int result = visit(link_at(models + 6 * 0x34), camera, &count, mode, 0);
+    if (result) return result;
+    if (count != ARRAY_SIZE(mesh)) return -13;
+    *vertices = mesh;
+    if (mode == Geometry) {
         qsort(mesh, count / 3, 3 * sizeof(*mesh), depth_order);
         for (unsigned j = 0; j < count; ++j) {
             int light = (int) (100 + mesh[j].z * 2);
@@ -505,5 +454,33 @@ int load_battlefield(const vita2d_color_vertex** vertices, enum StageMode mode)
         }
         return count;
     }
-    return -14;
+    if (mode >= Reflections) {
+        if (reflected_vertices != ARRAY_SIZE(reflected)) return -29;
+        if (prepare_multiply() < 0) return -27;
+    }
+    if (mode >= Background) {
+        unsigned sky_count = 0;
+        result = visit(link_at(models + 0x34), camera, &sky_count, mode, 1);
+        if (result) return result;
+        if (sky_count != ARRAY_SIZE(sky_vertices)) return -30;
+        if (mode == Animated) {
+            result = load_sky_animation(models + 0x34);
+            if (result) return result;
+        } else {
+            transform_sky(sky_anim.rotation.z);
+        }
+    }
+    unsigned mapped_count = 0, reflected_count = 0;
+    for (unsigned j = 0; j < material_count; ++j) {
+        if (materials[j].reflection) reflected_count += materials[j].count;
+        else if (materials[j].texture) mapped_count += materials[j].count;
+    }
+    if (material_count != ARRAY_SIZE(materials) || mapped_count != 5770 * 3 ||
+        reflected_count != 424 * 3)
+        return -25;
+    if (mode == GigaBowser) {
+        result = load_giga_bowser(camera);
+        if (result) return result;
+    }
+    return count;
 }

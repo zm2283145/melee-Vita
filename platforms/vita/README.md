@@ -73,8 +73,9 @@ the boss archives named by `ftGigaKoopa/ftgkoopa.c`. The 76-joint bind pose
 faces right at the stage origin with no extra scale. Model group 0, variant
 0 selects 50 of 124 drawables: 64 envelope and 12 rigid polygon objects,
 5,345 triangles in 50 fighter draws. Forty drawables use CMPR diffuse maps
-(including TEX1 when TEX0 is a bump map). Five are untextured and five
-reflection-only materials use diffuse color instead. Bump mapping, fighter
+(including TEX1 when TEX0 is a bump map). Five bands modulate their diffuse
+color with the shared 32x32 CMPR reflection map using posed normals. The
+five sets of spikes use untextured material color. Bump mapping, fighter
 lighting, collision and controls are not implemented. The runner
 checks the tail, crest, torso, foot and surrounding stage against the fixed
 camera capture, as well as the full frame digest.

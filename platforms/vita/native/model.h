@@ -49,3 +49,4 @@ int load_map(struct Material* material, const unsigned char* t,
              const struct Material* cache, unsigned count);
 int load_giga_bowser(Mtx camera, int idle);
 int draw_giga_bowser(unsigned tick);
+void project_reflection(float x, float y, float z, float* st);

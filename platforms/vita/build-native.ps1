@@ -25,7 +25,7 @@ foreach ($header in 'dolphin/mtx.h', 'dolphin/types.h', 'cmath.h') {
 
 # Extract only scalar functions; the same units contain PowerPC assembly.
 function Get-Scalar([string]$Source, [string]$Name) {
-    $body = [regex]::Match($Source, "(?ms)^void $Name\(.*?^}")
+    $body = [regex]::Match($Source, "(?ms)^(?:void|u32) $Name\(.*?^}")
     if (!$body.Success) { throw "Missing $Name source boundary" }
     $body.Value
 }
@@ -41,6 +41,7 @@ $functions = @(
     $prefix
     Get-Scalar (Read-Source 'libs/dolphin/src/dolphin/mtx/mtxvec.c') 'C_MTXMultVec'
     Get-Scalar $matrix 'C_MTXCopy'
+    Get-Scalar $matrix 'C_MTXInvXpose'
     Get-Scalar $matrix 'C_MTXConcat'
     Get-Scalar (Read-Source 'src/sysdolphin/baselib/mtx.c') 'HSD_MtxSRT'
 )

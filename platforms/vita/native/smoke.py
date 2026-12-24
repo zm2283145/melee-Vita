@@ -76,6 +76,7 @@ def check_frame(path, battlefield=False, textured=0, tick=0):
                     (400, 282, (115, 101, 57)), (525, 180, (179, 55, 24)),
                     (480, 220, (84, 69, 35)), (480, 310, (94, 80, 36)),
                     (480, 150, (17, 20, 29)), (480, 320, (0, 0, 0)),
+                    (486, 201, (15, 15, 15)), (503, 204, (22, 23, 22)),
                 ):
                     offset = (y * 960 + x) * 4
                     if frame[offset:offset + 3] != bytes(rgb):
@@ -109,12 +110,12 @@ def check_frame(path, battlefield=False, textured=0, tick=0):
                 (3, 100): "8b19b4cbfbff59f6b2433f0f31a1a8be28f72946371a5069ecf9e149e899a500",
                 (3, 200): "96eb704b69cd8f7a74b2b037c53a206a1fa5769f10b41d4baa53a32334cf55a7",
                 (3, 300): "68e6f387bb8633d03ec80da778d194ab5a404cf1622a703105320d791744a4c6",
-                (5, 0): "a29ba8790a3771a0631f9aad802d4e52ed19a544157b248e6330aafb471852a6",
-                (6, 0): "d0c7e0bba2af6bdb06de5ac035714f975a32f16561d8d4e6e23c0a9c420c092c",
-                (6, 50): "3c6eb94f18e60575cda77954e96b1b7f1468f73b937a287de852285b2f9467a5",
-                (6, 100): "da8dfde4dff91f2e1b659eee6a401bd467c615878af85162da73e1b9084fe80f",
-                (6, 150): "712a80c0ee54b4bde0d73454dc61d5523aeac0f6e4c5bf296165cb7295fb981a",
-                (6, 199): "57743420487c7ee2362ed64e1009d4cf8f22d422a22db41f8f64f9f26799d9a2",
+                (5, 0): "3a608ff0ac2b53a09dec2a31936f214d62e6bf65b80f809e6e4e7381248e5d94",
+                (6, 0): "618c987cc24e8142352bb5051011c54d97754ded358d8ff7f82c125d50f5bf08",
+                (6, 50): "24798c802ebf1229a6d91b902f19c946ddd9aa281d9562ffbb2da932c8fb02a6",
+                (6, 100): "459a02896f9ceb5bbd280412fd1a7beeeac864460c9a6a4f7467306759c172cb",
+                (6, 150): "9e597b3465f2d3619e9b2653ea0828b9ce75dfdeaa8f39c07fe5d219b9d741f8",
+                (6, 199): "f47c74e128656bfcb559a1c986a93062b6276beb91640ca33931e8ae12332374",
             }
             if digest != digests[textured, tick]:
                 return f"unexpected textured frame {digest}"

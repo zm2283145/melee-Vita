@@ -154,6 +154,11 @@ static void reflection_uv(const unsigned char* normals, const unsigned char* rec
     float x = (int16_t) (word(normal) >> 16);
     float y = (int16_t) word(normal);
     float z = (int16_t) word(normal + 2);
+    project_reflection(x, y, z, st);
+}
+
+void project_reflection(float x, float y, float z, float* st)
+{
     float length = sqrtf(x * x + y * y + z * z);
     st[0] = 0.5f + 0.5f * x / length;
     st[1] = 0.5f - 0.5f * (y - 0.175f * z) / (length * sqrtf(1 + 0.175f * 0.175f));

@@ -20,8 +20,11 @@ static struct Material batches[VisibleCount];
 static vita2d_texture_vertex vertices[TriangleCount * 3];
 static Vec sources[TriangleCount * 3];
 static uint8_t indices[TriangleCount * 3];
+static const int8_t* band_normals[1266];
+static unsigned normal_count;
 static struct {
     const unsigned char* envelopes;
+    const int8_t** normals;
     unsigned bone, first, count;
 } polygons[76];
 static unsigned polygon_count;
@@ -113,6 +116,17 @@ static int append_polygon(const unsigned char* p, unsigned bone,
     polygons[polygon_count].envelopes = link_at(p + 20);
     polygons[polygon_count].bone = bone;
     polygons[polygon_count].first = vertex_count;
+    if (batch->reflection) {
+        // Rigid bands use INDEX16 position and signed 2.6 normal, no UV.
+        const unsigned char* desc = link_at(p + 8) + 24;
+        if (link_at(p + 20) || word(desc) != 10 || word(desc + 4) != 3 ||
+            word(desc + 16) != 0x06000003 || n > ARRAY_SIZE(band_normals) - normal_count)
+            return -44;
+        polygons[polygon_count].normals = band_normals + normal_count;
+        const int8_t* normals = (const int8_t*) link_at(desc + 20);
+        for (unsigned i = 0; i < n; ++i)
+            band_normals[normal_count++] = normals + 3 * (word(records[i]) & 0xffff);
+    }
     polygons[polygon_count++].count = n;
     const unsigned char* tex = NULL;
     if (tex1) {
@@ -147,6 +161,9 @@ static int skin_mesh(void)
         int slots = list ? make_palette(list, palette) : 0;
         if (list && slots <= 0) return -42;
         unsigned end = polygons[p].first + polygons[p].count;
+        Mtx44 normal_matrix;
+        if (polygons[p].normals &&
+            !C_MTXInvXpose(bones[polygons[p].bone].world, normal_matrix)) return -42;
         for (unsigned i = polygons[p].first; i < end; ++i) {
             unsigned slot = indices[i] / 3;
             if (list && (indices[i] % 3 || slot >= (unsigned) slots)) return -42;
@@ -157,6 +174,16 @@ static int skin_mesh(void)
             vertices[i].x = v.x;
             vertices[i].y = v.y;
             vertices[i].z = 0.5f + v.z / 128.0f;
+            if (polygons[p].normals) {
+                const int8_t* n = polygons[p].normals[i - polygons[p].first];
+                Vec local = { n[0], n[1], n[2] }, world;
+                C_MTXMultVec(normal_matrix, &local, &world);
+                float st[2];
+                // Apply the same face-right rotation as the fighter camera.
+                project_reflection(world.z, world.y, -world.x, st);
+                vertices[i].u = st[0];
+                vertices[i].v = st[1];
+            }
         }
     }
     return 0;
@@ -209,7 +236,7 @@ int load_giga_bowser(Mtx camera, int idle)
     Mtx face_right = { {0,0,1,0}, {0,1,0,0}, {-1,0,0,0} };
     C_MTXConcat(camera, face_right, view);
     if (pose_joints(root, identity, NULL) || bone_count != JointCount) return -41;
-    unsigned object = 0, textured = 0;
+    unsigned object = 0, textured = 0, reflected = 0;
     for (unsigned i = 0; i < bone_count; ++i) {
         for (const unsigned char* d = link_at(bones[i].joint + 16); d; d = link_at(d + 4)) {
             if (object >= ObjectCount) return -45;
@@ -220,12 +247,18 @@ int load_giga_bowser(Mtx camera, int idle)
             const unsigned char* color = link_at(m + 12) + 4;
             batch->color = RGBA8(color[0], color[1], color[2], 255);
             const unsigned char* t = link_at(m + 8);
-            while (t && word(t + 64) != 0x50010) t = link_at(t + 4);
+            while (t && word(t + 64) != 0x50010 && word(t + 64) != 0x40081)
+                t = link_at(t + 4);
             if (t) {
                 result = load_map(batch, t, batches, batch_count);
                 if (result) return result;
-                batch->color = RGBA8(255, 255, 255, 255);
-                ++textured;
+                if (word(t + 64) == 0x40081) {
+                    batch->reflection = 1;
+                    ++reflected;
+                } else {
+                    batch->color = RGBA8(255, 255, 255, 255);
+                    ++textured;
+                }
             }
             for (const unsigned char* p = link_at(d + 12); p; p = link_at(p + 4)) {
                 result = append_polygon(p, i, batch, t && word(t + 12) == 5);
@@ -235,7 +268,8 @@ int load_giga_bowser(Mtx camera, int idle)
         }
     }
     if (object != ObjectCount || batch_count != VisibleCount || polygon_count != ARRAY_SIZE(polygons) ||
-        textured != 40 || vertex_count != ARRAY_SIZE(vertices)) return -46;
+        textured != 40 || reflected != 5 || normal_count != ARRAY_SIZE(band_normals) ||
+        vertex_count != ARRAY_SIZE(vertices)) return -46;
     if (!idle) return skin_mesh();
     static const unsigned char wait_hash[32] = {
         0xcf,0x3f,0xce,0x89,0x30,0x66,0xb9,0x6c,0x64,0x41,0x48,0x07,0xa3,0x28,0x63,0xbd,

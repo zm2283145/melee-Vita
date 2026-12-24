@@ -13,6 +13,8 @@ and a local decomp checkout:
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --timeout 30
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --timeout 30
 python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --textured --timeout 30
+python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --reflections --timeout 30
+python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\native.vpk --iso D:\Claude\Vita3K\GALE01.iso --background --timeout 30
 ```
 
 `MLNAT0001` builds `C_MTXMultVec`, `C_MTXCopy`, `C_MTXConcat`, `HSD_MtxSRT`
@@ -33,10 +35,15 @@ the ISO nor the archive goes into the VPK. Other targets retain their original
 `--textured` decodes 15 distinct CMPR, I4 and C8/RGB565 image/palette pairs
 once. Of 54 foreground materials, 35 use explicit UVs, two generate reflection
 coordinates from normals, and 17 use colors without textures. The four
-dual-layer materials use only their base map. The probe uses native depth
-testing and separate opaque and translucent passes, not the full GameCube
-lighting, vertex modulation or texture combiner. Backgrounds, animation and
-gameplay are not part of this probe.
+dual-layer materials use only their base map in this comparison mode.
+
+`--reflections` adds the four secondary maps (41 foreground layers total).
+GXM multiplies the shared CMPR gradient into RGB at equal depth on 142
+triangles. `--background` also draws the initial model 1 sky strip (456
+triangles) using its RGB565 map and material opacity before the foreground.
+The fixed camera shows a subtle dark gradient. This is a static probe, not
+the full GameCube lighting or texture combiner, animated sky transitions,
+game boot or gameplay.
 
 The Windows runner uses stock Vita3K's **windowed** SDL frontend (build 4221)
 and Vulkan. It copies the runtime into a temporary directory, creates a fresh
@@ -45,7 +52,9 @@ buffer during warm-up so Vita3K synchronizes it for CPU access. On frame 60
 it checks foreground and background samples, then exports the display buffer
 as RGBA. The runner checks the exact triangle rows or the full Battlefield
 frame digest recorded at 1x resolution. Textured mode also checks seven
-material samples on each raised platform. Different rasterizers may produce
+material samples on each raised platform. Layered modes check the main
+platform reflection too, and the background mode checks three sky colors.
+Different rasterizers may produce
 different digests. This checks the guest display surface, not a screenshot of
 the host window. A timeout, missing marker or nonzero exit also fails.
 

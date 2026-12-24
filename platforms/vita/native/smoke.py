@@ -39,7 +39,7 @@ def read_battlefield(iso):
     raise ValueError("missing GrNBa.dat")
 
 
-def check_frame(path, battlefield=False, textured=False):
+def check_frame(path, battlefield=False, textured=0):
     if not path.is_file():
         return "missing display capture"
     frame = path.read_bytes()
@@ -55,7 +55,8 @@ def check_frame(path, battlefield=False, textured=False):
             samples = (
                 (403, 61, (110, 86, 155)), (416, 61, (88, 76, 111)),
                 (433, 61, (107, 83, 152)), (510, 61, (116, 104, 142)),
-                (400, 53, (218, 218, 218)), (430, 53, (6, 6, 6)),
+                (400, 53, (162, 218, 218) if textured >= 2 else (218, 218, 218)),
+                (430, 53, (4, 6, 4) if textured >= 2 else (6, 6, 6)),
                 (450, 47, (224, 193, 14)),
             )
             for dx, dy in ((0, 0), (-194, 136), (194, 136)):
@@ -64,7 +65,22 @@ def check_frame(path, battlefield=False, textured=False):
                     actual = frame[offset:offset + 3]
                     if any(abs(a - b) > 1 for a, b in zip(actual, expected)):
                         return f"material mismatch at ({x + dx}, {y + dy}): {actual.hex()}"
-            if digest != "59df7dd1c35e483fe9a88ddb5e83e006b080ba4f5b0044b38d746130aaefc263":
+            if textured >= 2:
+                offset = (360 * 960 + 618) * 4
+                if frame[offset:offset + 3] != bytes((193, 151, 234)):
+                    return "main platform reflection mismatch"
+            if textured == 3:
+                for x, y, rgb in ((16, 16, (14, 19, 26)), (341, 0, (16, 20, 28)),
+                                  (480, 272, (17, 20, 29))):
+                    offset = (y * 960 + x) * 4
+                    if frame[offset:offset + 3] != bytes(rgb):
+                        return f"sky mismatch at ({x}, {y})"
+            digests = {
+                1: "59df7dd1c35e483fe9a88ddb5e83e006b080ba4f5b0044b38d746130aaefc263",
+                2: "97ef79554050c94c916af4d9a50b8f2c3086ada3568b54f16c226df063dd9972",
+                3: "aeacfeee7df7465bd5b7191f35479d65c3349f19ea0d4557e1340af6d3195af0",
+            }
+            if digest != digests[textured]:
                 return f"unexpected textured frame {digest}"
             return None
         if digest != "83749f07f4d7adcb61abaddb596cefbec926c0883e35d5438978522b0cb386af":
@@ -94,8 +110,9 @@ def run(args, root):
     data.mkdir(parents=True)
     if args.iso:
         (data / "GrNBa.dat").write_bytes(read_battlefield(args.iso))
-    if args.textured:
-        (data / "MLNAT0001.textured").touch()
+    mode = 3 if args.background else 2 if args.reflections else int(args.textured)
+    if mode:
+        (data / "MLNAT0001.textured").write_bytes(bytes([mode]))
     app = profile / "ux0" / "app" / "MLNAT0001"
     with zipfile.ZipFile(args.vpk) as package:
         for member in ("eboot.bin", "sce_sys/param.sfo"):
@@ -119,7 +136,7 @@ def run(args, root):
         "-B", "Vulkan", "-r", "MLNAT0001",
     ]
     marker = data / "MLNAT0001.txt"
-    target = "textured" if args.textured else "Battlefield" if args.iso else "pixels"
+    target = ("Battlefield" if args.iso else "pixels", "textured", "reflections", "background")[mode]
     deadline = time.monotonic() + args.timeout
     with subprocess.Popen(command, cwd=root, env=env) as process:
         try:
@@ -132,7 +149,7 @@ def run(args, root):
                 if status is not None:
                     if status == 0 and lines == ["NATIVE START", f"NATIVE PASS {target}"]:
                         reason = check_frame(data / "MLNAT0001.rgba", bool(args.iso),
-                                             args.textured)
+                                             mode)
                         if reason is None:
                             print(f"NATIVE PASS {target}: full 960x544 frame")
                             return 0
@@ -158,10 +175,13 @@ if __name__ == "__main__":
     parser.add_argument("emulator", type=Path)
     parser.add_argument("vpk", type=Path)
     parser.add_argument("--iso", type=Path, help="GALE01 Rev 2 ISO for Battlefield")
-    parser.add_argument("--textured", action="store_true", help="map Battlefield materials")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--textured", action="store_true", help="map Battlefield materials")
+    modes.add_argument("--reflections", action="store_true", help="include secondary layers")
+    modes.add_argument("--background", action="store_true", help="include reflections and sky")
     parser.add_argument("--timeout", type=int, default=20)
     args = parser.parse_args()
-    if args.textured and not args.iso:
-        parser.error("--textured requires --iso")
+    if (args.textured or args.reflections or args.background) and not args.iso:
+        parser.error("Battlefield material modes require --iso")
     with tempfile.TemporaryDirectory(prefix="native-vita-") as temp:
         raise SystemExit(run(args, Path(temp)))

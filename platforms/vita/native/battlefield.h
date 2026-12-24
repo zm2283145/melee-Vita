@@ -2,6 +2,8 @@
 
 #include <vita2d.h>
 
+enum StageMode { Geometry, Textured, Reflections, Background };
+
 // Returns the vertex count, zero for absent data, or a negative load error.
-int load_battlefield(const vita2d_color_vertex** vertices, int textured);
+int load_battlefield(const vita2d_color_vertex** vertices, enum StageMode mode);
 int draw_textured_battlefield(void);

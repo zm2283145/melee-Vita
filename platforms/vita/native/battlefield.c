@@ -19,6 +19,9 @@ static float positions[ARRAY_SIZE(mesh) * 3];
 static float uv[ARRAY_SIZE(mesh) * 2];
 static const unsigned char* records[ARRAY_SIZE(mesh)];
 static vita2d_texture_vertex mapped[ARRAY_SIZE(mesh)];
+static vita2d_texture_vertex sky_vertices[456 * 3];
+static vita2d_texture_vertex reflected[142 * 3];
+static unsigned reflected_vertices;
 
 struct Material {
     unsigned first, count;
@@ -29,10 +32,36 @@ struct Material {
     const unsigned char* palette;
     vita2d_texture* texture;
     float scale_s, scale_t, offset_s, offset_t;
+    unsigned reflection_start, reflection_repeat;
 };
 
 static struct Material materials[54];
+static struct Material sky;
 static unsigned material_count;
+static struct Material gradient;
+static SceGxmFragmentProgram* multiply;
+
+// Use the SDK's Vita2D texture shaders with a native RGB-only multiply blend.
+extern const unsigned char texture_v_gxp_start[], texture_f_gxp_start[];
+
+static int prepare_multiply(void)
+{
+    SceGxmShaderPatcher* patcher = vita2d_get_shader_patcher();
+    SceGxmShaderPatcherId id;
+    SceGxmBlendInfo blend = {
+        .colorMask = SCE_GXM_COLOR_MASK_R | SCE_GXM_COLOR_MASK_G | SCE_GXM_COLOR_MASK_B,
+        .colorFunc = SCE_GXM_BLEND_FUNC_ADD,
+        .colorSrc = SCE_GXM_BLEND_FACTOR_DST_COLOR,
+        .colorDst = SCE_GXM_BLEND_FACTOR_ZERO
+    };
+    if (sceGxmShaderPatcherRegisterProgram(
+            patcher, (const SceGxmProgram*) texture_f_gxp_start, &id) < 0)
+        return -27;
+    return sceGxmShaderPatcherCreateFragmentProgram(
+        patcher, id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
+        SCE_GXM_MULTISAMPLE_NONE, &blend,
+        (const SceGxmProgram*) texture_v_gxp_start, &multiply);
+}
 
 static uint32_t word(const unsigned char* p)
 {
@@ -108,7 +137,7 @@ static int load_image(struct Material* material, const unsigned char* t)
     return 0;
 }
 
-static int load_material(const unsigned char* m, unsigned first)
+static int load_material(const unsigned char* m, unsigned first, enum StageMode mode)
 {
     if (material_count >= ARRAY_SIZE(materials)) return -24;
     struct Material* material = &materials[material_count];
@@ -128,13 +157,25 @@ static int load_material(const unsigned char* m, unsigned first)
         if (word(t + 0x38) == 2) material->offset_t -= 1 / material->scale_t;
         int result = load_image(material, t);
         if (result) return result;
+        const unsigned char* layer = link_at(t + 4);
+        if (mode >= Reflections && layer) {
+            if (word(layer + 0x40) != 0x40081 || layer[0x3d] != 1) return -28;
+            if (!gradient.texture) {
+                result = load_image(&gradient, layer);
+                if (result) return result;
+            } else if (gradient.image != link_at(link_at(layer + 0x4c))) {
+                return -28;
+            }
+            material->reflection_start = reflected_vertices;
+            material->reflection_repeat = layer[0x3c];
+        }
     }
 
     ++material_count;
     return 0;
 }
 
-// Both reflection-only joints in this model are translation-only. Transform
+// The foreground reflection joints are translation-only. Transform
 // their signed 2.14 normals into the fixed camera's normalized viewing basis.
 static void reflection_uv(const unsigned char* normals, const unsigned char* record,
                           float* st)
@@ -148,9 +189,52 @@ static void reflection_uv(const unsigned char* normals, const unsigned char* rec
     st[1] = 0.5f - 0.5f * (y - 0.175f * z) / (length * sqrtf(1 + 0.175f * 0.175f));
 }
 
+// Model 1 uses INDEX8 positions and signed 2.6 normals. Its rigid transform
+// includes rotation, so use the normalized screen axes of the joint matrix.
+static void sky_uv(const unsigned char* normals, const unsigned char* record,
+                   Mtx world, float* st)
+{
+    const int8_t* n = (const int8_t*) normals + record[1] * 3;
+    float length = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    for (unsigned i = 0; i < 2; ++i) {
+        const float* axis = world[i];
+        float scale = sqrtf(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
+        float dot = axis[0] * n[0] + axis[1] * n[1] + axis[2] * n[2];
+        st[i] = 0.5f + 0.5f * dot / (length * scale);
+    }
+}
+
+static int draw_reflection(SceGxmContext* context, const struct Material* m)
+{
+    size_t size = m->count * sizeof(*reflected);
+    void* vertices = vita2d_pool_memalign(size, 16);
+    if (!vertices) return -1;
+    memcpy(vertices, reflected + m->reflection_start, size);
+    // Reuse the preceding base draw's vertex program and orthographic matrix.
+    sceGxmSetFragmentProgram(context, multiply);
+    sceGxmSetFrontDepthFunc(context, SCE_GXM_DEPTH_FUNC_EQUAL);
+    sceGxmSetBackDepthFunc(context, SCE_GXM_DEPTH_FUNC_EQUAL);
+    int failed = sceGxmSetVertexStream(context, 0, vertices) < 0 ||
+                 sceGxmSetFragmentTexture(context, 0, &gradient.texture->gxm_tex) < 0 ||
+                 sceGxmDraw(context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16,
+                            vita2d_get_linear_indices(), m->count) < 0;
+    sceGxmSetFrontDepthFunc(context, SCE_GXM_DEPTH_FUNC_LESS_EQUAL);
+    sceGxmSetBackDepthFunc(context, SCE_GXM_DEPTH_FUNC_LESS_EQUAL);
+    return failed ? -2 : 0;
+}
+
 int draw_textured_battlefield(void)
 {
     SceGxmContext* context = vita2d_get_context();
+    if (sky.texture) {
+        void* vertices = vita2d_pool_memalign(sizeof(sky_vertices), 16);
+        if (!vertices) return -1;
+        memcpy(vertices, sky_vertices, sizeof(sky_vertices));
+        sceGxmSetFrontDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_DISABLED);
+        sceGxmSetBackDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_DISABLED);
+        vita2d_draw_array_textured(sky.texture, SCE_GXM_PRIMITIVE_TRIANGLES,
+                                    vertices, sky.count, sky.color);
+    }
     sceGxmSetFrontDepthFunc(context, SCE_GXM_DEPTH_FUNC_LESS_EQUAL);
     sceGxmSetBackDepthFunc(context, SCE_GXM_DEPTH_FUNC_LESS_EQUAL);
     for (int pass = 0; pass < 2; ++pass) {
@@ -168,6 +252,7 @@ int draw_textured_battlefield(void)
                 memcpy(vertices, mapped + m->first, size);
                 vita2d_draw_array_textured(m->texture, SCE_GXM_PRIMITIVE_TRIANGLES,
                                             vertices, m->count, m->color);
+                if (m->reflection_repeat && draw_reflection(context, m)) return -2;
             } else {
                 memcpy(vertices, mesh + m->first, size);
                 vita2d_draw_array(SCE_GXM_PRIMITIVE_TRIANGLES, vertices, m->count);
@@ -192,7 +277,8 @@ static int depth_order(const void* left, const void* right)
 
 // HSD_Joint -> HSD_DObjDesc -> HSD_PObjDesc. Decode rigid geometry once,
 // before the first frame, without executing any GX state or draw calls.
-static int visit(unsigned char* joint, Mtx parent, unsigned* count, int textured)
+static int visit(unsigned char* joint, Mtx parent, unsigned* count, enum StageMode mode,
+                 int backdrop)
 {
     for (; joint; joint = link_at(joint + 12)) {
         Vec rotation = vector(joint + 0x14);
@@ -204,23 +290,36 @@ static int visit(unsigned char* joint, Mtx parent, unsigned* count, int textured
         C_MTXConcat(parent, local, world);
         for (unsigned char* d = link_at(joint + 16); d; d = link_at(d + 4)) {
             struct Material* material = NULL;
-            if (textured) {
-                int result = load_material(link_at(d + 8), *count);
+            if (backdrop) {
+                if (sky.texture) return -30;
+                const unsigned char* m = link_at(d + 8);
+                const unsigned char* t = link_at(m + 8);
+                if (word(t + 0x40) != 0x30081 || scalar(t + 0x44) != 1) return -30;
+                int result = load_image(&sky, t);
+                if (result) return result;
+                unsigned alpha = (unsigned) (scalar(link_at(m + 12) + 12) * 255 + 0.5f);
+                sky.color = RGBA8(255, 255, 255, alpha);
+                material = &sky;
+            } else if (mode != Geometry) {
+                int result = load_material(link_at(d + 8), *count, mode);
                 if (result) return result;
                 material = &materials[material_count - 1];
             }
             for (unsigned char* p = link_at(d + 12); p; p = link_at(p + 4)) {
                 uint32_t n;
+                unsigned capacity = backdrop ? ARRAY_SIZE(sky_vertices) : ARRAY_SIZE(mesh);
                 int result = melee_vita_gx_extract_mesh(
-                    p, data, word(archive + 4), positions, textured ? uv : NULL, NULL,
-                    textured ? records : NULL, ARRAY_SIZE(mesh) - *count, &n);
+                    p, data, word(archive + 4), positions, material ? uv : NULL, NULL,
+                    material ? records : NULL, capacity - *count, &n);
                 if (result) return result;
-                // The verified archive uses INDEX16 XYZ followed by NRM,
+                // The verified foreground uses INDEX16 XYZ followed by NRM,
                 // direct RGBA8, TEX0 or the attribute terminator.
                 const unsigned char* second = link_at(p + 8) + 0x18;
                 const unsigned char* normals =
                     word(second) == 10 ? link_at(second + 0x14) : NULL;
-                if (material && material->reflection && !normals) return -26;
+                if (material && !normals &&
+                    (backdrop || material->reflection || material->reflection_repeat))
+                    return -26;
                 for (unsigned i = 0; i < n; ++i) {
                     float* xyz = positions + i * 3;
                     Vec src = { xyz[0], xyz[1], xyz[2] }, v;
@@ -228,10 +327,26 @@ static int visit(unsigned char* joint, Mtx parent, unsigned* count, int textured
                     unsigned index = (*count)++;
                     if (material) {
                         ++material->count;
+                        if (backdrop) {
+                            float st[2];
+                            sky_uv(normals, records[i], world, st);
+                            sky_vertices[index] = (vita2d_texture_vertex){
+                                v.x, v.y, 0, st[0], st[1]
+                            };
+                            continue;
+                        }
                         v.z = 0.5f + v.z / 128.0f;
                         if (material->texture) {
                             if (material->reflection)
                                 reflection_uv(normals, records[i], uv + i * 2);
+                            if (material->reflection_repeat) {
+                                if (reflected_vertices >= ARRAY_SIZE(reflected)) return -29;
+                                float st[2];
+                                reflection_uv(normals, records[i], st);
+                                reflected[reflected_vertices++] = (vita2d_texture_vertex){
+                                    v.x, v.y, v.z, st[0] * material->reflection_repeat, st[1]
+                                };
+                            }
                             mapped[index] = (vita2d_texture_vertex){
                                 v.x, v.y, v.z,
                                 (uv[i * 2] + material->offset_s) * material->scale_s,
@@ -250,13 +365,13 @@ static int visit(unsigned char* joint, Mtx parent, unsigned* count, int textured
                 }
             }
         }
-        int result = visit(link_at(joint + 8), world, count, textured);
+        int result = visit(link_at(joint + 8), world, count, mode, backdrop);
         if (result) return result;
     }
     return 0;
 }
 
-int load_battlefield(const vita2d_color_vertex** vertices, int textured)
+int load_battlefield(const vita2d_color_vertex** vertices, enum StageMode mode)
 {
     FILE* file = fopen("ux0:data/GrNBa.dat", "rb");
     if (!file) return errno == ENOENT ? 0 : -10;
@@ -297,11 +412,21 @@ int load_battlefield(const vita2d_color_vertex** vertices, int textured)
         Mtx camera = { { 4, 0, 0, 480 }, { 0, -4, 0.7f, 308 },
                        { 0, 0.175f, 1, 0 } };
         unsigned count = 0;
-        int result = visit(link_at(models + 6 * 0x34), camera, &count, textured);
+        int result = visit(link_at(models + 6 * 0x34), camera, &count, mode, 0);
         if (result) return result;
         if (count != ARRAY_SIZE(mesh)) return -13;
         *vertices = mesh;
-        if (textured) {
+        if (mode != Geometry) {
+            if (mode >= Reflections) {
+                if (reflected_vertices != ARRAY_SIZE(reflected)) return -29;
+                if (prepare_multiply() < 0) return -27;
+            }
+            if (mode == Background) {
+                unsigned sky_count = 0;
+                result = visit(link_at(models + 0x34), camera, &sky_count, mode, 1);
+                if (result) return result;
+                if (sky_count != ARRAY_SIZE(sky_vertices)) return -30;
+            }
             unsigned mapped_count = 0, reflected_count = 0;
             for (unsigned j = 0; j < material_count; ++j) {
                 if (materials[j].reflection) reflected_count += materials[j].count;

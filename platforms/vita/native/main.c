@@ -41,7 +41,7 @@ static int draw_flat(const vita2d_color_vertex* stage, unsigned count, unsigned 
 }
 
 static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
-                        int textured, int verify)
+                        enum StageMode textured, int verify)
 {
     const unsigned int ink = RGBA8(32, 208, 176, 255);
     const unsigned int background = RGBA8(12, 18, 32, 255);
@@ -51,7 +51,7 @@ static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
     int result = textured ? draw_textured_battlefield() : draw_flat(stage, count, ink);
     vita2d_end_drawing();
     if (result) {
-        report("NATIVE FAIL allocation");
+        report("NATIVE FAIL draw");
         return 1;
     }
     vita2d_wait_rendering_done();
@@ -70,11 +70,14 @@ static int draw_fixture(const vita2d_color_vertex* stage, unsigned count,
     if (!verify) return 0;
     unsigned expected = textured ? RGBA8(248, 246, 251, 255) :
                         stage ? RGBA8(102, 180, 192, 255) : ink;
-    if (sample != expected || corner != background ||
-        (stage && pixels[272 * fb.pitch + 480] != background)) {
+    unsigned center = pixels[272 * fb.pitch + 480];
+    unsigned expected_corner = textured == Background ? RGBA8(14, 19, 26, 194) : background;
+    unsigned expected_center = textured == Background ? RGBA8(17, 20, 29, 194) : background;
+    if (sample != expected || corner != expected_corner ||
+        (stage && center != expected_center)) {
         char message[96];
-        snprintf(message, sizeof(message), "NATIVE FAIL pixels %08x %08x",
-                 sample, corner);
+        snprintf(message, sizeof(message), "NATIVE FAIL pixels %08x %08x %08x",
+                 sample, corner, center);
         report(message);
         return 1;
     }
@@ -103,8 +106,16 @@ int main(void)
 {
     if (report("NATIVE START")) return 1;
     FILE* mode = fopen("ux0:data/MLNAT0001.textured", "rb");
-    int textured = mode != NULL;
-    if ((mode && fclose(mode)) || (!textured && errno != ENOENT)) {
+    enum StageMode textured = Geometry;
+    if (mode) {
+        int value = fgetc(mode);
+        if (value == EOF && feof(mode)) value = Textured;
+        if (fclose(mode) || value < Textured || value > Background) {
+            report("NATIVE FAIL mode");
+            return 1;
+        }
+        textured = value;
+    } else if (errno != ENOENT) {
         report("NATIVE FAIL mode");
         return 1;
     }
@@ -127,7 +138,9 @@ int main(void)
     // The queue is drained. Let process exit reclaim this one-shot context;
     // vita2d_fini hangs on stock Vita3K 4221 after framebuffer readback.
     if (!result)
-        result = report(textured ? "NATIVE PASS textured" :
+        result = report(textured == Background ? "NATIVE PASS background" :
+                        textured == Reflections ? "NATIVE PASS reflections" :
+                        textured ? "NATIVE PASS textured" :
                         stage ? "NATIVE PASS Battlefield" : "NATIVE PASS pixels");
     sceKernelExitProcess(result);
     return result;

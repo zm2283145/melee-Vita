@@ -31,6 +31,9 @@ static const s16* last;
 static u32 frames;
 static s16 packet[PortSamples * 2];
 static unsigned filled;
+#ifdef DIRECT_NOTICE
+unsigned bank_pairs;
+#endif
 
 static u32 pair(u16 hi, u16 lo) { return ((u32) hi << 16) | lo; }
 
@@ -39,40 +42,111 @@ static s16 clip(int value)
     return value < -32768 ? -32768 : value > 32767 ? 32767 : value;
 }
 
+static s16 bank_sample(AXPB* pb, const u8* data, u32* pos, u32 end, u32 loop)
+{
+    AXPBADPCM* decoder = &pb->adpcm;
+    if (!(*pos & 15)) {
+        decoder->pred_scale = data[*pos >> 1];
+        *pos += 2;
+    }
+    if (*pos > end || (*pos & 15) < 2 || decoder->pred_scale >= 128)
+        OSPanic(__FILE__, __LINE__, "invalid bank frame %x/%x scale=%x", *pos, end, decoder->pred_scale);
+    unsigned predictor = decoder->pred_scale >> 4;
+    int scale = 1 << (decoder->pred_scale & 15);
+    u8 byte = data[*pos >> 1];
+    int delta = (*pos & 1) ? byte & 15 : byte >> 4;
+    if (delta >= 8) delta -= 16;
+    s64 value = (s64)delta * scale * 2048 + 1024 +
+                (s64)(s16)decoder->a[predictor][0] * (s16)decoder->yn1 +
+                (s64)(s16)decoder->a[predictor][1] * (s16)decoder->yn2;
+    s16 sample = clip(value >> 11);
+    decoder->yn2 = decoder->yn1;
+    decoder->yn1 = sample;
+    if ((*pos)++ == end) {
+        *pos = loop;
+        if (!pb->addr.loopFlag) {
+            pb->state = 0;
+        } else {
+            decoder->pred_scale = pb->adpcmLoop.loop_pred_scale;
+            decoder->yn1 = pb->adpcmLoop.loop_yn1;
+            decoder->yn2 = pb->adpcmLoop.loop_yn2;
+        }
+    }
+    return sample;
+}
+
 static void mix(AXPB* pb, s32* stereo, long* aux[2])
 {
     AXPBADDR* a = &pb->addr;
     for (int i = 0; i < 5; ++i)
         if (pb->update.updNum[i]) OSPanic(__FILE__, __LINE__, "AX subframe update");
     if (!pb->state) return;
-    if (pb->state != 1 || pb->srcSelect != 2 || a->format != 10 ||
-        pb->adpcm.gain != 0x800 || pb->itd.flag || pb->fir.numCoefs ||
+    int bank = a->format == 0 && !pb->adpcm.gain && pb->srcSelect == 0;
+    int pcm = a->format == 10 && pb->adpcm.gain == 0x800 && pb->srcSelect == 2;
+    AXPBITD* itd = &pb->itd;
+    if (pb->state != 1 || (!pcm && !bank) || itd->flag > 1 || pb->fir.numCoefs ||
         (pb->mixerCtrl & ~3) || pb->type)
-        OSPanic(__FILE__, __LINE__, "unsupported AX voice format=%u src=%u mix=%u gain=%u",
-                a->format, pb->srcSelect, pb->mixerCtrl, pb->adpcm.gain);
+        OSPanic(__FILE__, __LINE__, "voice fmt=%u src=%u mix=%u gain=%u state=%u type=%u itd=%u fir=%u",
+                a->format, pb->srcSelect, pb->mixerCtrl, pb->adpcm.gain, pb->state,
+                pb->type, pb->itd.flag, pb->fir.numCoefs);
     u32 pos = pair(a->currentAddressHi, a->currentAddressLo);
     u32 end = pair(a->endAddressHi, a->endAddressLo);
     u32 loop = pair(a->loopAddressHi, a->loopAddressLo);
-    if (pos > end || end >= ARGetSize() / 2 || (a->loopFlag && loop > end))
-        OSPanic(__FILE__, __LINE__, "AX PCM range");
+    u32 ratio = pair(pb->src.ratioHi, pb->src.ratioLo);
+    if (pos > end || end >= (bank ? ARGetSize() * 2 : ARGetSize() / 2) ||
+        (a->loopFlag && loop > end) || (bank && (!ratio || ratio > 0x40000)))
+        OSPanic(__FILE__, __LINE__, "voice range %x/%x ratio=%x", pos, end, ratio);
     const u8* data = vita_aram();
+    AXPBITDBUFFER* delay = (AXPBITDBUFFER*)pair(itd->bufferHi, itd->bufferLo);
+    if (itd->flag && (!delay || itd->shiftL >= 32 || itd->shiftR >= 32 ||
+                      itd->targetShiftL >= 32 || itd->targetShiftR >= 32))
+        OSPanic(__FILE__, __LINE__, "invalid stereo delay");
     for (int i = 0; i < Samples; ++i) {
-        s16 sample = (s16) ((data[2 * pos] << 8) | data[2 * pos + 1]);
+        s16 sample;
+        if (bank) {
+            // Linear pitch conversion retains phase and history between packets.
+            u32 phase = pb->src.currentAddressFrac + ratio;
+            u16* history = pb->src.last_samples;
+            while (phase >= 65536 && pb->state) {
+                history[0] = history[1];
+                history[1] = bank_sample(pb, data, &pos, end, loop);
+                phase -= 65536;
+            }
+            pb->src.currentAddressFrac = phase;
+            sample = !pb->state ? (s16)history[1] :
+                     (s16)history[0] + (((s64)(s16)history[1] - (s16)history[0]) * phase >> 16);
+        } else {
+            sample = (s16) ((data[2 * pos] << 8) | data[2 * pos + 1]);
+        }
         int value = clip((sample * pb->ve.currentVolume) >> 15);
         pb->ve.currentVolume += pb->ve.currentDelta;
-        pb->dpop.aL = clip((value * pb->mix.vL) >> 15);
-        pb->dpop.aR = clip((value * pb->mix.vR) >> 15);
+        int left = value, right = value;
+        if (itd->flag) {
+            // A 160-sample packet spans exactly five turns of the delay line.
+            delay->data[i & 31] = value;
+            int l = itd->shiftL + (itd->targetShiftL - itd->shiftL) * (i + 1) / Samples;
+            int r = itd->shiftR + (itd->targetShiftR - itd->shiftR) * (i + 1) / Samples;
+            left = delay->data[(i - l) & 31];
+            right = delay->data[(i - r) & 31];
+        }
+        pb->dpop.aL = clip((left * pb->mix.vL) >> 15);
+        pb->dpop.aR = clip((right * pb->mix.vR) >> 15);
+#ifdef DIRECT_NOTICE
+        if (bank && (pb->dpop.aL || pb->dpop.aR)) ++bank_pairs;
+#endif
         stereo[2 * i] += pb->dpop.aL;
         stereo[2 * i + 1] += pb->dpop.aR;
         if (aux[0]) {
-            aux[0][i] += (value * pb->mix.vAuxAL) >> 15;
-            aux[0][Samples + i] += (value * pb->mix.vAuxAR) >> 15;
+            aux[0][i] += (left * pb->mix.vAuxAL) >> 15;
+            aux[0][Samples + i] += (right * pb->mix.vAuxAR) >> 15;
         }
         if (aux[1]) {
-            aux[1][i] += (value * pb->mix.vAuxBL) >> 15;
-            aux[1][Samples + i] += (value * pb->mix.vAuxBR) >> 15;
+            aux[1][i] += (left * pb->mix.vAuxBL) >> 15;
+            aux[1][Samples + i] += (right * pb->mix.vAuxBR) >> 15;
         }
-        if (pos == end) {
+        if (bank) {
+            if (!pb->state) break;
+        } else if (pos == end) {
             pos = loop;
             if (!a->loopFlag) {
                 pb->state = 0;
@@ -81,6 +155,11 @@ static void mix(AXPB* pb, s32* stereo, long* aux[2])
         } else {
             ++pos;
         }
+    }
+    if (itd->flag) {
+        itd->shiftL = itd->targetShiftL;
+        itd->shiftR = itd->targetShiftR;
+        if (!pb->state) memset(delay, 0, sizeof(*delay));
     }
     a->currentAddressHi = pos >> 16;
     a->currentAddressLo = pos;

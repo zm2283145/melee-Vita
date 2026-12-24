@@ -16,6 +16,7 @@
 #include <psp2/kernel/processmgr.h>
 #include <psp2/gxm.h>
 #include <psp2/display.h>
+#include <psp2/ctrl.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -449,9 +450,171 @@ static struct FrameCosts measured;
 static unsigned audio_start, audio_frames;
 static uint64_t first, last, longest;
 
+#ifdef DIRECT_NOTICE
+int card_route = 3;
+static int route_capture;
+unsigned card_buttons;
+static int decision = -1, choice = -1;
+static unsigned since, visited, confirmations;
+static uint64_t route_first, route_last, route_max;
+static unsigned route_slow, route_peak;
+static uint64_t recent[30], slow_window;
+static unsigned window_end;
+static struct { unsigned frame, us; } stalls[16];
+extern unsigned bank_pairs;
+extern unsigned create_us, transfer_us, card_transfers;
+static uint64_t save_start, save_end, save_frame, save_prev;
+static char route_events[32][160];
+static unsigned event_count;
+
+void test_save_time(int done)
+{
+    if (done) {
+        save_end = sceKernelGetProcessTimeWide();
+    } else {
+        save_prev = route_last;
+        save_start = sceKernelGetProcessTimeWide();
+    }
+}
+
+static void capture_choice(unsigned age)
+{
+    if (age < 32 || age > 38 || decision != route_capture || choice) return;
+    SceDisplayFrameBuf fb = { .size = sizeof(fb) };
+    if (sceDisplayGetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME) < 0 ||
+        !fb.base || fb.width != 960 || fb.height != 544 || fb.pitch != 960)
+        fail("choice scanout");
+    (void)*(volatile unsigned*)fb.base;
+    if (age != 38) return;
+    char path[64];
+    snprintf(path, sizeof(path), "ux0:data/card-%d-%d.rgba", decision, choice);
+    FILE* out = fopen(path, "wb");
+    if (!out || fwrite(fb.base, 960 * 544 * 4, 1, out) != 1 || fclose(out))
+        fail("choice capture");
+    AIReset();
+    report("NATIVE PASS card image");
+    sceKernelExitProcess(0);
+}
+
+void test_decision(int next, int selected)
+{
+    if (next == decision && selected == choice) return;
+    if (card_route && !route_capture && event_count < 32) {
+        snprintf(route_events[event_count++], sizeof(route_events[0]),
+                 "CARD decision=%d choice=%d frame=%u previous=%d:%d intervals=%u us=%llu max_us=%llu over20=%u",
+                 next, selected, presents, decision, choice, presents > since + 32 ? presents - since - 32 : 0,
+                 (unsigned long long)(last-first), (unsigned long long)longest, over20);
+    }
+    if (next < 0 || next > 20) fail("card decision");
+    visited |= 1u << next;
+    if (next == 19 && decision != 19) ++confirmations;
+    decision = next;
+    choice = selected;
+    since = presents;
+    first = last = longest = over20 = 0;
+}
+
+__attribute__((noreturn)) void test_opening(HSD_Archive* archive)
+{
+    if (!archive || !HSD_ArchiveGetPublicAddress(archive, "TtlMoji_Top_joint") ||
+        !HSD_ArchiveGetPublicAddress(archive, "ScTitle_cam_int1_camera") ||
+        !HSD_ArchiveGetPublicAddress(archive, "TitleMark_sobjdesc") ||
+        gm_GetCurrentGameMode() != GM_OPENING_MV ||
+        gm_GetPreviousGameMode() != GM_BOOT || leave_data.mode_id != GM_OPENING_MV ||
+        gm_GetCurrentSceneIndex() != 0 ||
+        decision != 20 || test_init_count != 25 || (card_route != 3 && !bank_pairs) ||
+        (card_route == 1 && (!(visited & (1u << 7)) || !leave_data.x0)) ||
+        (card_route == 2 && (confirmations != 2 || leave_data.x0)) ||
+        (card_route == 4 && (!(visited & (1u << 8)) || !confirmations || leave_data.x0)))
+        fail("boot leave");
+    char line[160];
+    snprintf(line, sizeof(line), "ROUTE intervals=%u us=%llu max_us=%llu peak_frame=%u over20=%u last_to_entry_us=%llu",
+             presents - 1, (unsigned long long)(route_last - route_first), (unsigned long long)route_max,
+             route_peak, route_slow, (unsigned long long)(sceKernelGetProcessTimeWide() - route_last));
+    AIReset();
+    for (unsigned i = 0; i < event_count; ++i) report(route_events[i]);
+    report(line);
+    snprintf(line, sizeof(line), "WINDOW intervals=30 us=%llu end_frame=%u",
+             (unsigned long long)slow_window, window_end);
+    report(line);
+    for (unsigned i = 0; i < route_slow && i < 16; ++i) {
+        snprintf(line, sizeof(line), "STALL frame=%u us=%u", stalls[i].frame, stalls[i].us);
+        report(line);
+    }
+    if (save_start) {
+        snprintf(line, sizeof(line), "SAVE first_frame_us=%u pending_us=%u worker_us=%u transfers=%u transfer_us=%u",
+                 (unsigned)(save_frame-save_prev), (unsigned)(save_end-save_start),
+                 create_us, card_transfers, transfer_us);
+        report(line);
+        extern unsigned seeks, opens, position_us, write_us;
+        snprintf(line, sizeof(line), "FILE seeks=%u reopens=%u position_us=%u write_us=%u",
+                 seeks, opens, position_us, write_us);
+        report(line);
+    }
+    snprintf(line, sizeof(line), "BANK nonzero stereo pairs=%u", bank_pairs);
+    report(line);
+    snprintf(line, sizeof(line), "PCM cpu3_requested=%d setter=%08x read=%08x mask=%08x",
+             vita_cpu3, vita_pcm_set, vita_pcm_read, vita_pcm_mask);
+    report(line);
+    report("NATIVE PASS GM_OPENING_MV GS_MOVIE_OPENING GmTtAll roots");
+    sceKernelExitProcess(0);
+    __builtin_unreachable();
+}
+#endif
+
 void test_presented(uint64_t now)
 {
     ++presents;
+#ifdef DIRECT_NOTICE
+    if (card_route) {
+        unsigned age = presents - since;
+        if (!route_last) {
+            route_first = now;
+        } else {
+            if (now <= route_last) fail("route presentation clock");
+            uint64_t delta = now - route_last;
+            if (delta > route_max) {
+                route_max = delta;
+                route_peak = presents;
+            }
+            if (delta > 20000) {
+                if (route_slow < 16) {
+                    stalls[route_slow].frame = presents;
+                    stalls[route_slow].us = delta;
+                }
+                ++route_slow;
+            }
+        }
+        if (presents > 30 && now - recent[presents % 30] > slow_window) {
+            slow_window = now - recent[presents % 30];
+            window_end = presents;
+        }
+        recent[presents % 30] = now;
+        route_last = now;
+        if (save_start && !save_frame) save_frame = now;
+        if (route_capture) capture_choice(age);
+        card_buttons = 0;
+        unsigned press = route_capture ? 48 : 152;
+        if (card_route == 2 && decision == 5 && age >= 8 && age < 14)
+            card_buttons = SCE_CTRL_CIRCLE;
+        if (card_route != 3 && age >= press && age < press + 6) {
+            if (decision == 5 && card_route == 2 && !choice)
+                card_buttons = SCE_CTRL_RIGHT;
+            else if (decision == 19 && choice != (card_route == 2 && confirmations == 1))
+                card_buttons = choice ? SCE_CTRL_LEFT : SCE_CTRL_RIGHT;
+            else if (decision == 5 || decision == 19 || decision == 7 || decision == 8)
+                card_buttons = SCE_CTRL_CROSS;
+        }
+        if (age == 32) first = last = now;
+        if (age > 32) {
+            uint64_t delta = now - last;
+            if (delta > longest) longest = delta;
+            if (delta > 20000) ++over20;
+            last = now;
+        }
+        return;
+    }
+#endif
     if (presents == 32) {
         audio_start = vita_audio_frames();
         memset(&costs, 0, sizeof(costs));
@@ -583,6 +746,17 @@ __attribute__((noreturn)) void test_scene(GameMode* mode, GameModeState* state, 
 int main(int argc, char** argv)
 {
     report("NATIVE START");
+#ifdef DIRECT_NOTICE
+    FILE* route = fopen("ux0:data/MLNAT0001.route", "rb");
+    if (route) {
+        card_route = fgetc(route);
+        route_capture = fgetc(route);
+        vita_cpu3 = fgetc(route) == 1;
+        if (route_capture != 0 && route_capture != 7 && route_capture != 8 && route_capture != 19)
+            fail("card image route");
+        if (card_route < 0 || card_route > 4 || fclose(route)) fail("card route");
+    }
+#endif
     vita_launch(argc, argv);
 #ifndef TEST_DISPATCH
     extern int db_ScreenshotNumber;

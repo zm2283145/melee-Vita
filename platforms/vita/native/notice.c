@@ -37,7 +37,7 @@ typedef struct {
 
 static Mesh meshes[13];
 static unsigned loaded, materials, objects, glyphs, frames;
-static struct { HSD_MObj* owner; vita2d_texture* image; } textures[16];
+static struct { HSD_ImageDesc* source; unsigned mode; vita2d_texture* image; } textures[16];
 static float scale_x, scale_y;
 static vita2d_texture* atlas;
 static vita2d_texture_vertex* batch;
@@ -107,19 +107,36 @@ static unsigned intensity(const u8* data, unsigned w, unsigned x, unsigned y)
     return (x & 1 ? pair & 15 : pair >> 4) * 17;
 }
 
+static unsigned texture_mode(HSD_TObj* t)
+{
+    return (t->wrap_s == GX_MIRROR) | (!!tobj_alphamap(t) << 1) |
+           (!!t->tev << 2) | ((t->tev && (t->tev->active & TOBJ_TEVREG_ACTIVE_ALPHA_TEV)) << 3);
+}
+
+static unsigned texture_index(HSD_TObj* t)
+{
+    unsigned mode = texture_mode(t);
+    for (unsigned i = 0; i < materials; ++i)
+        if (textures[i].source == t->imagedesc && textures[i].mode == mode) return i;
+    return materials;
+}
+
 void notice_material(HSD_MObj* m)
 {
     HSD_TObj* t = m->tobj;
     if (!t) return;
-    CHECK(materials < COUNT(textures) && !t->next && tobj_colormap(t) == TEX_COLORMAP_MODULATE);
+    CHECK(!t->next && tobj_colormap(t) == TEX_COLORMAP_MODULATE);
     CHECK(tobj_alphamap(t) == TEX_ALPHAMAP_MODULATE || !tobj_alphamap(t));
     HSD_ImageDesc* im = t->imagedesc;
+    int mirror = t->wrap_s == GX_MIRROR && t->wrap_t == GX_MIRROR;
+    CHECK(mirror || (t->wrap_s == GX_CLAMP && t->wrap_t == GX_CLAMP));
+    HSD_TOBJ_METHOD(t)->make_mtx(t);
+    if (texture_index(t) < materials) return;
+    CHECK(materials < COUNT(textures));
     unsigned w = im->width, h = im->height;
     vita2d_texture* image = vita2d_create_empty_texture(w, h);
     CHECK(image && vita2d_texture_get_stride(image) == w * 4);
     unsigned* pixels = vita2d_texture_get_datap(image);
-    int mirror = t->wrap_s == GX_MIRROR && t->wrap_t == GX_MIRROR;
-    CHECK(mirror || (t->wrap_s == GX_CLAMP && t->wrap_t == GX_CLAMP));
     if (mirror) {
         CHECK(melee_vita_swizzle_supported(w, h));
         CHECK(!sceGxmTextureInitSwizzled(&image->gxm_tex, pixels, SCE_GXM_TEXTURE_FORMAT_A8B8G8R8, w, h, 0));
@@ -136,8 +153,8 @@ void notice_material(HSD_MObj* m)
         }
     }
     vita2d_texture_set_filters(image, SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
-    HSD_TOBJ_METHOD(t)->make_mtx(t);
-    textures[materials].owner = m;
+    textures[materials].source = im;
+    textures[materials].mode = texture_mode(t);
     textures[materials++].image = image;
 }
 
@@ -219,7 +236,7 @@ void notice_draw_object(HSD_DObj* d, Mtx view, Mtx model)
     GXColor c = m->mat->diffuse;
     c.a = m->mat->alpha * 255 + 0.5f;
     if (t) {
-        for (i = 0; i < materials && textures[i].owner != m; ++i) {}
+        i = texture_index(t);
         CHECK(i < materials);
         vita2d_texture_vertex* v = vertices(mesh->count * sizeof(*v));
         for (unsigned j = 0; j < mesh->count; ++j) {
@@ -305,10 +322,10 @@ void notice_black(void)
 void notice_present(void)
 {
     CHECK(!used);
-    if (frames >= 31) CHECK(objects && glyphs && loaded == COUNT(meshes));
+    if (!card_route && frames >= 31) CHECK(objects && glyphs && loaded == COUNT(meshes));
     MARK(panel);
     CHARGE(draw, started);
-    if (frames < 272) panel_time = started;
+    if (card_route || frames < 272) panel_time = started;
     CHECK(!draw_overlay(panel_time));
     CHARGE(overlay, panel);
     MARK(fence);
@@ -320,7 +337,7 @@ void notice_present(void)
     CHECK(!sceGxmDisplayQueueFinish());
     CHARGE(submit, swap);
     ++frames;
-    if (frames <= 272) {
+    if (card_route || frames <= 272) {
         test_presented(sceKernelGetProcessTimeWide());
     } else {
         // Prime emulator readback only after the timed frames.
@@ -332,5 +349,5 @@ void notice_present(void)
 
 void notice_finish(void)
 {
-    CHECK(frames == 278 && objects && glyphs && loaded == 13);
+    if (!card_route) CHECK(frames == 278 && objects && glyphs && loaded == 13);
 }

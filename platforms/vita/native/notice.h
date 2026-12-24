@@ -5,6 +5,7 @@
 #include <dolphin/mtx.h>
 
 void notice_init(void);
+extern int card_route;
 void notice_black(void);
 enum { NoticeDisplayModes = 1 };
 void vita_input_schedule(s64 period, void (*sample)(void));

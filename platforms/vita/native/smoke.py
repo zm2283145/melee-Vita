@@ -378,6 +378,9 @@ def run(args, root):
     data = profile / "ux0" / "data"
     data.mkdir(parents=True)
     (data / "MLNAT0001.duration").write_bytes(bytes([args.interactive]))
+    if args.boot_dispatch:
+        image_id = {"yes": 7, "no": 19, "error": 8}[args.card_route] if args.card_images else 0
+        (data / "MLNAT0001.route").write_bytes(bytes([CARD_ROUTES.index(args.card_route), image_id, args.cpu3]))
     if args.jab:
         (data / "MLNAT0001.replay").write_bytes(b"J")
     elif args.replay:
@@ -457,6 +460,26 @@ def run(args, root):
                     reason = "guest"
                     break
                 if status is not None:
+                    if args.card_route != "capture":
+                        reason = None
+                        print(*lines, sep="\n")
+                        files = list((data / "MLNAT0001-card").iterdir())
+                        expected = ("NATIVE PASS card image" if args.card_images else
+                                    "NATIVE PASS GM_OPENING_MV GS_MOVIE_OPENING GmTtAll roots")
+                        if (status or not lines or lines[-1] != expected
+                                or (args.card_route in ("no", "error") and files)
+                                or (args.card_route == "yes" and (len(files) != 1 or
+                                    not files[0].stat().st_size or len(set(files[0].read_bytes())) < 2))):
+                            reason = "card route or file outcome"
+                            break
+                        if not args.card_images:
+                            return 0
+                        image = data / f"card-{image_id}-0.rgba"
+                        reason = check_overlay(image)
+                        if reason:
+                            break
+                        save_scanout(args.vpk.with_name(f"card-{args.card_route}.png"), image.read_bytes())
+                        return 0
                     if args.match and args.interactive and len(lines) == 3 and lines[1].startswith("MATCH "):
                         print(lines.pop(1))
                     expected = ["NATIVE START"]
@@ -545,6 +568,8 @@ def run(args, root):
     return 1
 
 
+CARD_ROUTES = ("capture", "yes", "no", "live", "error")
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("emulator", type=Path)
@@ -569,8 +594,17 @@ if __name__ == "__main__":
     parser.add_argument("--interactive", type=int, nargs="?", const=30, metavar="SECONDS",
                         help="show guest FPS and frame time for 1-255 seconds (default 30)")
     parser.add_argument("--timeout", type=int)
+    parser.add_argument("--card-route", choices=CARD_ROUTES, default="capture")
+    parser.add_argument("--card-images", action="store_true", help="separate untimed Yes/No/error capture run")
+    parser.add_argument("--cpu3", action="store_true", help="request CPU3 for the native PCM worker if available")
     args = parser.parse_args()
     args.boot_dependencies |= args.boot_dispatch
+    if args.cpu3 and (args.card_route == "capture" or args.card_images):
+        parser.error("--cpu3 requires a live or timed card route")
+    if args.card_images and args.card_route not in ("yes", "no", "error"):
+        parser.error("--card-images requires a scripted card route")
+    if args.card_route != "capture" and (not args.boot_dispatch or args.reference_display):
+        parser.error("--card-route requires direct --boot-dispatch")
     if args.reference_display and not args.boot_dispatch:
         parser.error("--reference-display requires --boot-dispatch")
     if args.pixel_test and (args.boot_dependencies or args.interactive is not None or args.replay):

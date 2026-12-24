@@ -20,8 +20,8 @@ python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native
 `-BootDispatch` runs a separate cold launch through `gm_801A4510`. The
 bounded build keeps all mode and scene IDs in `gmscdata.c` order, all 25
 mode initializer calls, the original boot state table and the memory-card
-entry and frame callbacks. It omits unrelated modes' state tables and scene
-exit callbacks. Unexpected routes, debug input, host packets and
+entry, frame and (on direct GXM) exit callbacks. It omits unrelated modes'
+state tables. Unexpected routes, debug input, host packets and
 stage/fighter/effect preloads fail the test.
 The full `-SceneLink` build does not apply these test restrictions.
 
@@ -38,6 +38,32 @@ two I4 textures and three color tracks. The first controller tick runs
 `HSD_GObj_RunProcs` advances the material animation. Decision 5 displays
 the original Create Game Data prompt. The test checks the icon, three
 lines of text, both choices, selection, border and overlay in `dispatch\card.png`.
+
+Append `--card-route live` to the direct `--boot-dispatch` smoke command
+for Vita input (left/right, Cross or Start to confirm; Circle is not cancel).
+The harness timeout defaults to 90 seconds; the guest itself has no frame
+limit on this path. `--card-route yes`, `no` and `error` replay buttons
+before PAD mapping. No declines creation, retries from the warning, then
+continues without saving. Error opens a missing file without create flags.
+`--card-images` stops at the corresponding message for a separate still;
+framebuffer readback can slow subsequent frames in Vita3K. Timed routes
+never read pixels. `WINDOW` includes cold frames and reports the slowest
+30 presentation intervals; `CARD` reports the previous selection after
+32 warmup frames. `SAVE` pending time spans multiple original updates.
+
+Creation keeps the original LB task order but polls a busy task on the next
+update instead of spinning. A worker prepares the isolated file. The game
+thread owns callbacks, sector writes and close before confirmation. One
+descriptor per mounted slot avoids reopening and seeking for each sector.
+These disposable files do not implement save discovery across launches.
+The direct routes run `bootOnLeave`, the opening mode preload and the start
+of `gm_Scene_Opening_OnEnter` through `gmMainLib_8015F588(0)`. They check
+the title archive roots, not title rendering or movie playback.
+
+Optional `--cpu3` on a timed or live route requests the fourth core for
+the PCM output worker only. It requires successful affinity readback;
+otherwise the worker uses normal scheduler placement. Stock Vita3K rejected
+the request with `0x80028025`. No hardware support is assumed.
 
 `notice.c` draws the original HSD camera, joint, material and SIS layout
 through Vita2D/GXM. It decodes the 13 notice meshes and I4 textures at
@@ -139,8 +165,10 @@ The guest checks synthetic big-endian PCM16 at native rate, stereo gain,
 voice stop, buffer rotation, 80 driver clock increments and the first returns
 from standard reverb and delay at frames 13 and 63. Standard reverb uses
 a scalar translation of the supplied PowerPC kernel. This is not a DSP
-emulator or proof of audible game sound. ADPCM, sample-rate conversion,
-surround, and additional voice modes are unsupported. The bounded guest
+emulator or proof of audible game sound. Direct routes also check nonzero
+menu-bank ADPCM output with linear pitch conversion and stereo delay.
+This is not the original interpolation filter. Surround and additional
+voice modes are unsupported. The bounded guest
 rejects chorus and high reverb explicitly; their original references remain
 unresolved in the full graph. The guest stops DMA and releases the ports.
 

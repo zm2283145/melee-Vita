@@ -6,6 +6,7 @@
 #include <psp2/audioout.h>
 #include <psp2/kernel/sysmem.h>
 #ifdef VITA_MIXER
+#include <psp2/kernel/cpu.h>
 #include <psp2/kernel/threadmgr.h>
 #endif
 #include <string.h>
@@ -162,6 +163,33 @@ static int output_thread(SceSize size, void* args)
             OSPanic(__FILE__, __LINE__, "Vita PCM output");
         __atomic_sub_fetch(&output.queued, 1, __ATOMIC_RELEASE);
     }
+
+}
+
+int vita_cpu3, vita_pcm_mask, vita_pcm_set, vita_pcm_read;
+
+static SceUID new_worker(void)
+{
+    return sceKernelCreateThread("Vita PCM", output_thread, 0x10000100, 0x10000, 0, 0, NULL);
+}
+
+static SceUID pcm_worker(void)
+{
+    SceUID id = new_worker();
+    if (id < 0) return id;
+    vita_pcm_mask = sceKernelGetThreadCpuAffinityMask(id);
+    if (!vita_cpu3 || vita_pcm_mask < 0) return id;
+    vita_pcm_set = sceKernelChangeThreadCpuAffinityMask(id, SCE_KERNEL_CPU_MASK_SYSTEM);
+    vita_pcm_read = sceKernelGetThreadCpuAffinityMask(id);
+    if (vita_pcm_set >= 0 && vita_pcm_read == SCE_KERNEL_CPU_MASK_SYSTEM) {
+        vita_pcm_mask = vita_pcm_read;
+        return id;
+    }
+    // A fresh dormant thread gets the scheduler default even if the setter misreported.
+    if (sceKernelDeleteThread(id) < 0) OSPanic(__FILE__, __LINE__, "PCM affinity cleanup");
+    id = new_worker();
+    if (id >= 0) vita_pcm_mask = sceKernelGetThreadCpuAffinityMask(id);
+    return id;
 }
 
 static void enqueue(const s16* samples)
@@ -200,7 +228,7 @@ void vita_audio_submit(const s16* samples)
         output.write = 0;
         output.free = sceKernelCreateSema("PCM space", 0, QueueSize, QueueSize, NULL);
         output.ready = sceKernelCreateSema("PCM ready", 0, 0, QueueSize, NULL);
-        output.thread = sceKernelCreateThread("Vita PCM", output_thread, 0x10000100, 0x10000, 0, 0, NULL);
+        output.thread = pcm_worker();
         if (output.free < 0 || output.ready < 0 || output.thread < 0 ||
             sceKernelStartThread(output.thread, 0, NULL) < 0)
             OSPanic(__FILE__, __LINE__, "audio worker startup");

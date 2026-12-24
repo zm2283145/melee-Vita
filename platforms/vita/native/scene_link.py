@@ -40,7 +40,7 @@ void PSMTXTrans(Mtx m, f32 x, f32 y, f32 z)
     (root / "scalar_math.c").write_text("\n".join(parts), encoding="utf-8")
 
 
-def bound_dispatch(root):
+def bound_dispatch(root, direct):
     gm = root / "src/melee/gm"
     # Only the test ELF slices off references beyond its stopping point.
     # Keep every kind in order, every initializer and the entire boot row.
@@ -52,12 +52,16 @@ def bound_dispatch(root):
     def project(match):
         fields = re.findall(r"(\w+),", match[1])
         if len(fields) == 6:
-            if fields[1] == "GM_BOOT":
+            if fields[1] == "GM_BOOT" or (direct and fields[1] == "GM_OPENING_MV"):
                 return match[0]
             return "    { %s, %s, .on_init = %s }," % (fields[0], fields[1], fields[4])
         if len(fields) != 5:
             raise ValueError(fields)
+        if direct and fields[0] == "GS_MOVIE_OPENING":
+            return "    { GS_MOVIE_OPENING, .on_enter = %s }," % fields[2]
         if fields[0] == "GS_MEMCARD":
+            if direct:
+                return match[0]
             return "    { GS_MEMCARD, .on_frame = %s, .on_enter = %s }," % (fields[1], fields[2])
         return "    { %s }," % fields[0]
 
@@ -71,13 +75,42 @@ def bound_dispatch(root):
     text = dispatch.read_text(encoding="utf-8")
     start = text.index("    gm_801A4D34(scene->on_frame, info);")
     end = text.index("\n}", start)
-    text = text[:start] + """    gm_801A4D34(scene->on_frame, info);
+    if direct:
+        opening = gm / "gmopeningmode.c"
+        table = opening.read_text(encoding="utf-8")
+        second = table.index("    {\n        1,", table.index("GameModeState gm_Mode_Opening_States[]"))
+        opening.write_text(table[:second] + table[table.index("    { -1 },", second):], encoding="utf-8")
+        movie = root / "src/melee/lb/lbmthp.c"
+        cleanup = movie.read_text(encoding="utf-8")
+        busy = cleanup.index("        MoviePlayer.unk_70 = 0;", cleanup.index("void lbMthp_8001F800(void)\n{"))
+        movie.write_text(cleanup[:busy] + '        OSPanic(__FILE__, __LINE__, "movie already running");\n'
+                         + cleanup[busy:], encoding="utf-8")
+        start = text.index("    if (gmMainLib_8046B0F0.resetting) {", text.index("    lbMthp_8001F800();", start))
+        text = text[:start] + """    if (gmMainLib_8046B0F0.resetting)
+        OSPanic(__FILE__, __LINE__, "unexpected reset");
+""" + text[end:]
+        entry = gm / "gmopening.c"
+        source = entry.read_text(encoding="utf-8")
+        start = source.index("    gmTitle_801A1AC0();", source.index("void gm_Scene_Opening_OnEnter("))
+        stop = source.index("    gmTitle_801A1A3C();", start)
+        entry.write_text(source[:start] + "    HSD_Archive* title = " + source[start:stop].lstrip() + """
+    extern void test_opening(HSD_Archive*) __attribute__((noreturn));
+    test_opening(title);
+""" + source[source.index("\n}", start):], encoding="utf-8")
+        text = text.replace("    gm_801A4D34(scene->on_frame, info);", """    gm_801A4D34(scene->on_frame, info);
+    extern int card_route;
+    extern void test_scene(GameMode*, GameModeState*, GameScene*) __attribute__((noreturn));
+    if (!card_route) test_scene(mode, state, scene);""")
+    else:
+        text = text[:start] + """    gm_801A4D34(scene->on_frame, info);
     extern void test_scene(GameMode*, GameModeState*, GameScene*) __attribute__((noreturn));
     test_scene(mode, state, scene);
 """ + text[end:]
     text = text.replace("    mode = findMode(mode_kind);", """
     if (mode_kind != GM_BOOT) OSPanic(__FILE__, __LINE__, "unexpected cold boot mode");
     mode = findMode(mode_kind);""")
+    if direct:
+        text = text.replace("mode_kind != GM_BOOT)", "mode_kind != GM_BOOT && mode_kind != GM_OPENING_MV)")
     text = text.replace("            modes[i].on_init();", """            modes[i].on_init();
             extern unsigned test_init_count;
             ++test_init_count;""")
@@ -106,6 +139,33 @@ def bound_dispatch(root):
                           text[start:], encoding="utf-8")
     card = gm / "gmscmemcard.c"
     text = card.read_text(encoding="utf-8")
+    if direct:
+        # Keep the LB queue and its completion checks, yielding between polls
+        # instead of spinning in lb_8001BC18 while Vita storage is busy.
+        queue = root / "src/melee/lb/lbcardnew.c"
+        tasks = queue.read_text(encoding="utf-8")
+        begin = tasks.index("    if (result == LbCardResult_Busy)", tasks.index("int lb_8001BC18("))
+        tasks = tasks[:begin] + tasks[tasks.index("    return result;", begin):]
+        tasks = tasks.replace("        CARDUnmount(_p(chan));", """        int closed = CARDUnmount(_p(chan));
+        if (closed != CARD_RESULT_READY && result == LbCardResult_Ready)
+            result = convertSdkResult(closed);""")
+        queue.write_text(tasks, encoding="utf-8")
+        text = text.replace("""    case 6:
+        if (!gm_801AF0D4()) {
+            if (!lb_8001C8BC()) {""", """    case 6: {
+        static int creating;
+        if (creating || !gm_801AF0D4()) {
+            extern void test_save_time(int);
+            if (!creating) test_save_time(0);
+            int result = creating ? lbCardNew_CompleteNextTask() : lb_8001C8BC();
+            creating = result == LbCardResult_Busy;
+            if (creating) break;
+            test_save_time(1);
+            if (!result) {""")
+        text = text.replace("    case 7:\n        if (!gm_801AF0D4()", "    }\n    case 7:\n        if (!gm_801AF0D4()")
+        text = text.replace("    switch (enter_data.decision) {", """    extern void test_decision(int, int);
+    test_decision(enter_data.decision, enter_data.unk1C);
+    switch (enter_data.decision) {""")
     start = text.index("        if (HSD_PadCopyStatus->trigger", text.index("void gm_Scene_MemCard_OnFrame"))
     text = text[:start] + '        OSPanic(__FILE__, __LINE__, "unexpected card debug input");\n' + text[start:]
     result = "        gmMainLib_8015FA34(temp_r29);"
@@ -123,7 +183,11 @@ int test_card_update(void)
            enter_data.unk8.mode_id == GM_OPENING_MV && !gm_804D6870 && gm_804D6872 == 6;
 }
 """)
-    with (root / "src/melee/lb/lbcardgame.c").open("a", encoding="utf-8") as unit:
+    game = root / "src/melee/lb/lbcardgame.c"
+    # LB copies a complete fixed-width card directory field on create.
+    game.write_text(game.read_text(encoding="utf-8").replace(
+        "char filename[] =", "char filename[CARD_FILENAME_MAX] ="), encoding="utf-8")
+    with game.open("a", encoding="utf-8") as unit:
         unit.write("""
 int test_card_archives(void)
 {
@@ -191,7 +255,7 @@ def direct_notice(root, main):
         ("        GXInvalidateVtxCache();", "        HSD_GObj_80390FC0();", "        notice_begin();\n"),
         ("        HSD_VICopyXFBAsync(HSD_RP_SCREEN);", "        notice_present();"),
         ("    HSD_VIWaitXFBFlush();", "    notice_finish();"),
-        ("temp_r25->unk_4 == 272", "temp_r25->unk_4 == 278")])
+        ("temp_r25->unk_4 == 272", "!card_route && temp_r25->unk_4 == 278")])
     adapt(base / "cobj.c", [
         ("    HSD_RenderPass render_pass;\n    bool result;", "    Mtx44 p;"),
         ("    render_pass = HSD_GetCurrentRenderPass();", "\n}",
@@ -421,6 +485,25 @@ static inline long DVDGetDriveStatus(void) { return vita_dvd_pending() ? 1 : 0; 
         driver.write_text('#include "sound_data.h"\n' + text, encoding="utf-8")
         synth = root / "src/sysdolphin/baselib/synth.c"
         text = synth.read_text(encoding="utf-8")
+        # SSM relocation uses numeric u32 nibble addresses, AX consumes hi/lo pairs.
+        text = text.replace("                *(u32*) &HSD_Synth_80407FD8.ratioHi =\n                    (65536.0F *",
+                            "                u32 pitch = (65536.0F *")
+        text = text.replace("                AXSetVoiceSrc(voices[voice_idx], &HSD_Synth_80407FD8);",
+                            """                HSD_Synth_80407FD8.ratioHi = pitch >> 16;
+                HSD_Synth_80407FD8.ratioLo = pitch;
+                AXSetVoiceSrc(voices[voice_idx], &HSD_Synth_80407FD8);""")
+        text = text.replace("                AXSetVoiceAddr(voices[voice_idx], &SFX_VOICE(voice_idx)->x10);",
+                            """                AXPBADDR addr = SFX_VOICE(voice_idx)->x10;
+                u16 hi = addr.currentAddressHi;
+                addr.currentAddressHi = addr.currentAddressLo;
+                addr.currentAddressLo = hi;
+                hi = addr.endAddressHi;
+                addr.endAddressHi = addr.endAddressLo;
+                addr.endAddressLo = hi;
+                hi = addr.loopAddressHi;
+                addr.loopAddressHi = addr.loopAddressLo;
+                addr.loopAddressLo = hi;
+                AXSetVoiceAddr(voices[voice_idx], &addr);""")
         text = text.replace("static u32 hsd_SynthSFXLoadBuf[", "static _Alignas(32) u32 hsd_SynthSFXLoadBuf[")
         text = text.replace("        HSD_ASSERTREPORT(0xCD,", """        vita_ssm_header(hsd_SynthSFXLoadBuf, hsd_SynthSFXBankHead[bankID + 1] - hsd_SynthSFXBank[bankID]);
         HSD_ASSERTREPORT(0xCD,""")
@@ -490,7 +573,7 @@ static inline long DVDGetDriveStatus(void) { return vita_dvd_pending() ? 1 : 0; 
                 ax.write_text(ax.read_text(encoding="utf-8").replace(
                     "    __AXClInit();", "").replace("    __AXClQuit();", ""), encoding="utf-8")
             if dispatch:
-                bound_dispatch(root)
+                bound_dispatch(root, direct)
                 flags.append("-DTEST_DISPATCH")
                 if direct:
                     main = direct_notice(root, main)
@@ -601,6 +684,9 @@ int test_group(int bank, int entry, int first, int count, int bytes)
                                       "src/melee/mn/mnname.c", "src/melee/mn/mnnamenew.c")))
             if dispatch:
                 sources.append(Path("src/melee/gr/stage.c"))
+                if direct:
+                    sources.extend(Path("src/melee/gm") / f"{name}.c" for name in (
+                        "gmmenu", "gmopening", "gmtitle"))
                 sources.extend(Path("src/melee/gm") / f"{name}.c" for name in (
                     "gm_16F1", "gm_1736", "gm_1884", "gmscdata", "gmscene", "gm_1A36", "gmvsmelee", "gm_1ADD",
                     "gmscmemcard", "gmclassic", "gmadventure", "gmallstar", "gmcameramode",

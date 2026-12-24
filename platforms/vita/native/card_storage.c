@@ -2,6 +2,7 @@
 #include <dolphin/card.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/threadmgr.h>
 #include <stdio.h>
 #include <string.h>
 #include "icon.inc"
@@ -12,10 +13,54 @@ enum { Sector = CARD_SYSTEM_BLOCK_SIZE, Capacity = (1024 - CARD_NUM_SYSTEM_BLOCK
 static struct {
     CARDStat stat;
     char path[80];
+    SceUID fd;
+    u32 position;
+    BOOL open;
 } slots[CARD_MAX_FILE];
 static BOOL mounted, pending;
 static CARDCallback completion;
 static s32 transferred;
+#ifdef DIRECT_NOTICE
+unsigned create_us, transfer_us, card_transfers;
+unsigned write_us, position_us, seeks, opens;
+static struct {
+    SceUID thread, fd;
+    int done, slot, fault;
+    u32 size;
+    char path[80];
+} create;
+#endif
+
+static SceUID prepare_file(const char* path, u32 size)
+{
+    SceUID fd = sceIoOpen(path, SCE_O_RDWR | SCE_O_CREAT | SCE_O_EXCL, 0600);
+    if (fd < 0) return fd;
+    static const u8 blank[Sector] = { [0 ... Sector-1] = 0xff };
+    u32 off = 0;
+    while (off < size && sceIoWrite(fd, blank, Sector) == Sector) off += Sector;
+    if (sceIoClose(fd) >= 0 && off == size) {
+        fd = sceIoOpen(path, SCE_O_RDWR, 0);
+        if (fd >= 0) return fd;
+    }
+    if (sceIoRemove(path) < 0) OSPanic(__FILE__, __LINE__, "test file cleanup");
+    return -1;
+}
+
+#ifdef DIRECT_NOTICE
+static int prepare_worker(SceSize size, void* args)
+{
+    u64 start = sceKernelGetProcessTimeWide();
+    if (create.fault) {
+        create.fd = sceIoOpen(create.path, SCE_O_RDONLY, 0);
+        if (create.fd >= 0) OSPanic(__FILE__, __LINE__, "unexpected existing test file");
+    } else {
+        create.fd = prepare_file(create.path, create.size);
+    }
+    create_us += sceKernelGetProcessTimeWide() - start;
+    __atomic_store_n(&create.done, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+#endif
 
 static int ready(int chan)
 {
@@ -34,10 +79,29 @@ static int finish(CARDCallback cb, int bytes)
 void vita_card_dispatch(void)
 {
     while (pending) {
+        int result = CARD_RESULT_READY;
+#ifdef DIRECT_NOTICE
+        if (create.thread) {
+            if (!__atomic_load_n(&create.done, __ATOMIC_ACQUIRE)) return;
+            int status;
+            if (sceKernelWaitThreadEnd(create.thread, &status, NULL) < 0 || status ||
+                sceKernelDeleteThread(create.thread) < 0)
+                OSPanic(__FILE__, __LINE__, "card worker shutdown");
+            create.thread = 0;
+            int i = create.slot;
+            if (create.fd < 0) {
+                memset(&slots[i], 0, sizeof(slots[i]));
+                result = CARD_RESULT_IOERROR;
+            } else {
+                slots[i].fd = create.fd;
+                slots[i].open = TRUE;
+            }
+        }
+#endif
         CARDCallback cb = completion;
         completion = NULL;
         pending = FALSE;
-        if (cb) cb(0, CARD_RESULT_READY);
+        if (cb) cb(0, result);
     }
 }
 
@@ -50,10 +114,19 @@ s32 CARDMountAsync(s32 chan, void* work, CARDCallback detach, CARDCallback cb)
     return finish(cb, 0);
 }
 
+static int close_slot(int i)
+{
+    if (!slots[i].open) return CARD_RESULT_READY;
+    slots[i].open = FALSE;
+    return sceIoClose(slots[i].fd) < 0 ? CARD_RESULT_IOERROR : CARD_RESULT_READY;
+}
+
 s32 CARDUnmount(s32 chan)
 {
     int result = ready(chan);
     if (result) return result;
+    for (int i = 0; i < CARD_MAX_FILE; ++i)
+        if (close_slot(i)) return CARD_RESULT_IOERROR;
     mounted = FALSE;
     return CARD_RESULT_READY;
 }
@@ -85,6 +158,7 @@ s32 CARDCheckAsync(s32 chan, CARDCallback cb)
 
 static int erase(int i)
 {
+    if (close_slot(i)) return CARD_RESULT_IOERROR;
     if (slots[i].path[0] && sceIoRemove(slots[i].path) < 0) return CARD_RESULT_IOERROR;
     memset(&slots[i], 0, sizeof(slots[i]));
     return CARD_RESULT_READY;
@@ -137,6 +211,8 @@ s32 CARDClose(CARDFileInfo* file)
 {
     if (!file) return CARD_RESULT_FATAL_ERROR;
     int result = lookup(file->chan, file->fileNo);
+    // Logical files can be reopened between consecutive sectors. Keep the
+    // private slot descriptor until unmount or erase, not the caller's handle.
     if (!result) file->chan = -1;
     return result;
 }
@@ -155,15 +231,25 @@ s32 CARDCreateAsync(s32 chan, const char* name, u32 size, CARDFileInfo* file, CA
         char path[sizeof(slots[i].path)];
         snprintf(path, sizeof(path), "ux0:data/MLNAT0001-card/test-%u-%d.bin",
                  (unsigned)sceKernelGetProcessTimeWide(), i);
-        SceUID fd = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_EXCL, 0600);
-        if (fd < 0) return CARD_RESULT_IOERROR;
-        static const u8 blank[Sector] = { [0 ... Sector-1] = 0xff };
-        u32 off = 0;
-        while (off < size && sceIoWrite(fd, blank, Sector) == Sector) off += Sector;
-        if (sceIoClose(fd) < 0 || off != size) {
-            if (sceIoRemove(path) < 0) OSPanic(__FILE__, __LINE__, "test file cleanup");
+#ifdef DIRECT_NOTICE
+        extern int card_route;
+        create.slot = i;
+        create.size = size;
+        create.fault = card_route == 4;
+        create.done = 0;
+        strcpy(create.path, path);
+        create.thread = sceKernelCreateThread("Card create", prepare_worker, 0x10000100, 0x10000, 0, 0, NULL);
+        if (create.thread < 0 || sceKernelStartThread(create.thread, 0, NULL) < 0) {
+            if (create.thread >= 0 && sceKernelDeleteThread(create.thread) < 0)
+                OSPanic(__FILE__, __LINE__, "card worker cleanup");
+            create.thread = 0;
             return CARD_RESULT_IOERROR;
         }
+#else
+        slots[i].fd = prepare_file(path, size);
+        if (slots[i].fd < 0) return CARD_RESULT_IOERROR;
+        slots[i].open = TRUE;
+#endif
         strcpy(slots[i].path, path);
         CARDStat* st = &slots[i].stat;
         strncpy(st->fileName, name, CARD_FILENAME_MAX);
@@ -234,10 +320,40 @@ static int transfer(CARDFileInfo* file, void* buf, int len, int off, CARDCallbac
     if (off < 0 || len <= 0 || off % unit || len % unit ||
         (u32) off > slots[i].stat.length || (u32) len > slots[i].stat.length - off)
         return CARD_RESULT_LIMIT;
-    SceUID fd = sceIoOpen(slots[i].path, write ? SCE_O_WRONLY : SCE_O_RDONLY, 0);
-    if (fd < 0) return CARD_RESULT_IOERROR;
-    int bytes = write ? sceIoPwrite(fd, buf, len, off) : sceIoPread(fd, buf, len, off);
-    if (sceIoClose(fd) < 0 || bytes != len) return CARD_RESULT_IOERROR;
+#ifdef DIRECT_NOTICE
+    u64 start = sceKernelGetProcessTimeWide();
+#endif
+    if (!slots[i].open) {
+#ifdef DIRECT_NOTICE
+        ++opens;
+#endif
+        slots[i].fd = sceIoOpen(slots[i].path, SCE_O_RDWR, 0);
+        if (slots[i].fd < 0) return CARD_RESULT_IOERROR;
+        slots[i].position = 0;
+        slots[i].open = TRUE;
+    }
+    SceUID fd = slots[i].fd;
+    // The card queue serializes requests; this descriptor has no other users.
+    if (slots[i].position != (u32)off) {
+        if (sceIoLseek32(fd, off, SCE_SEEK_SET) != off) return CARD_RESULT_IOERROR;
+        slots[i].position = off;
+#ifdef DIRECT_NOTICE
+        ++seeks;
+#endif
+    }
+#ifdef DIRECT_NOTICE
+    u64 io_start = sceKernelGetProcessTimeWide();
+    position_us += io_start - start;
+#endif
+    int bytes = write ? sceIoWrite(fd, buf, len) : sceIoRead(fd, buf, len);
+    if (bytes > 0) slots[i].position += bytes;
+    if (bytes != len) return CARD_RESULT_IOERROR;
+#ifdef DIRECT_NOTICE
+    u64 end = sceKernelGetProcessTimeWide();
+    transfer_us += end - start;
+    if (write) write_us += end - io_start;
+    ++card_transfers;
+#endif
     if (write) slots[i].stat.time = OSTicksToSeconds(OSGetTime());
     file->offset = off + len;
     file->length = 0;

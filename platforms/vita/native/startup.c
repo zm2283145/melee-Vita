@@ -426,6 +426,10 @@ u32 PADRead(PADStatus* pads)
         next_sample = now + sample_interval;
     }
     SceCtrlData pad = sample;
+#ifdef DIRECT_NOTICE
+    extern unsigned card_buttons;
+    pad.buttons |= card_buttons;
+#endif
     static const struct { u32 key; u16 button; } map[] = {
         {SCE_CTRL_UP, PAD_BUTTON_UP}, {SCE_CTRL_DOWN, PAD_BUTTON_DOWN},
         {SCE_CTRL_LEFT, PAD_BUTTON_LEFT}, {SCE_CTRL_RIGHT, PAD_BUTTON_RIGHT},

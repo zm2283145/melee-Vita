@@ -580,9 +580,18 @@ void mnCharSel_Scene_OnFrame(void)
     adapt(base / "initialize.c", [
         ("    HSD_OSInit();", "    HSD_DVDInit();", "    HSD_OSInit();\n    notice_init();\n")])
     adapt(gm / "gmscene.c", [
+        ("        while ((pad_queue_count = lb_80019894()) == 0) {\n"
+         "            lb_800195D0();\n        }\n        lb_800195D0();",
+         """        if (opening_times.post_end) opening_times.events_end = sceKernelGetProcessTimeWide();
+        while ((pad_queue_count = lb_80019894()) == 0) {
+            ++opening_times.polls;
+            lb_800195D0();
+        }
+        if (opening_times.post_end) opening_times.input_end = sceKernelGetProcessTimeWide();
+        lb_800195D0();"""),
         ("        for (i = 0; i < pad_queue_count; i++) {",
          "        opening_times.ticks = pad_queue_count;\n"
-         "        if (menu_active) opening_times.tick_start = sceKernelGetProcessTimeWide();\n"
+         "        if (opening_times.post_end) menu_tick_start();\n"
          "        for (i = 0; i < pad_queue_count; i++) {"),
         ("        GXInvalidateVtxCache();", "        HSD_GObj_80390FC0();", "        notice_begin();\n"),
         ("        HSD_VICopyXFBAsync(HSD_RP_SCREEN);", "        notice_present();"),

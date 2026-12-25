@@ -56,8 +56,11 @@ void notice_glyph(Mtx view, GXColor color, unsigned glyph, float l, float t, flo
                   float z, float u0, float v0, float u1, float v1);
 void notice_flush_text(void);
 void notice_present(void);
+void menu_tick_start(void);
 struct OpeningTimes {
     uint64_t begin, tick_start;
+    uint64_t post_end, events_end, input_end;
+    unsigned pre_audio, pre_output, pre_blocks, polls;
     unsigned read, prepare, decode, upload, wait, draw, finish, submit;
     unsigned ticks, packets, skipped, cpu;
     unsigned background, bands, glow, lettering, hud, passes, culled;

@@ -663,8 +663,14 @@ def launch(args, root, data, command, env, mode, route):
                         break
                     windows = [dict(re.findall(r"(\w+)=(\d+)", row)) for row in lines if row.startswith("MENU LIVE ")]
                     peaks = [dict(re.findall(r"(\w+)=(\d+)", row)) for row in lines if row.startswith("MENU PEAK ")]
+                    pre = [dict(re.findall(r"(\w+)=(\d+)", row)) for row in lines if row.startswith("MENU PRE ")]
                     pcm = [row for row in lines if row.startswith("MENU PCM ")]
                     if (not windows or len(windows) != len(pcm) or len(windows) != len(peaks)
+                            or len(pre) != len(peaks)
+                            or any(sum(int(q[k]) for k in ("post", "events", "input", "service")) != int(p["before_ticks"])
+                                   or int(q["output"]) > int(q["audio"]) or int(q["audio"]) > int(p["audio"])
+                                   or int(q["summary"]) != (w["visit"] == "1" and p["frame"] == "2641")
+                                   for q, p, w in zip(pre, peaks, windows))
                             or any(sum(int(p[k]) for k in ("before_ticks", "update", "draw", "finish", "swap"))
                                    != int(w["peak"]) for p, w in zip(peaks, windows))
                             or not any(int(row["background"]) > 0 and row["background"] == row["reduced"]

@@ -741,6 +741,8 @@ void notice_present(void)
         opening_times.submit = now - end_finish;
         test_presented(now);
         opening_times = (struct OpeningTimes){0};
+        if (menu_active && card_route == 3)
+            opening_times.post_end = sceKernelGetProcessTimeWide();
     } else {
         // Prime emulator readback only after the timed frames.
         SceDisplayFrameBuf fb = { .size = sizeof(fb) };

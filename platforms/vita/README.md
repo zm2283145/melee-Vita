@@ -238,6 +238,16 @@ earlier backdrop wait. `MENU PEAK` splits the longest interval in each
 draw start, draw, finish and swap, in microseconds. Audio, card transfers,
 DVD reads and texture uploads can overlap these phases; do not add them.
 
+`MENU PRE` splits that same peak's `before_ticks` into four consecutive
+intervals: `post` (previous presentation's reporting and scripted input),
+`events` (loop tail and host events), `input` (waiting for a nonempty pad
+queue), and `service` (final service call and reset check). `polls` counts
+empty queue iterations. `audio` is elapsed time inside audio polls before
+the tick, including `output` time submitting PCM; `blocks` counts mixer
+blocks. These times include any preemption and are not CPU attribution.
+`summary=1` marks the interval after the scripted navigation summaries,
+outside the two Main/1P measurements.
+
 The live route keeps both standalone backdrop surfaces and the immutable
 title textures. Texture keys use offsets into the pinned title archive,
 not addresses from a previous scene heap. Menu textures are released after

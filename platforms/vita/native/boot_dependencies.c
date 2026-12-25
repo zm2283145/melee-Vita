@@ -972,7 +972,7 @@ void test_save_time(int done, int result)
     }
 }
 
-static unsigned menu_frames, visit;
+static unsigned menu_frames, visit, sweep_summary_frame;
 static uint64_t last_menu;
 static bool sweep_done;
 struct TitleReturn title_return;
@@ -1091,18 +1091,34 @@ static void capture_choice(unsigned age)
     sceKernelExitProcess(0);
 }
 
+static uint64_t last_menu_audio, last_menu_output;
+static unsigned last_menu_blocks;
+
+void menu_tick_start(void)
+{
+    opening_times.tick_start = sceKernelGetProcessTimeWide();
+    opening_times.pre_audio = costs.audio - last_menu_audio;
+    opening_times.pre_output = costs.output - last_menu_output;
+    opening_times.pre_blocks = vita_audio_frames() - last_menu_blocks;
+}
+
 static void live_menu_sample(uint64_t now)
 {
     static struct OpeningTimes t;
-    static uint64_t start, previous, audio, peak_end, last_audio;
+    static uint64_t start, previous, audio, peak_end;
     static unsigned last_card, last_dvd, last_upload;
-    static char detail[320];
+    static char detail[512];
     static unsigned frames, peak, kind;
+    bool reset_costs = scripted_menu && !sweep_done && menu_frames == 60;
+    unsigned frame_audio = costs.audio - last_menu_audio;
+    last_menu_audio = reset_costs ? 0 : costs.audio;
+    last_menu_output = reset_costs ? 0 : costs.output;
+    last_menu_blocks = vita_audio_frames();
     if (menu_frames == 1) {
         t = (struct OpeningTimes){0};
         frames = peak = 0;
         start = previous = now;
-        audio = last_audio = costs.audio;
+        audio = costs.audio;
         last_card = transfer_us;
         last_dvd = menu_dvd_us;
         last_upload = menu_upload_us;
@@ -1114,20 +1130,24 @@ static void live_menu_sample(uint64_t now)
     add_cost(&t);
     ++frames;
     bool mixed = kind != mn_804A04F0.cur_menu;
-    bool reset_costs = scripted_menu && !sweep_done && menu_frames == 60;
     if (now - previous > peak) {
         peak = now - previous;
         peak_end = now;
         struct OpeningTimes* p = &opening_times;
-        snprintf(detail, sizeof(detail),
+        int n = snprintf(detail, sizeof(detail),
                  "MENU PEAK frame=%u ticks=%u before_ticks=%u update=%u draw=%u finish=%u swap=%u "
-                 "audio=%u card=%u dvd=%u upload=%u",
+                 "audio=%u card=%u dvd=%u upload=%u\n"
+                 "MENU PRE post=%u events=%u input=%u service=%u polls=%u audio=%u output=%u blocks=%u summary=%d",
                  menu_frames, p->ticks, (unsigned)(p->tick_start-previous), (unsigned)(p->begin-p->tick_start),
-                 p->draw, p->finish, p->submit, (unsigned)(costs.audio-last_audio),
-                 transfer_us-last_card, menu_dvd_us-last_dvd, menu_upload_us-last_upload);
+                 p->draw, p->finish, p->submit, frame_audio,
+                 transfer_us-last_card, menu_dvd_us-last_dvd, menu_upload_us-last_upload,
+                 (unsigned)(p->post_end-previous), (unsigned)(p->events_end-p->post_end),
+                 (unsigned)(p->input_end-p->events_end), (unsigned)(p->tick_start-p->input_end),
+                 p->polls, p->pre_audio, p->pre_output, p->pre_blocks,
+                 visit == 1 && menu_frames == sweep_summary_frame + 1);
+        if (n < 0 || (size_t)n >= sizeof(detail)) fail("menu peak log");
     }
     previous = now;
-    last_audio = reset_costs ? 0 : costs.audio;
     last_card = transfer_us;
     last_dvd = menu_dvd_us;
     last_upload = menu_upload_us;
@@ -1141,7 +1161,7 @@ static void live_menu_sample(uint64_t now)
              kind, mixed, frames, (unsigned long long)(now-start), peak, t.ticks, t.draw, t.finish,
              t.backdrop_wait, t.pipelined, t.gpu_wait, t.submit, t.passes, t.background_passes, t.reduced_passes,
              opening_times.probe, (unsigned long long)(costs.audio-audio), visit);
-    char sound[544];
+    char sound[sizeof(detail) + 224];
     snprintf(sound, sizeof(sound),
              "MENU PCM blocks=%u silent=%u rail_samples=%u peak=%u late=%u max_gap_us=%u starved=%u max_wait_us=%u\n%s",
              pcm.blocks, pcm.silent, pcm.clipped, pcm.peak, pcm.late, pcm.max_gap_us, pcm.starved, pcm.max_wait_us, detail);
@@ -1518,6 +1538,7 @@ static void menu_presented(uint64_t now)
         return;
     }
     if (elapsed != 60 * ARRAY_SIZE(steps)) return;
+    sweep_summary_frame = menu_frames;
     char line[144];
     unsigned blocks = movie_audio.blocks - audio;
     unsigned audible = movie_audio.nonzero - nonzero;

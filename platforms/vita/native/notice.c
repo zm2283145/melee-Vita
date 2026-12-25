@@ -128,11 +128,10 @@ static unsigned texture_index(HSD_TObj* t)
 
 static vita2d_texture* mark_texture;
 
-void notice_material(HSD_MObj* m)
+static void card_material(HSD_MObj* m)
 {
     HSD_TObj* t = m->tobj;
     if (!t) return;
-    if (mark_texture) return; // Title textures are prepared with the archive, including keyframes.
     CHECK(!t->next && tobj_colormap(t) == TEX_COLORMAP_MODULATE);
     CHECK(tobj_alphamap(t) == TEX_ALPHAMAP_MODULATE || !tobj_alphamap(t));
     HSD_ImageDesc* im = t->imagedesc;
@@ -164,6 +163,11 @@ void notice_material(HSD_MObj* m)
     textures[materials].source = im;
     textures[materials].mode = texture_mode(t);
     textures[materials++].image = image;
+}
+
+void notice_material(HSD_MObj* m)
+{
+    if (!mark_texture && !menu_active) card_material(m);
 }
 
 void notice_init(void)
@@ -222,6 +226,10 @@ void notice_draw_object(HSD_DObj* d, Mtx view, Mtx model)
     HSD_TObj* t = m->tobj;
     unsigned i = 0;
     while (i < loaded && meshes[i].key != p->display) ++i;
+    if (menu_active && i == loaded) {
+        menu_draw_object(d, view, model, scale_x, scale_y);
+        return;
+    }
     CHECK(i < loaded && !p->next && m->mat);
     Mesh* mesh = &meshes[i];
     Mtx joints[4], node;
@@ -248,6 +256,7 @@ void notice_draw_object(HSD_DObj* d, Mtx view, Mtx model)
     GXColor c = m->mat->diffuse;
     c.a = m->mat->alpha * 255 + 0.5f;
     if (t) {
+        if (menu_active && texture_index(t) == materials) card_material(m);
         i = texture_index(t);
         CHECK(i < materials);
         vita2d_texture_vertex* v = vertices(mesh->count * sizeof(*v));
@@ -517,5 +526,12 @@ void notice_present(void)
 void notice_finish(void)
 {
     if (!movie_frame && mark_texture) close_title();
+    if (menu_active) {
+        title_release();
+        menu_active = 0;
+    }
     if (!card_route) CHECK(frames == 278 && objects && glyphs && loaded == 13);
+    // GM_MENU reloads the card icon after the previous scene heap is gone.
+    while (materials) vita2d_free_texture(textures[--materials].image);
+    while (loaded) meshes[--loaded] = (Mesh){0};
 }

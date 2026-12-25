@@ -446,7 +446,7 @@ def run(args, root):
         "-B", "Vulkan", "-r", "MLNAT0001",
     ]
     card = data / "MLNAT0001-card"
-    if args.card_route not in ("opening", "demo", "demo-full", "restart"):
+    if args.card_route not in ("opening", "demo", "demo-full", "menu", "menu-live", "restart"):
         return launch(args, root, data, command, env, mode, args.card_route)
     if args.card_route != "restart":
         saved = Path(__file__).resolve().parents[3] / "build-vita" / "native" / "opening-card"
@@ -478,7 +478,15 @@ def run(args, root):
             print("Opening save SHA-256:", hashlib.sha256(before["game.bin"]).hexdigest())
         if launch(args, root, data, command, env, mode, route):
             return 1
-        if before != {p.name: p.read_bytes() for p in card.iterdir()}:
+        after = {p.name: p.read_bytes() for p in card.iterdir()}
+        if route in ("menu", "menu-live"):
+            # mnMain_Scene_OnEnter marks power time dirty. Only the disposable
+            # copy may be updated by the original autosave.
+            if before != {p.name: p.read_bytes() for p in saved.iterdir()}:
+                raise ValueError("menu changed the retained opening save")
+            if {k: len(v) for k, v in after.items()} != {k: len(v) for k, v in before.items()}:
+                raise ValueError("menu autosave changed the card layout")
+        elif before != after:
             raise ValueError(f"{route} changed the original save")
     if args.card_route == "restart":
         print("NATIVE PASS restart: restored 37 time matches, damaged file preserved")
@@ -492,6 +500,8 @@ def launch(args, root, data, command, env, mode, route):
         image_id = {"yes": 7, "no": 19, "error": 8}[route] if args.card_images else 0
         if args.movie_image and route != "seed":
             image_id = 20 + MOVIE_IMAGES.index(args.movie_image)
+        if args.menu_image and route == "menu":
+            image_id = 25 + MENU_IMAGES.index(args.menu_image)
         (data / "MLNAT0001.route").write_bytes(bytes([CARD_ROUTES.index(route), image_id, args.cpu3]))
     target = ("Battlefield" if args.iso else "pixels", "textured", "reflections",
               "background", "animated", "giga-bowser", "giga-idle", "giga-walk", "match")[mode]
@@ -519,6 +529,8 @@ def launch(args, root, data, command, env, mode, route):
                             expected = "NATIVE PASS corrupt warning"
                         if route in ("demo", "demo-full"):
                             expected = "NATIVE PASS demo collision setup"
+                        if route == "menu":
+                            expected = "NATIVE PASS menu image" if image_id else "NATIVE PASS menu navigation"
                         if args.movie_image and image_id:
                             expected = "NATIVE PASS movie image"
                         if (status or not lines or lines[-1] != expected
@@ -529,6 +541,14 @@ def launch(args, root, data, command, env, mode, route):
                             reason = "card route or file outcome"
                             break
                         if not image_id:
+                            if route == "menu":
+                                for phase, count in (("idle", 240), ("navigation", 660), ("transition", 1080)):
+                                    sample = re.search(rf"^MENU {phase} intervals={count} us=(\d+) worst_us=(\d+) over20=(\d+)$",
+                                                       "\n".join(lines), re.M)
+                                    if not sample or not int(sample[1]):
+                                        raise ValueError(f"missing menu {phase} timing")
+                                    ms = int(sample[1]) / (count * 1000)
+                                    print(f"{phase}: {1000/ms:.2f} FPS {ms:.2f} ms, worst {int(sample[2])/1000:.2f} ms")
                             return 0
                         image = data / f"card-{image_id}-0.rgba"
                         if args.movie_image and image.is_file():
@@ -556,7 +576,9 @@ def launch(args, root, data, command, env, mode, route):
                                    for i in range((y*960+365)*4, (y*960+595)*4, 4)) < 2000:
                                 reason = "dim title wordmark"
                                 break
-                        if not args.movie_image:
+                        if args.menu_image:
+                            save_scanout(args.vpk.with_name(f"menu-{args.menu_image}.png"), image.read_bytes())
+                        elif not args.movie_image:
                             save_scanout(args.vpk.with_name(f"card-{args.card_route}.png"), image.read_bytes())
                         return 0
                     if args.match and args.interactive and len(lines) == 3 and lines[1].startswith("MATCH "):
@@ -653,7 +675,8 @@ def launch(args, root, data, command, env, mode, route):
     return 1
 
 
-CARD_ROUTES = ("capture", "yes", "no", "live", "error", "seed", "load", "corrupt", "demo", "demo-full")
+CARD_ROUTES = ("capture", "yes", "no", "live", "error", "seed", "load", "corrupt", "demo", "demo-full", "menu", "menu-live")
+MENU_IMAGES = ("main", "selected", "vs")
 MOVIE_IMAGES = ("video", "mark", "model", "slide", "title")
 
 if __name__ == "__main__":
@@ -680,10 +703,11 @@ if __name__ == "__main__":
     parser.add_argument("--interactive", type=int, nargs="?", const=30, metavar="SECONDS",
                         help="show guest FPS and frame time for 1-255 seconds (default 30)")
     parser.add_argument("--timeout", type=int)
-    parser.add_argument("--card-route", choices=(*CARD_ROUTES[:5], "restart", "opening", "demo", "demo-full"),
+    parser.add_argument("--card-route", choices=(*CARD_ROUTES[:5], "restart", "opening", *CARD_ROUTES[8:]),
                         help="direct dispatch defaults to opening with a reusable isolated test save")
     parser.add_argument("--card-images", action="store_true", help="separate untimed Yes/No/error capture run")
     parser.add_argument("--movie-image", choices=MOVIE_IMAGES, help="untimed opening capture")
+    parser.add_argument("--menu-image", choices=MENU_IMAGES, help="untimed menu capture")
     parser.add_argument("--cpu3", action="store_true", help="request CPU3 for the native PCM worker if available")
     args = parser.parse_args()
     args.boot_dependencies |= args.boot_dispatch
@@ -691,7 +715,9 @@ if __name__ == "__main__":
         args.card_route = "opening" if args.boot_dispatch and not args.reference_display else "capture"
     if args.movie_image and (args.card_route not in ("opening", "yes") or args.card_images):
         parser.error("--movie-image requires opening or yes without --card-images")
-    if args.cpu3 and (args.card_route == "capture" or args.card_images or args.movie_image):
+    if args.menu_image and args.card_route != "menu":
+        parser.error("--menu-image requires --card-route menu")
+    if args.cpu3 and (args.card_route == "capture" or args.card_images or args.movie_image or args.menu_image):
         parser.error("--cpu3 requires a live or timed card route")
     if args.card_images and args.card_route not in ("yes", "no", "error"):
         parser.error("--card-images requires a scripted card route")

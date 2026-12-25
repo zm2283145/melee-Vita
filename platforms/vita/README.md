@@ -105,6 +105,39 @@ after the preload request; `slow30_us` is the longest 30-interval window.
 `to_setup_us` measures from the last title presentation to that VS boundary,
 not a gameplay frame. No gameplay FPS is reported.
 
+### Main menu
+
+Use the direct `-BootDispatch` build and the same isolated opening save:
+
+```powershell
+python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\dispatch\native.vpk --boot-dispatch --iso D:\Claude\Vita3K\GALE01.iso --card-route menu
+```
+
+After the initial save creation, `menu` skips the movie after 60 draws,
+presses Start on the standalone
+title, and checks the original selection through VS, Special Melee,
+Trophies, Options, Data, Records, 1-P, Regular Match and Stadium,
+including returns to the parent menus. `entry_us` runs from the last title presentation
+to the first menu presentation. After 60 warmup frames the guest counts
+240 idle intervals, 660 directional navigation intervals and 1080 submenu
+transition intervals. Each button starts a 60-interval window. Audio
+counts cover PCM output, not verification of individual sound effects.
+Use `--menu-image main`, `selected` or `vs` for separate untimed captures.
+Readback affects the live overlay in these images. Use the capture-free
+`MENU` log for timing. The original menu autosaves power time to the
+disposable card; the harness checks the retained save stays unchanged.
+
+`--card-route menu-live` skips the movie but leaves Start and menu input
+to the player. Use the D-pad, Cross to confirm and Circle to go back.
+The harness timeout still applies. This build includes the shared
+`mnmain` screens, not separate screens such as Rules, Name Entry or
+character select. Unsupported destinations stop the probe.
+
+The renderer reads the background, panel, controls and cursor trees from
+`MnMaAll.usd`. It blends envelope matrices, applies animated image and
+color keys to the label textures and renders descriptions through SIS.
+Lighting, fog and layered materials are not a pixel match.
+
 `title.c` decodes the pinned rigid meshes and texture frames at archive load.
 Native GXM uses the animated HSD transforms, texture selection, color and
 opacity, with destination alpha for independent letter masks. The curved

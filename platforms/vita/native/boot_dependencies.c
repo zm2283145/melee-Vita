@@ -26,6 +26,7 @@
 #ifdef DIRECT_NOTICE
 #include "notice.h"
 #include <melee/gm/gmopening.h>
+#include <melee/mn/mnmain.h>
 #include <melee/gr/grdatfiles.h>
 #include <melee/gr/ground.h>
 #include <melee/gr/stage.h>
@@ -481,6 +482,12 @@ const PreloadCache* test_demo_cache(void);
 
 void test_demo_preload(void)
 {
+    if (card_route >= 10 && gm_GetCurrentGameMode() == GM_TITLE && (!demo_start || card_route == 11)) {
+        demo_start = presents;
+        demo_frames = 0;
+        report("MENU GS_TITLE");
+        return;
+    }
     if ((card_route != 8 && card_route != 9) || demo_start) fail("unexpected demo preload");
     demo_cache = lbDvd_GetPreloadCacheScene()->game_cache;
     demo_start = presents;
@@ -621,7 +628,7 @@ void test_load_result(int result)
     if (card_route == 5) {
         if (result != LbCardResult_NoFile || *matches) fail("seed defaults");
         *matches = 37;
-    } else if (card_route == 6 || card_route == 8 || card_route == 9) {
+    } else if (card_route == 6 || card_route >= 8) {
         if (result != LbCardResult_Ready || *matches != 37) fail("save restoration");
         loaded = 1;
     } else if (card_route == 7) {
@@ -642,8 +649,13 @@ void test_save_time(int done)
     }
 }
 
+static unsigned menu_frames;
 static void capture_choice(unsigned age)
 {
+    if (route_capture >= 25) {
+        static const unsigned targets[] = {60, 330, 390};
+        if (menu_frames < targets[route_capture - 25]) return;
+    }
     if (route_capture >= 20) {
         static unsigned reads;
         if ((route_capture == 20 && movie_packets < 130) ||
@@ -666,11 +678,118 @@ static void capture_choice(unsigned age)
     if (!out || fwrite(fb.base, 960 * 544 * 4, 1, out) != 1 || fclose(out))
         fail("choice capture");
     AIReset();
-    if (route_capture >= 20) {
+    if (route_capture >= 25) {
+        snprintf(path, sizeof(path), "CAPTURE menu=%u selection=%u frame=%u",
+                 mn_804A04F0.cur_menu, mn_804A04F0.hovered_selection, menu_frames);
+        report(path);
+    } else if (route_capture >= 20) {
         snprintf(path, sizeof(path), "CAPTURE tick=%u packets=%u", gm_804D67EC, movie_packets);
         report(path);
     }
-    report(route_capture >= 20 ? "NATIVE PASS movie image" : "NATIVE PASS card image");
+    report(route_capture >= 25 ? "NATIVE PASS menu image" :
+           route_capture >= 20 ? "NATIVE PASS movie image" : "NATIVE PASS card image");
+    sceKernelExitProcess(0);
+}
+
+static void menu_presented(uint64_t now)
+{
+    static const struct { unsigned menu, selection, button; } steps[] = {
+        {MENU_KIND_MAIN, SEL_MAIN_1P, SCE_CTRL_DOWN},
+        {MENU_KIND_MAIN, SEL_MAIN_VS, SCE_CTRL_CROSS},
+        {MENU_KIND_VS, SEL_VS_MELEE, SCE_CTRL_DOWN},
+        {MENU_KIND_VS, SEL_VS_TOURNAMENT, SCE_CTRL_DOWN},
+        {MENU_KIND_VS, SEL_VS_SPECIAL, SCE_CTRL_CROSS},
+        {MENU_KIND_SPECIAL, SEL_SPECIAL_VS_CAMERA, SCE_CTRL_CIRCLE},
+        {MENU_KIND_VS, SEL_VS_SPECIAL, SCE_CTRL_CIRCLE},
+        {MENU_KIND_MAIN, SEL_MAIN_VS, SCE_CTRL_DOWN},
+        {MENU_KIND_MAIN, SEL_MAIN_TOY, SCE_CTRL_CROSS},
+        {MENU_KIND_TOY, SEL_TOY_GALLERY, SCE_CTRL_CIRCLE},
+        {MENU_KIND_MAIN, SEL_MAIN_TOY, SCE_CTRL_DOWN},
+        {MENU_KIND_MAIN, SEL_MAIN_SETTINGS, SCE_CTRL_CROSS},
+        {MENU_KIND_SETTINGS, SEL_SETTINGS_RUMBLE, SCE_CTRL_CIRCLE},
+        {MENU_KIND_MAIN, SEL_MAIN_SETTINGS, SCE_CTRL_DOWN},
+        {MENU_KIND_MAIN, SEL_MAIN_DATA, SCE_CTRL_CROSS},
+        {MENU_KIND_DATA, SEL_DATA_SNAP, SCE_CTRL_DOWN},
+        {MENU_KIND_DATA, SEL_DATA_ARCHIVES, SCE_CTRL_DOWN},
+        {MENU_KIND_DATA, SEL_DATA_RECORDS, SCE_CTRL_CROSS},
+        {MENU_KIND_RECORDS, SEL_RECORDS_VS, SCE_CTRL_CIRCLE},
+        {MENU_KIND_DATA, SEL_DATA_RECORDS, SCE_CTRL_CIRCLE},
+        {MENU_KIND_MAIN, SEL_MAIN_DATA, SCE_CTRL_DOWN},
+        {MENU_KIND_MAIN, SEL_MAIN_1P, SCE_CTRL_CROSS},
+        {MENU_KIND_1P, SEL_1P_REG, SCE_CTRL_CROSS},
+        {MENU_KIND_REG, SEL_REG_CLASSIC, SCE_CTRL_CIRCLE},
+        {MENU_KIND_1P, SEL_1P_REG, SCE_CTRL_DOWN},
+        {MENU_KIND_1P, SEL_1P_EVENT, SCE_CTRL_DOWN},
+        {MENU_KIND_1P, SEL_1P_STADIUM, SCE_CTRL_CROSS},
+        {MENU_KIND_STADIUM, SEL_STADIUM_TARGET, SCE_CTRL_CIRCLE},
+        {MENU_KIND_1P, SEL_1P_STADIUM, SCE_CTRL_CIRCLE},
+    };
+    static struct { unsigned count, worst, over20; uint64_t us; } samples[3];
+    static uint64_t previous, entry;
+    static unsigned audio, nonzero, last_draws;
+    if (!menu_frames) {
+        if (!loaded || !demo_start || gm_GetCurrentGameMode() != GM_MENU ||
+            gm_GetPreviousGameMode() != GM_TITLE) fail("menu dispatch");
+        entry = now - route_last;
+        audio = movie_audio.blocks;
+        nonzero = movie_audio.nonzero;
+    }
+    ++menu_frames;
+    card_buttons = 0;
+    if (menu_frames == 1) report("MENU GS_MENU");
+    if (card_route == 11) return;
+    if (menu_frames == 60) memset(&costs, 0, sizeof(costs));
+    if (menu_frames > 60 && last_draws == menu_draws) fail("no menu draws");
+    last_draws = menu_draws;
+    unsigned elapsed = menu_frames > 300 ? menu_frames - 300 : 0;
+    unsigned step = elapsed / 60 % ARRAY_SIZE(steps);
+    if (menu_frames > 60) {
+        unsigned button = elapsed ? steps[(elapsed - 1) / 60 % ARRAY_SIZE(steps)].button : 0;
+        unsigned phase = !button ? 0 : (button == SCE_CTRL_CROSS || button == SCE_CTRL_CIRCLE) ? 2 : 1;
+        uint64_t us = now - previous;
+        samples[phase].us += us;
+        ++samples[phase].count;
+        if (us > samples[phase].worst) samples[phase].worst = us;
+        if (us > 20000) ++samples[phase].over20;
+    }
+    previous = now;
+    if (menu_frames >= 300 && elapsed % 60 < 3) {
+        if (elapsed % 60 == 0 && (mn_804A04F0.cur_menu != steps[step].menu ||
+            mn_804A04F0.hovered_selection != steps[step].selection)) {
+            char message[96];
+            snprintf(message, sizeof(message), "menu frame=%u kind=%u selection=%u expected=%u:%u",
+                     menu_frames, mn_804A04F0.cur_menu, mn_804A04F0.hovered_selection,
+                     steps[step].menu, steps[step].selection);
+            fail(message);
+        }
+        card_buttons = steps[step].button;
+    }
+    if (route_capture) {
+        capture_choice(0);
+        return;
+    }
+    if (elapsed != 60 * ARRAY_SIZE(steps)) return;
+    char line[144];
+    unsigned blocks = movie_audio.blocks - audio;
+    unsigned audible = movie_audio.nonzero - nonzero;
+    if (!blocks || !audible) fail("menu audio");
+    snprintf(line, sizeof(line), "MENU entry_us=%llu draws=%u audio_blocks=%u nonzero=%u",
+             (unsigned long long)entry, menu_draws, blocks, audible);
+    report(line);
+    unsigned intervals = menu_frames - 60;
+    snprintf(line, sizeof(line), "MENU us/frame draw=%u finish=%u overlay=%u submit=%u audio=%u wait=%u",
+             (unsigned)(costs.draw/intervals), (unsigned)(costs.finish/intervals), (unsigned)(costs.overlay/intervals),
+             (unsigned)(costs.submit/intervals), (unsigned)(costs.audio/intervals), (unsigned)(costs.wait/intervals));
+    report(line);
+    static const char* const names[] = {"idle", "navigation", "transition"};
+    for (int i = 0; i < 3; ++i) {
+        snprintf(line, sizeof(line), "MENU %s intervals=%u us=%llu worst_us=%u over20=%u",
+                 names[i], samples[i].count, (unsigned long long)samples[i].us,
+                 samples[i].worst, samples[i].over20);
+        report(line);
+    }
+    AIReset();
+    report("NATIVE PASS menu navigation");
     sceKernelExitProcess(0);
 }
 
@@ -807,6 +926,10 @@ void test_presented(uint64_t now)
     ++presents;
 #ifdef DIRECT_NOTICE
     if (card_route) {
+        if (menu_active) {
+            menu_presented(now);
+            return;
+        }
         unsigned age = presents - since;
         if (demo_start) {
             if (!demo_frames) demo_first = now;
@@ -856,15 +979,17 @@ void test_presented(uint64_t now)
         recent[presents % 30] = now;
         route_last = now;
         if (save_start && !save_frame) save_frame = now;
-        if (route_capture) capture_choice(age);
+        if (route_capture && route_capture < 25) capture_choice(age);
         card_buttons = 0;
         static unsigned skip_start;
-        if (card_route == 8 && movie_draws >= 60 && !skip_start) {
+        if ((card_route == 8 || card_route >= 10) && movie_draws >= 60 && !skip_start) {
             if (!loaded || (visited & (1u << 5))) fail("demo save load");
             skip_start = presents;
-            report("DEMO opening Start");
+            report(card_route >= 10 ? "MENU opening Start" : "DEMO opening Start");
         }
         if (skip_start && presents - skip_start < 2) card_buttons = SCE_CTRL_START;
+        if (card_route == 10 && demo_start && demo_frames >= 60 && demo_frames < 62)
+            card_buttons = SCE_CTRL_START;
         unsigned press = route_capture ? 48 : 152;
         if (card_route == 2 && decision == 5 && age >= 8 && age < 14)
             card_buttons = SCE_CTRL_CIRCLE;
@@ -1027,9 +1152,9 @@ int main(int argc, char** argv)
         route_capture = fgetc(route);
         vita_cpu3 = fgetc(route) == 1;
         if (route_capture != 0 && route_capture != 7 && route_capture != 8 &&
-            route_capture != 19 && (route_capture < 20 || route_capture > 24))
+            route_capture != 19 && (route_capture < 20 || route_capture > 27))
             fail("card image route");
-        if (card_route < 0 || card_route > 9 || fclose(route)) fail("card route");
+        if (card_route < 0 || card_route > 11 || fclose(route)) fail("card route");
     }
 #endif
     vita_launch(argc, argv);

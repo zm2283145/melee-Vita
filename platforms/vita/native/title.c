@@ -2,7 +2,9 @@
 #include "texture_decoder.h"
 #include "texture_swizzle.h"
 #include <sysdolphin/baselib/archive.h>
+#include <sysdolphin/baselib/displayfunc.h>
 #include <sysdolphin/baselib/dobj.h>
+#include <sysdolphin/baselib/jobj.h>
 #include <sysdolphin/baselib/mobj.h>
 #include <sysdolphin/baselib/pobj.h>
 #include <sysdolphin/baselib/tobj.h>
@@ -17,6 +19,7 @@ typedef struct {
     Vec3 pos;
     GXColor color;
     float uv[2][2];
+    unsigned joint;
 } Point;
 
 typedef struct {
@@ -25,9 +28,11 @@ typedef struct {
     int background;
 } Model;
 
-static Point points[4096];
-static struct { unsigned first, count; SceGxmPrimitiveType type; } parts[256];
-static Model models[34];
+static Point points[8192];
+static struct { unsigned first, count; SceGxmPrimitiveType type; } parts[1024];
+static Model models[163];
+int menu_active;
+unsigned menu_draws;
 static unsigned point_count, part_count, model_count;
 unsigned title_draws, background_draws;
 
@@ -68,8 +73,22 @@ void title_mesh(HSD_Archive* a, HSD_PObjDesc* poly, int background)
             }
             CHECK(point_count < COUNT(points));
             Point* v = &points[point_count++];
+            *v = (Point){ .color = {255,255,255,255} };
             for (HSD_VtxDescList* attr = poly->verts; attr->attr != GX_VA_NULL; ++attr) {
+                if (attr->attr == GX_VA_PNMTXIDX) {
+                    CHECK(menu_active && p < end && *p < 30 && *p % 3 == 0);
+                    v->joint = *p++ / 3;
+                    continue;
+                }
                 if (attr->attr == GX_VA_CLR0) {
+                    if (menu_active && attr->comp_type == GX_RGBA6) {
+                        CHECK(end - p >= 3);
+                        unsigned rgba = word(p)*256 + p[2];
+                        for (int k = 0; k < 4; ++k)
+                            ((u8*)&v->color)[k] = ((rgba >> (18 - 6*k)) & 63) * 255 / 63;
+                        p += 3;
+                        continue;
+                    }
                     CHECK(attr->attr_type == GX_DIRECT && attr->comp_type == GX_RGBA8 && end - p >= 4);
                     memcpy(&v->color, p, 4);
                     p += 4;
@@ -83,16 +102,24 @@ void title_mesh(HSD_Archive* a, HSD_PObjDesc* poly, int background)
                 size_t off = (uintptr_t)attr->vertex - (uintptr_t)a->data;
                 CHECK(off < a->header.data_size && (index + 1) * attr->stride <= a->header.data_size - off);
                 const u8* src = (const u8*)attr->vertex + index * attr->stride;
+                if (menu_active && attr->attr == GX_VA_NRM) continue;
+                CHECK(attr->frac < 24);
+                float unit = 1.0f / (1u << attr->frac);
                 if (attr->attr == GX_VA_POS) {
+                    if (menu_active && attr->comp_type == GX_S16 && attr->stride == 6) {
+                        v->pos = (Vec3){(s16)word(src)*unit, (s16)word(src+2)*unit, (s16)word(src+4)*unit};
+                        continue;
+                    }
                     CHECK(attr->stride == 12 && attr->comp_type == GX_F32);
                     v->pos = (Vec3){scalar(src), scalar(src + 4), scalar(src + 8)};
                 } else {
                     CHECK((attr->attr == GX_VA_TEX0 || attr->attr == GX_VA_TEX1) &&
-                          attr->stride == 4 && attr->comp_type == GX_U16 && attr->frac < 24);
-                    float unit = 1.0f / (1u << attr->frac);
+                          attr->stride == 4 && (attr->comp_type == GX_U16 || attr->comp_type == GX_S16));
                     float* uv = v->uv[attr->attr - GX_VA_TEX0];
-                    uv[0] = word(src) * unit;
-                    uv[1] = word(src + 2) * unit;
+                    for (int k = 0; k < 2; ++k) {
+                        int val = word(src + 2*k);
+                        uv[k] = (attr->comp_type == GX_S16 ? (s16)val : val) * unit;
+                    }
                 }
             }
         }
@@ -104,7 +131,7 @@ static struct {
     const void* data;
     unsigned w, h, format, wrap, palette;
     vita2d_texture* texture;
-} images[96];
+} images[317 + 59];
 static unsigned image_count;
 
 void title_release(void)
@@ -114,7 +141,7 @@ void title_release(void)
     memset(models, 0, sizeof(models));
 }
 
-enum { Raw, Opaque, WhiteMask, SkyMask, SkyBlue, SkyRed };
+enum { Raw, Opaque, WhiteMask, SkyMask, SkyBlue, SkyRed, LabelOutline };
 
 // Draw descriptor order in the pinned Rev 2 TtlMoji and TtlBg trees.
 enum {
@@ -132,6 +159,14 @@ static unsigned palette_for(unsigned model, unsigned layer)
     return Raw;
 }
 
+static unsigned menu_palette(const void* lut, unsigned format, unsigned active)
+{
+    if (lut) return (uintptr_t)lut;
+    if ((active & TOBJ_TEVREG_ACTIVE_COLOR_TEV) && (format == GX_TF_I4 || format == GX_TF_I8))
+        return WhiteMask;
+    return Raw;
+}
+
 static vita2d_texture* lookup(HSD_ImageDesc* im, unsigned wrap, unsigned palette)
 {
     for (unsigned i = 0; i < image_count; ++i)
@@ -142,23 +177,26 @@ static vita2d_texture* lookup(HSD_ImageDesc* im, unsigned wrap, unsigned palette
     return NULL;
 }
 
-void title_texture(HSD_ImageDesc* im, HSD_TObjDesc* tex)
+static void load_texture(HSD_ImageDesc* im, HSD_TObjDesc* tex, unsigned palette)
 {
     static const SceGxmTextureAddrMode modes[] = {
         SCE_GXM_TEXTURE_ADDR_CLAMP, SCE_GXM_TEXTURE_ADDR_REPEAT, SCE_GXM_TEXTURE_ADDR_MIRROR
     };
     unsigned w = im->width, h = im->height, wrap = tex->wrap_s;
-    CHECK(wrap == tex->wrap_t && wrap < COUNT(modes));
-    unsigned palette = palette_for(model_count - 1, tex->id);
+    CHECK((menu_active || wrap == tex->wrap_t) && wrap < COUNT(modes) && tex->wrap_t < COUNT(modes));
+    if (menu_active) wrap |= tex->wrap_t << 2;
+    HSD_TlutDesc* lut = tex->tlutdesc;
     if (lookup(im, wrap, palette)) return;
     CHECK(image_count < COUNT(images));
     static uint32_t pixels[512 * 256];
-    CHECK(!melee_vita_decode_texture_raw(im->image_ptr, w, h, im->format, NULL, 0, 0,
+    CHECK(!melee_vita_decode_texture_raw(im->image_ptr, w, h, im->format,
+                                         lut ? (const u8*)lut->lut : NULL, lut ? lut->fmt : 0, lut ? lut->n_entries : 0,
                                          pixels, COUNT(pixels)));
     for (unsigned i = 0; i < w*h; ++i) {
         unsigned x = pixels[i] & 255;
         if (palette == Opaque) pixels[i] |= 0xff000000u;
         if (palette == WhiteMask) pixels[i] |= 0xffffff;
+        if (palette == LabelOutline) pixels[i] ^= 0xffffff;
         if (palette == SkyMask) pixels[i] = RGBA8(x,x,x,127 + (128*x + 127)/255);
         if (palette == SkyBlue || palette == SkyRed) {
             CHECK(tex->tev);
@@ -170,12 +208,11 @@ void title_texture(HSD_ImageDesc* im, HSD_TObjDesc* tex)
     vita2d_texture* image = vita2d_create_empty_texture(w, h);
     CHECK(image);
     uint32_t* dst = vita2d_texture_get_datap(image);
-    if (wrap) {
-        CHECK(melee_vita_swizzle_supported(w, h));
+    if (wrap && melee_vita_swizzle_supported(w, h)) {
         melee_vita_swizzle_rgba8(dst, pixels, w, h);
         CHECK(!sceGxmTextureInitSwizzled(&image->gxm_tex, dst, SCE_GXM_TEXTURE_FORMAT_A8B8G8R8, w, h, 0));
-        CHECK(!sceGxmTextureSetUAddrMode(&image->gxm_tex, modes[wrap]));
-        CHECK(!sceGxmTextureSetVAddrMode(&image->gxm_tex, modes[wrap]));
+        CHECK(!sceGxmTextureSetUAddrMode(&image->gxm_tex, modes[tex->wrap_s]));
+        CHECK(!sceGxmTextureSetVAddrMode(&image->gxm_tex, modes[tex->wrap_t]));
     } else {
         unsigned pitch = vita2d_texture_get_stride(image) / 4;
         CHECK(pitch >= w);
@@ -183,6 +220,22 @@ void title_texture(HSD_ImageDesc* im, HSD_TObjDesc* tex)
     }
     vita2d_texture_set_filters(image, SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
     images[image_count++] = (typeof(images[0])){im->image_ptr, w, h, im->format, wrap, palette, image};
+}
+
+static int menu_label(HSD_ImageDesc* im)
+{
+    return im->format == GX_TF_IA4 && im->width == 176 && im->height == 30;
+}
+
+void title_texture(HSD_ImageDesc* im, HSD_TObjDesc* tex)
+{
+    if (!menu_active) {
+        load_texture(im, tex, palette_for(model_count - 1, tex->id));
+        return;
+    }
+    load_texture(im, tex, menu_palette(tex->tlutdesc ? tex->tlutdesc->lut : NULL, im->format,
+                                       tex->tev ? tex->tev->active : 0));
+    if (menu_label(im)) load_texture(im, tex, LabelOutline);
 }
 
 // Title letters and background layers have independent mask and color UVs.
@@ -253,6 +306,114 @@ static void submit(int pass, const float* projection, const void* data, unsigned
     CHECK(!sceGxmSetVertexStream(ctx, 0, data));
     CHECK(!sceGxmDraw(ctx, parts[part].type, SCE_GXM_INDEX_FORMAT_U16,
                       vita2d_get_linear_indices(), parts[part].count));
+}
+
+static unsigned menu_matrices(HSD_PObj* p, Mtx view, Mtx model, Mtx out[10])
+{
+    if ((p->flags & 0x3000) != POBJ_ENVELOPE) {
+        C_MTXCopy(model, out[0]);
+        return 1;
+    }
+    unsigned count = 0;
+    Mtx node;
+    MtxPtr right = _HSD_mkEnvelopeModelNodeMtx(HSD_JObjGetCurrent(), node);
+    for (HSD_SList* l = p->u.envelope_list; l; l = l->next) {
+        CHECK(count < 10 && l->data);
+        Mtx blend = {0};
+        for (HSD_Envelope* e = l->data; e; e = e->next) {
+            HSD_JObj* j = e->jobj;
+            HSD_JObjSetupMatrix(j);
+            Mtx tmp;
+            if (right || e->weight < 1) {
+                CHECK(j->envelopemtx);
+                C_MTXConcat(j->mtx, j->envelopemtx, tmp);
+            } else C_MTXCopy(j->mtx, tmp);
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 4; ++c) blend[r][c] += tmp[r][c] * e->weight;
+        }
+        if (right) C_MTXConcat(blend, right, blend);
+        C_MTXConcat(view, blend, out[count++]);
+    }
+    return count;
+}
+
+void menu_draw_object(HSD_DObj* object, Mtx view, Mtx model, float sx, float sy)
+{
+    HSD_MObj* mat = object->mobj;
+    GXColor color = mat->mat->diffuse;
+    color.a = mat->mat->alpha * 255 + 0.5f;
+    if (!color.a) return;
+    if (!vertex[0]) {
+        programs(0);
+        programs(1);
+    }
+    sceGxmSetFrontDepthFunc(vita2d_get_context(), SCE_GXM_DEPTH_FUNC_ALWAYS);
+    for (HSD_TObj* t = mat->tobj; t; t = t->next) HSD_TOBJ_METHOD(t)->make_mtx(t);
+    for (HSD_PObj* p = object->pobj; p; p = p->next) {
+        unsigned id = 0;
+        while (id < model_count && models[id].key != p->display) ++id;
+        CHECK(id < model_count);
+        Model* mesh = &models[id];
+        Mtx joints[10];
+        unsigned count = menu_matrices(p, view, model, joints);
+        float projection[16] = {[0] = sx / (mesh->background ? 362 : 480), [5] = -sy / 272,
+                                [10] = -0.5f, [11] = -1};
+        sceGxmSetCullMode(vita2d_get_context(), p->flags & 0x8000 ? SCE_GXM_CULL_CCW : SCE_GXM_CULL_NONE);
+        for (unsigned part = mesh->first; part < mesh->first + mesh->count; ++part) {
+            unsigned n = parts[part].count;
+            Point* pt = points + parts[part].first;
+            for (HSD_TObj* t = mat->tobj; t; t = t->next) {
+                vita2d_texture_vertex* v = vita2d_pool_memalign(n * sizeof(*v), 16);
+                CHECK(v && (t->src == GX_TG_TEX0 || t->src == GX_TG_TEX1));
+                for (unsigned j = 0; j < n; ++j) {
+                    CHECK(pt[j].joint < count);
+                    Vec3 q;
+                    C_MTXMultVec(joints[pt[j].joint], &pt[j].pos, &q);
+                    float* uv = pt[j].uv[t->src - GX_TG_TEX0];
+                    v[j] = (vita2d_texture_vertex){q.x,q.y,q.z,
+                        t->mtx[0][0]*uv[0] + t->mtx[0][1]*uv[1] + t->mtx[0][3],
+                        t->mtx[1][0]*uv[0] + t->mtx[1][1]*uv[1] + t->mtx[1][3]};
+                }
+                unsigned active = t->tev ? t->tev->active : 0;
+                unsigned palette = menu_palette(t->tlut ? t->tlut->lut : NULL, t->imagedesc->format, active);
+                vita2d_texture* image = lookup(t->imagedesc, t->wrap_s | t->wrap_t << 2, palette);
+                GXColor ink = color;
+                if (active & TOBJ_TEVREG_ACTIVE_COLOR_TEV) {
+                    ink.r = color.r * t->tev->konst.r / 255;
+                    ink.g = color.g * t->tev->konst.g / 255;
+                    ink.b = color.b * t->tev->konst.b / 255;
+                }
+                if ((active & TOBJ_TEVREG_ACTIVE_ALPHA_TEV) && t->tev->alpha_c == 4)
+                    ink.a = color.a * t->tev->konst.a / 255;
+                if (menu_label(t->imagedesc)) {
+                    // IA4 stores the fill/outline mix independently of coverage.
+                    // Apply coverage once, then add the animated fill contribution.
+                    CHECK(t->tev && !t->next && !t->wrap_s && !t->wrap_t);
+                    GXColor outline = t->tev->tev0;
+                    outline.a = ink.a;
+                    submit(Translucent, projection, v, part, lookup(t->imagedesc, 0, LabelOutline), outline);
+                    submit(Additive, projection, v, part, image, ink);
+                } else {
+                    submit(t->next ? Mask : t == mat->tobj ? Translucent : Masked,
+                           projection, v, part, image, ink);
+                }
+            }
+            if (!mat->tobj) {
+                vita2d_color_vertex* v = vita2d_pool_memalign(n * sizeof(*v), 16);
+                CHECK(v);
+                for (unsigned j = 0; j < n; ++j) {
+                    CHECK(pt[j].joint < count);
+                    Vec3 q;
+                    C_MTXMultVec(joints[pt[j].joint], &pt[j].pos, &q);
+                    GXColor c = mat->rendermode & RENDER_VERTEX ? pt[j].color : color;
+                    v[j] = (vita2d_color_vertex){q.x,q.y,q.z,RGBA8(c.r,c.g,c.b,c.a)};
+                }
+                submit(VertexColor, projection, v, part, NULL, color);
+            }
+        }
+        ++menu_draws;
+    }
+    sceGxmSetCullMode(vita2d_get_context(), SCE_GXM_CULL_NONE);
 }
 
 void title_draw_object(HSD_DObj* object, Mtx m, float sx, float sy)

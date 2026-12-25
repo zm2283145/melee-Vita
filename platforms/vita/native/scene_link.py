@@ -105,12 +105,12 @@ def bound_dispatch(root, direct):
     def project(match):
         fields = re.findall(r"(\w+),", match[1])
         if len(fields) == 6:
-            if fields[1] == "GM_BOOT" or (direct and fields[1] in ("GM_OPENING_MV", "GM_TITLE")):
+            if fields[1] == "GM_BOOT" or (direct and fields[1] in ("GM_OPENING_MV", "GM_TITLE", "GM_MENU")):
                 return match[0]
             return "    { %s, %s, .on_init = %s }," % (fields[0], fields[1], fields[4])
         if len(fields) != 5:
             raise ValueError(fields)
-        if direct and fields[0] in ("GS_MOVIE_OPENING", "GS_TITLE"):
+        if direct and fields[0] in ("GS_MOVIE_OPENING", "GS_TITLE", "GS_MENU"):
             return match[0]
         if direct and fields[0] == "GS_VS":
             return "    { GS_VS, .on_enter = %s }," % fields[2]
@@ -152,8 +152,6 @@ def bound_dispatch(root, direct):
         frame = source.index("    if (lbLang_IsSettingUS()", stop)
         model = source.index("    if ((gm_804D67D8 != NULL)", frame)
         preload = source.index("    if (lbMthp_8001F604()", model)
-        menu = source.index("            gm_80173EEC();", preload)
-        skip = source.index("\n        }", menu)
         entry.write_text('#include "notice.h"\nstatic HSD_Archive* opening_title;\n' +
                          source[:start] + "    opening_title = " + source[start:stop].lstrip() + """
     HSD_SObj* sprite = temp_r3_3->hsd_obj;
@@ -172,11 +170,9 @@ def bound_dispatch(root, direct):
         extern void test_opening(HSD_Archive*);
         test_opening(opening_title);
     }
-""" + source[preload:menu].replace("        gm_PreloadTitleDemo();", """        gm_PreloadTitleDemo();
+""" + source[preload:].replace("        gm_PreloadTitleDemo();", """        gm_PreloadTitleDemo();
         extern void test_demo_preload(void);
-        test_demo_preload();""") + """
-            OSPanic(__FILE__, __LINE__, "menu not linked");
-""" + source[skip:], encoding="utf-8")
+        test_demo_preload();"""), encoding="utf-8")
         text = text.replace("    gm_801A4D34(scene->on_frame, info);", """    gm_801A4D34(scene->on_frame, info);
     extern int card_route;
     extern void test_scene(GameMode*, GameModeState*, GameScene*) __attribute__((noreturn));
@@ -190,7 +186,7 @@ def bound_dispatch(root, direct):
     if (mode_kind != GM_BOOT) OSPanic(__FILE__, __LINE__, "unexpected cold boot mode");
     mode = findMode(mode_kind);""")
     if direct:
-        text = text.replace("mode_kind != GM_BOOT)", "mode_kind != GM_BOOT && mode_kind != GM_OPENING_MV && mode_kind != GM_TITLE)")
+        text = text.replace("mode_kind != GM_BOOT)", "mode_kind != GM_BOOT && mode_kind != GM_OPENING_MV && mode_kind != GM_TITLE && mode_kind != GM_MENU)")
     text = text.replace("            modes[i].on_init();", """            modes[i].on_init();
             extern unsigned test_init_count;
             ++test_init_count;""")
@@ -372,6 +368,18 @@ def direct_notice(root, main):
          '    OSPanic(__FILE__, __LINE__, "VS camera tick before match initialization");'),
         ("    s64 prio8_a;", "\n}",
          '    OSPanic(__FILE__, __LINE__, "VS camera draw before match initialization");')])
+    menu = root / "src/melee/mn/mnmain.c"
+    # These leaves leave the shared panel/cursor scene for separate screens.
+    leaves = re.findall(r"^ +((?:mn[A-Z]\w+|mn_80231714)\(.*\);)$",
+                        menu.read_text(encoding="utf-8"), re.M)
+    if len(leaves) != 18:
+        raise ValueError(f"unexpected menu leaves: {leaves}")
+    adapt(menu, [
+        *((call, f'OSPanic(__FILE__, __LINE__, "unlinked screen {call.split("(")[0]}");')
+          for call in leaves),
+        ("    HSD_FogSet(gobj->hsd_obj);", "    notice_fog(HSD_CObjGetCurrent(), gobj->hsd_obj);"),
+        ("        HSD_SetEraseColor(fog->color.r,", "        HSD_GObj_80390ED0(gobj, 7);",
+         "        notice_clear(fog->color);\n")])
     adapt(gm / "gmtitle.c", [
         ("    gm_PreloadTitleDemo();", """    gm_PreloadTitleDemo();
     extern void test_demo_preload(void);
@@ -902,9 +910,10 @@ int test_group(int bank, int entry, int first, int count, int bytes)
                     sources.extend(Path("src/sysdolphin/baselib") / f"{name}.c"
                                    for name in ("particle", "generator", "psappsrt"))
                     sources.append(Path("src/melee/lb/lbspdisplay.c"))
-                    sources.append(Path("src/melee/mn/mn_22EC.c"))
+                    sources.extend(Path("src/melee/mn") / f"{name}.c" for name in (
+                        "mn_22EC", "mnmain", "mngallery", "mnsnap"))
                     sources.extend(Path("src/melee/gm") / f"{name}.c" for name in (
-                        "gmmenu", "gmopening", "gmtitle", "gmtitlemode", "gm_181A"))
+                        "gmmenu", "gmmenumode", "gmopening", "gmtitle", "gmtitlemode", "gm_181A"))
                 sources.extend(Path("src/melee/gm") / f"{name}.c" for name in (
                     "gm_16F1", "gm_1736", "gm_1884", "gmscdata", "gmscene", "gm_1A36", "gmvsmelee", "gm_1ADD",
                     "gmscmemcard", "gmclassic", "gmadventure", "gmallstar", "gmcameramode",

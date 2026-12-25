@@ -46,6 +46,8 @@ extern unsigned title_draws, background_draws;
 extern int menu_active;
 enum { SharedMenu = 1, CharacterSelect = 2 };
 void css_drain_reads(void);
+void css_read_frame(void);
+extern unsigned css_cache_bytes;
 extern unsigned css_reads, css_read_us, css_read_bytes, css_drain_us;
 extern unsigned css_relay_reads, css_relay_bytes, css_menu_hits;
 extern unsigned menu_draws;

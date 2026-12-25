@@ -241,6 +241,16 @@ capture is required. Compare `state=empty`, `hover` and `selected` separately;
 `mixed` means P1 changed state during that window. `CSS COST` counts pipelined
 intervals and totals draw and backdrop wait times in microseconds. The scripted
 `menu-css --css-watch` probe uses the same live path with automated input.
+The HUD uses the last 30 draw-start intervals, including scene changes.
+It can show a dip after the slow frames have passed.
+
+On the first live menu presentation the worker starts reading the two US
+character-select archives through a separate handle to the same ISO. Only
+fully prefetched ranges are copied; other requests read from disc as usual.
+`CSS ENTRY` counts cache bytes, audio polling and texture uploads. Its PCM
+sample includes the partial menu window since the last sample. The next
+five frame rows and first CSS PCM window cover activity after entry. Entry
+rows stay buffered rather than forcing a write on the first CSS frame.
 
 Live character select queues fighter preload reads from the same ISO on a
 worker. DevCom still chooses the next file and delivers callbacks on the game
@@ -251,6 +261,8 @@ time spent draining outstanding reads before teardown and converting the
 menu archive. Worker time overlaps play; do not add it to `return_us`.
 The worker reads up to 128 KiB of contiguous fighter animation data at once.
 DevCom still delivers it through the original 16 KiB ARAM relay buffers.
+Normal play dispatches one worker completion per presentation, with a
+33.333 ms fallback for waits that stop presenting. Exit drains without pacing.
 `CSS IO` counts those worker reads and bytes, bytes restored from the
 unmodified `MnMaAll.usd` cache, and time from the last CSS presentation
 to menu archive conversion. Transition rows share the buffered log write.

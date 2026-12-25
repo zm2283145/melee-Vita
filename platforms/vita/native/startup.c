@@ -27,7 +27,6 @@
 #ifdef DIRECT_NOTICE
 #include "notice.h"
 #include <psp2/kernel/threadmgr.h>
-#include <psp2/kernel/error.h>
 #endif
 
 DBInterface* __DBInterface;
@@ -36,6 +35,7 @@ u8* vita_mem1;
 static OSTime epoch;
 static u32 first_vblank;
 static SceUID disc = -1;
+static const char* disc_path = "ux0:data/GALE01.iso";
 static const char card_dir[] = "ux0:data/MLNAT0001-card";
 static unsigned long reset_code;
 static u32 progressive;
@@ -182,8 +182,9 @@ void vita_card_dispatch(void);
 // DevCom owns a single active transfer. Its state-2 preload allocation
 // stays pinned across changes to the selection until the callback runs.
 static struct {
-    SceUID start, done;
-    BOOL active;
+    SceUID start;
+    BOOL active, done, draining;
+    uint64_t resume;
     void* dst;
     SceOff offset;
     s32 length, result, relay_length;
@@ -195,10 +196,38 @@ unsigned css_relay_reads, css_relay_bytes, css_menu_hits;
 static _Alignas(32) u8 relay_bytes[128 * 1024];
 static SceOff relay_next;
 static unsigned relay_pos, relay_end;
+static _Alignas(32) u8 select_bytes[OSRoundUp32B(3811401)], extra_bytes[OSRoundUp32B(1315321)];
+static struct {
+    const char* name;
+    u8* bytes;
+    u32 size, address, filled;
+} css_files[] = {
+    { "MnSlChr.usd", select_bytes, 3811401 },
+    { "MnExtAll.usd", extra_bytes, 1315321 },
+};
+unsigned css_cache_bytes;
 
 static int preload_worker(SceSize size, void* args)
 {
     BOOL first = TRUE;
+    // Keep the stream decoder and prefetcher on independent file cursors.
+    SceUID source = sceIoOpen(disc_path, SCE_O_RDONLY, 0);
+    if (source < 0 || sceIoLseek(source, 0, SCE_SEEK_END) != DiscSize)
+        OSPanic(__FILE__, __LINE__, "CSS worker ISO");
+    // Publish only complete prefixes. A fast menu exit can still read the
+    // uncached tail directly from the ISO without waiting for this worker.
+    for (unsigned i = 0; i < ARRAY_SIZE(css_files); ++i) {
+        if (!css_files[i].address) continue;
+        u32 end = OSRoundUp32B(css_files[i].size);
+        for (u32 pos = 0; pos < end; ) {
+            u32 n = end - pos;
+            if (n > 128 * 1024) n = 128 * 1024;
+            if (sceIoPread(source, css_files[i].bytes + pos, n, css_files[i].address + pos) != (int)n)
+                OSPanic(__FILE__, __LINE__, "CSS prefetch %s at %u", css_files[i].name, pos);
+            pos += n;
+            __atomic_store_n(&css_files[i].filled, pos, __ATOMIC_RELEASE);
+        }
+    }
     for (;;) {
         if (sceKernelWaitSema(preload.start, 1, NULL) < 0)
             OSPanic(__FILE__, __LINE__, "preload wait");
@@ -207,22 +236,36 @@ static int preload_worker(SceSize size, void* args)
             sceKernelDelayThread(4000000);
             first = FALSE;
         }
-        preload.result = sceIoPread(disc, preload.relay_length ? relay_bytes : preload.dst,
+        preload.result = sceIoPread(source, preload.relay_length ? relay_bytes : preload.dst,
                                     preload.length, preload.offset);
         preload.us = sceKernelGetProcessTimeWide() - before;
-        if (sceKernelSignalSema(preload.done, 1) < 0)
-            OSPanic(__FILE__, __LINE__, "preload completion");
+        __atomic_store_n(&preload.done, TRUE, __ATOMIC_RELEASE);
     }
+}
+
+void css_read_frame(void)
+{
+    preload.resume = 0;
+    if (preload.start || menu_active != SharedMenu) return;
+    preload.start = sceKernelCreateSema("DVD start", 0, 0, 1, NULL);
+    SceUID thread = sceKernelCreateThread("DVD preload", preload_worker, 0x10000101,
+                                          0x10000, 0, 0, NULL);
+    if (preload.start < 0 || thread < 0 || sceKernelStartThread(thread, 0, NULL) < 0)
+        OSPanic(__FILE__, __LINE__, "preload worker");
 }
 
 static BOOL read_ready(DVDFileInfo* file)
 {
     if (!preload.active) return TRUE;
-    int status = sceKernelPollSema(preload.done, 1);
-    if (status == (int)SCE_KERNEL_ERROR_SEMA_ZERO) return FALSE;
-    if (status < 0 || preload.result != preload.length)
-        OSPanic(__FILE__, __LINE__, "preload status %d read %d/%d at %u",
-                status, preload.result, preload.length, (unsigned)preload.offset);
+    if (!__atomic_load_n(&preload.done, __ATOMIC_ACQUIRE)) return FALSE;
+    // One worker completion per presentation. Synchronous game waits must
+    // still make progress even if they stop presenting frames.
+    if (!preload.draining && preload.resume && sceKernelGetProcessTimeWide() < preload.resume)
+        return FALSE;
+    if (preload.result != preload.length)
+        OSPanic(__FILE__, __LINE__, "preload read %d/%d at %u",
+                preload.result, preload.length, (unsigned)preload.offset);
+    preload.resume = sceKernelGetProcessTimeWide() + 33333;
     preload.active = FALSE;
     ++css_reads;
     css_read_us += preload.us;
@@ -348,10 +391,12 @@ void DVDInit(void)
 {
     if (disc >= 0) return;
     OSBootInfo* info = (OSBootInfo*) vita_mem1;
-    disc = sceIoOpen("ux0:data/GALE01.iso", SCE_O_RDONLY, 0);
+    disc = sceIoOpen(disc_path, SCE_O_RDONLY, 0);
     // sceIoOpen returns a Vita errno code, not libc's -1.
-    if ((u32)disc == 0x80010002u)
-        disc = sceIoOpen("ux0:data/melee/GALE01.iso", SCE_O_RDONLY, 0);
+    if ((u32)disc == 0x80010002u) {
+        disc_path = "ux0:data/melee/GALE01.iso";
+        disc = sceIoOpen(disc_path, SCE_O_RDONLY, 0);
+    }
     u32 header[3];
     if (disc < 0 || sceIoLseek(disc, 0, SCE_SEEK_END) != DiscSize ||
         sceIoPread(disc, &info->DVDDiskID, 32, 0) != 32 ||
@@ -384,6 +429,10 @@ void DVDInit(void)
             title_address = entry[1];
         } else if (entry[2] == 2155311 && !strcmp((char*)table + name, "MnMaAll.usd")) {
             menu_address = entry[1];
+        } else {
+            for (unsigned k = 0; k < ARRAY_SIZE(css_files); ++k)
+                if (entry[2] == css_files[k].size && !strcmp((char*)table + name, css_files[k].name))
+                    css_files[k].address = entry[1];
 #endif
         }
     }
@@ -415,7 +464,17 @@ long DVDReadPrio(DVDFileInfo* file, void* dst, long length, long offset, long pr
     bool cached = title && title_cached;
     bool menu = live_css && menu_address && file->startAddr == menu_address &&
                 (u32)offset + length <= sizeof(menu_bytes);
-    if (menu && (u32)offset + length <= menu_filled) {
+    const u8* prefetched = NULL;
+    if (live_css) {
+        for (unsigned i = 0; i < ARRAY_SIZE(css_files); ++i)
+            if (css_files[i].address == file->startAddr &&
+                (u32)offset + length <= __atomic_load_n(&css_files[i].filled, __ATOMIC_ACQUIRE))
+                prefetched = css_files[i].bytes + offset;
+    }
+    if (prefetched) {
+        memcpy(dst, prefetched, length);
+        css_cache_bytes += length;
+    } else if (menu && (u32)offset + length <= menu_filled) {
         memcpy(dst, menu_bytes + offset, length);
         css_menu_hits += length;
     } else if (cached) {
@@ -487,15 +546,7 @@ void vita_read_devcom(BOOL cache, size_t remaining, DVDFileInfo* file, void* dst
     }
     if (pending_read || !callback || !valid_read(file, dst, length, offset))
         OSPanic(__FILE__, __LINE__, "invalid preload request");
-    if (!preload.start) {
-        preload.start = sceKernelCreateSema("DVD start", 0, 0, 1, NULL);
-        preload.done = sceKernelCreateSema("DVD done", 0, 0, 1, NULL);
-        SceUID thread = sceKernelCreateThread("DVD preload", preload_worker, 0x10000100,
-                                              0x10000, 0, 0, NULL);
-        if (preload.start < 0 || preload.done < 0 || thread < 0 ||
-            sceKernelStartThread(thread, 0, NULL) < 0)
-            OSPanic(__FILE__, __LINE__, "preload worker");
-    }
+    if (!preload.start) OSPanic(__FILE__, __LINE__, "missing CSS worker");
     file->cb.transferredSize = 0;
     file->callback = callback;
     pending_read = file;
@@ -513,6 +564,7 @@ void vita_read_devcom(BOOL cache, size_t remaining, DVDFileInfo* file, void* dst
     if (preload.length < length || !valid_read(file, dst, preload.length, offset))
         OSPanic(__FILE__, __LINE__, "invalid preload span");
     preload.offset = address;
+    __atomic_store_n(&preload.done, FALSE, __ATOMIC_RELAXED);
     preload.active = TRUE;
     if (sceKernelSignalSema(preload.start, 1) < 0)
         OSPanic(__FILE__, __LINE__, "preload submission");
@@ -522,11 +574,13 @@ void css_drain_reads(void)
 {
     if (css_stress && (!preload.active || !preload.relay_length || css_relay_reads))
         OSPanic(__FILE__, __LINE__, "expected pending first CSS relay at exit");
+    preload.draining = TRUE;
     while (preload.active) {
         if (!enabled) OSPanic(__FILE__, __LINE__, "preload drain with interrupts disabled");
         OSRestoreInterrupts(TRUE);
         if (preload.active) sceKernelDelayThread(200);
     }
+    preload.draining = FALSE;
 }
 #endif
 

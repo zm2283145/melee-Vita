@@ -1321,6 +1321,7 @@ static void css_live_sample(uint64_t now)
     static unsigned last_state, last_dvd, last_card, last_upload;
     static unsigned follow, last_reads, last_worker, last_relay;
     unsigned current = menu_active == CharacterSelect ? css_preview_state() : 0;
+    if (live_css && menu_active) css_read_frame();
     char line[160];
     unsigned audio = costs.audio - last_menu_audio, output = costs.output - last_menu_output;
     unsigned dvd = menu_dvd_us - last_dvd, card = transfer_us - last_card, upload = menu_upload_us - last_upload;
@@ -1332,18 +1333,24 @@ static void css_live_sample(uint64_t now)
     last_upload = menu_upload_us;
     if (!menu_active || scene != menu_active) {
         follow = 0;
-        if (menu_active) {
-            struct MenuAudio discarded;
-            vita_menu_audio_sample(&discarded);
-        }
+        struct MenuAudio transition = {0};
+        if (menu_active) vita_menu_audio_sample(&transition);
         if (menu_active == CharacterSelect) {
             css_reads = css_read_us = css_read_bytes = css_drain_us = 0;
             css_relay_reads = css_relay_bytes = css_menu_hits = 0;
             last_reads = last_worker = last_relay = 0;
             mode = gm_GetCurrentGameMode();
             snprintf(line, sizeof(line), "CSS LIVE mode=%u entry_us=%u", mode, (unsigned)(now - previous));
-            if (live_css) css_report(line, "", now, now - previous, false);
-            else report(line);
+            if (live_css) {
+                char detail[256];
+                snprintf(detail, sizeof(detail),
+                         "CSS ENTRY cache_bytes=%u audio=%u upload=%u blocks=%u max_gap_us=%u starved=%u max_wait_us=%u",
+                         css_cache_bytes, audio, menu_upload_us, transition.blocks, transition.max_gap_us,
+                         transition.starved, transition.max_wait_us);
+                css_report(line, detail, now, now - previous, false);
+                css_cache_bytes = 0;
+                follow = 5;
+            } else report(line);
         } else if (scene == CharacterSelect) {
             snprintf(line, sizeof(line), "CSS LIVE mode=%u return_us=%u back_ticks=%u",
                      mode, (unsigned)(now - previous), test_css_back_ticks);
@@ -1359,7 +1366,7 @@ static void css_live_sample(uint64_t now)
                 follow = 1;
             } else report(line);
         }
-        if (scene && live_css && deferred.used) {
+        if (scene && live_css && menu_active != CharacterSelect && deferred.used) {
             submit_deferred();
             css_windows = 0;
         }

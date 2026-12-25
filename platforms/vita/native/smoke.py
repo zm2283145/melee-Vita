@@ -768,6 +768,13 @@ def launch(args, root, data, command, env, mode, route):
                                     raise ValueError("missing CSS background reads")
                                 io = [dict(re.findall(r"(\w+)=(\d+)", row)) for row in lines
                                       if row.startswith("CSS IO ")]
+                                entry = [dict(re.findall(r"(\w+)=(\d+)", row)) for row in lines
+                                         if row.startswith("CSS ENTRY ")]
+                                if (len(entry) != 1 or int(entry[0]["cache_bytes"]) != 5126752
+                                        or int(entry[0]["upload"]) > int(entries[0]["entry_us"])
+                                        or any(int(s["reads"]) > 1 and int(f["us"]) < 33333
+                                               for f, s in zip(frames, splits))):
+                                    raise ValueError("unexpected CSS prefetch or completion pacing")
                                 if (len(io) != 1 or int(io[0]["menu_cache_bytes"]) != 2155328
                                         or not 0 < int(io[0]["relay_reads"]) < int(worker[0]["reads"])
                                         or not 0 < int(io[0]["relay_bytes"]) < int(worker[0]["bytes"])):

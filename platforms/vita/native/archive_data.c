@@ -430,6 +430,7 @@ static void title_draw(HSD_Archive* a, struct TitleData* data, HSD_DObjDesc* d)
             if (v->attr_type != GX_DIRECT) require_range(a, v->vertex, v->stride);
         }
     }
+    title_mesh(a, p, data->joints > 31);
 }
 
 static void title_joints(HSD_Archive* a, struct TitleData* data, HSD_Joint* j,
@@ -452,6 +453,8 @@ static void title_joints(HSD_Archive* a, struct TitleData* data, HSD_Joint* j,
             require_range(a, m, sizeof(*m));
             if (m->renderanim) OSPanic(__FILE__, __LINE__, "title render animation");
             title_tracks(a, data, m->aobjdesc);
+            for (HSD_TObjDesc* tex = d->mobjdesc->texdesc; tex; tex = tex->next)
+                title_texture(tex->imagedesc, tex);
             for (HSD_TexAnim* t = m->texanim; t; t = t->next) {
                 require_range(a, t, sizeof(*t));
                 swap_words(&t->id, 1);
@@ -460,8 +463,13 @@ static void title_joints(HSD_Archive* a, struct TitleData* data, HSD_Joint* j,
                     OSPanic(__FILE__, __LINE__, "title image table");
                 title_tracks(a, data, t->aobjdesc);
                 if (t->n_imagetbl) require_range(a, t->imagetbl, t->n_imagetbl * sizeof(*t->imagetbl));
-                for (unsigned i = 0; i < t->n_imagetbl; ++i)
+                HSD_TObjDesc* tex = d->mobjdesc->texdesc;
+                while (tex && tex->id != t->id) tex = tex->next;
+                if (!tex) OSPanic(__FILE__, __LINE__, "title texture track");
+                for (unsigned i = 0; i < t->n_imagetbl; ++i) {
                     title_image(a, data, t->imagetbl[i]);
+                    title_texture(t->imagetbl[i], tex);
+                }
             }
             m = m->next;
         }

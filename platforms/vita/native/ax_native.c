@@ -99,10 +99,13 @@ static s16 bank_sample(AXPB* pb, const u8* data, u32* pos, u32* end, u32 loop)
             if (pb->addr.loopFlag && stream_address(loop)) *end = stream_end(loop);
         }
 #endif
-        *pos = loop;
         if (!pb->addr.loopFlag) {
+            // Until the synth retires this voice it still polls the packet
+            // index. A non-looping voice has no valid next packet.
+            *pos = *end;
             pb->state = 0;
         } else {
+            *pos = loop;
             decoder->pred_scale = pb->adpcmLoop.loop_pred_scale;
             decoder->yn1 = pb->adpcmLoop.loop_yn1;
             decoder->yn2 = pb->adpcmLoop.loop_yn2;

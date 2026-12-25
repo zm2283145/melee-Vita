@@ -75,16 +75,26 @@ movie sprite setup, and the opening music request. The bounded guest advances
 the original rate table once per game tick and decodes sequential `MvOpen.mth`
 packets with VitaSDK TurboJPEG. HSD schedules the movie and `TitleMark` draws.
 At tick 950 the guest checks the 31 joints and 29 draw descriptors created
-by `gmTitle_801A12C4` and stops before their first draw. This is an early
-overlay, not the final title transition. The corrupt route stops at the
-warning decision. Skip, animated title rendering, world lighting and fog
-shading, and demos are not linked on this route.
+by `gmTitle_801A12C4`. This early overlay is removed at tick 974. The test
+checks both rate changes (packets 1250 and 1644), then the original slide
+starts at tick 5130. The game hides the video when the animated background
+starts. The guest stops at the movie completion flag (tick 5678, all 3036
+packets), before demo preload. The corrupt route stops at the warning.
+Skip, demo matches and general world lighting/fog shading are not linked.
+
+`title.c` decodes the pinned rigid meshes and texture frames at archive load.
+Native GXM uses the animated HSD transforms, texture selection, color and
+opacity, with destination alpha for independent letter masks. The curved
+bands and backplate fill 960x544 without stretching the logo or text. This
+is a scene-specific material path, not a general renderer or a pixel match.
 
 `ROUTE` includes the transition (`first_movie_interval_us`). `MOVIE` measures
 presentation intervals separately. `AUDIO` counts successful 10 ms stereo
 outputs during the movie, not host speaker playback. `STREAM` counts individual
 channel transitions. For untimed captures use `--movie-image video` or
-`--movie-image mark`. The foreground fits all active Rev 2 rows
+`--movie-image mark`, `model`, `slide` or `title`. The last capture checks
+the band corners and credits. `MODEL`, `SLIDE` and `BACKGROUND` report
+presentation intervals separately in uncaptured runs. The foreground fits all active Rev 2 rows
 19–462 at uniform scale, with dimmed video behind the sides. The FPS panel
 is drawn last with depth comparison disabled.
 

@@ -487,7 +487,7 @@ def launch(args, root, data, command, env, mode, route):
     if args.boot_dispatch:
         image_id = {"yes": 7, "no": 19, "error": 8}[route] if args.card_images else 0
         if args.movie_image and route != "seed":
-            image_id = 20 if args.movie_image == "video" else 21
+            image_id = 20 + MOVIE_IMAGES.index(args.movie_image)
         (data / "MLNAT0001.route").write_bytes(bytes([CARD_ROUTES.index(route), image_id, args.cpu3]))
     target = ("Battlefield" if args.iso else "pixels", "textured", "reflections",
               "background", "animated", "giga-bowser", "giga-idle", "giga-walk", "match")[mode]
@@ -510,7 +510,7 @@ def launch(args, root, data, command, env, mode, route):
                         print(*lines, sep="\n")
                         files = list((data / "MLNAT0001-card").iterdir())
                         expected = ("NATIVE PASS card image" if args.card_images else
-                                    "NATIVE PASS GM_OPENING_MV GS_MOVIE_OPENING MvOpen tick 950")
+                                    "NATIVE PASS GM_OPENING_MV GS_MOVIE_OPENING MvOpen title")
                         if route == "corrupt":
                             expected = "NATIVE PASS corrupt warning"
                         if args.movie_image and image_id:
@@ -535,6 +535,20 @@ def launch(args, root, data, command, env, mode, route):
                             if any(not any(pixels[i:i + 3]) for i in
                                    (0, 959 * 4, 543 * 960 * 4, len(pixels) - 4)):
                                 reason = "empty opening backdrop corner"
+                                break
+                        if args.movie_image == "title":
+                            pixels = image.read_bytes()
+                            if any(max(pixels[i:i + 3]) > 64 for i in
+                                   (0, 959 * 4, 543 * 960 * 4, len(pixels) - 4)):
+                                reason = "title bands do not cover the display corners"
+                                break
+                            if sum(min(pixels[i:i+3]) > 200 for y in range(430, 481)
+                                   for i in range((y*960+180)*4, (y*960+780)*4, 4)) < 1500:
+                                reason = "missing bright title credits"
+                                break
+                            if sum(pixels[i+1] > 200 for y in range(262, 312)
+                                   for i in range((y*960+365)*4, (y*960+595)*4, 4)) < 2000:
+                                reason = "dim title wordmark"
                                 break
                         if not args.movie_image:
                             save_scanout(args.vpk.with_name(f"card-{args.card_route}.png"), image.read_bytes())
@@ -628,6 +642,7 @@ def launch(args, root, data, command, env, mode, route):
 
 
 CARD_ROUTES = ("capture", "yes", "no", "live", "error", "seed", "load", "corrupt")
+MOVIE_IMAGES = ("video", "mark", "model", "slide", "title")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
@@ -656,7 +671,7 @@ if __name__ == "__main__":
     parser.add_argument("--card-route", choices=(*CARD_ROUTES[:5], "restart", "opening"),
                         help="direct dispatch defaults to opening with a reusable isolated test save")
     parser.add_argument("--card-images", action="store_true", help="separate untimed Yes/No/error capture run")
-    parser.add_argument("--movie-image", choices=("video", "mark"), help="untimed opening capture")
+    parser.add_argument("--movie-image", choices=MOVIE_IMAGES, help="untimed opening capture")
     parser.add_argument("--cpu3", action="store_true", help="request CPU3 for the native PCM worker if available")
     args = parser.parse_args()
     args.boot_dependencies |= args.boot_dispatch
@@ -683,7 +698,7 @@ if __name__ == "__main__":
     if args.replay and not (args.giga_walk and args.interactive):
         parser.error("--replay requires --giga-walk, --jab or --match with --interactive")
     if args.timeout is None:
-        args.timeout = 90 if args.boot_dispatch else args.interactive + 20 if args.interactive else (
+        args.timeout = 150 if args.boot_dispatch else args.interactive + 20 if args.interactive else (
             180 if args.animated or args.giga_idle or args.giga_walk else 20)
     if (args.textured or args.reflections or args.background or args.animated
             or args.giga_bowser or args.giga_idle or args.giga_walk) and not args.iso:

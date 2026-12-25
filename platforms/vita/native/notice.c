@@ -130,13 +130,7 @@ void notice_material(HSD_MObj* m)
 {
     HSD_TObj* t = m->tobj;
     if (!t) return;
-    if (movie_packets) {
-        for (; t; t = t->next) {
-            CHECK(t->imagedesc && t->imagedesc->image_ptr);
-            HSD_TOBJ_METHOD(t)->make_mtx(t);
-        }
-        return;
-    }
+    if (movie_packets) return; // Title textures are prepared with the archive, including keyframes.
     CHECK(!t->next && tobj_colormap(t) == TEX_COLORMAP_MODULATE);
     CHECK(tobj_alphamap(t) == TEX_ALPHAMAP_MODULATE || !tobj_alphamap(t));
     HSD_ImageDesc* im = t->imagedesc;
@@ -217,6 +211,10 @@ static unsigned ink(GXColor c) { return RGBA8(c.r,c.g,c.b,c.a); }
 
 void notice_draw_object(HSD_DObj* d, Mtx view, Mtx model)
 {
+    if (movie_packets) {
+        title_draw_object(d, model, scale_x, scale_y);
+        return;
+    }
     HSD_PObj* p = d->pobj;
     HSD_MObj* m = d->mobj;
     HSD_TObj* t = m->tobj;
@@ -347,7 +345,7 @@ void notice_begin(void)
 
 void notice_clear(GXColor color)
 {
-    vita2d_draw_rectangle(118, 0, 724, 544, RGBA8(color.r, color.g, color.b, 255));
+    vita2d_draw_rectangle(0, 0, 960, 544, RGBA8(color.r, color.g, color.b, 255));
 }
 
 static vita2d_texture* movie_frame;

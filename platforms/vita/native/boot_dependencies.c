@@ -25,6 +25,7 @@
 #include <sysdolphin/baselib/synth.h>
 #ifdef DIRECT_NOTICE
 #include "notice.h"
+#include <melee/gm/gmopening.h>
 #endif
 #include <sysdolphin/baselib/hsd_393C.h>
 #include <sysdolphin/baselib/id.h>
@@ -460,7 +461,8 @@ unsigned card_buttons;
 static int decision = -1, choice = -1;
 static unsigned since, visited, confirmations;
 static uint64_t route_first, route_last, route_max;
-static uint64_t movie_interval, movie_first, movie_max;
+static uint64_t movie_interval, movie_first, movie_last, movie_max;
+static struct { unsigned count; uint64_t us, max; } phases[3];
 static unsigned route_slow, route_peak;
 static uint64_t recent[30], slow_window;
 static unsigned window_end;
@@ -506,7 +508,11 @@ static void capture_choice(unsigned age)
 {
     if (route_capture >= 20) {
         static unsigned reads;
-        if (route_capture == 20 ? movie_packets < 130 : !mark_draws) return;
+        if ((route_capture == 20 && movie_packets < 130) ||
+            (route_capture == 21 && !mark_draws) ||
+            (route_capture == 22 && !title_draws) ||
+            (route_capture == 23 && gm_804D67EC < 5350) ||
+            (route_capture == 24 && (!background_draws || gm_804D67EC < 5570))) return;
         age = 32 + reads++;
     } else if (decision != route_capture || choice) return;
     if (age < 32 || age > 38) return;
@@ -522,6 +528,10 @@ static void capture_choice(unsigned age)
     if (!out || fwrite(fb.base, 960 * 544 * 4, 1, out) != 1 || fclose(out))
         fail("choice capture");
     AIReset();
+    if (route_capture >= 20) {
+        snprintf(path, sizeof(path), "CAPTURE tick=%u packets=%u", gm_804D67EC, movie_packets);
+        report(path);
+    }
     report(route_capture >= 20 ? "NATIVE PASS movie image" : "NATIVE PASS card image");
     sceKernelExitProcess(0);
 }
@@ -562,14 +572,20 @@ static void title_pose(HSD_JObj* j, unsigned* joints, unsigned* draws, unsigned*
     }
 }
 
-__attribute__((noreturn)) void test_opening(HSD_Archive* archive, HSD_JObj* root)
+static unsigned joints, draws, visible;
+
+void test_title_pose(HSD_JObj* root)
 {
-    unsigned joints = 0, draws = 0, visible = 0;
     title_pose(root, &joints, &draws, &visible);
     if (joints != 31 || draws != 29 || !visible || root->translate.y != -3)
         fail("opening title pose");
+}
+
+__attribute__((noreturn)) void test_opening(HSD_Archive* archive)
+{
     if (HSD_SynthSFXGetPendingLoadCount() || movie_draws < 2 || !mark_draws ||
-        movie_packets != 476 || !movie_interval)
+        movie_packets != 3036 || gm_804D67EC != 5678 || !movie_interval ||
+        !visible || !title_draws || !background_draws)
         fail("opening sound bank or movie draw");
     notice_movie_close();
     if (!archive || !HSD_ArchiveGetPublicAddress(archive, "TtlMoji_Top_joint") ||
@@ -591,12 +607,20 @@ __attribute__((noreturn)) void test_opening(HSD_Archive* archive, HSD_JObj* root
     AIReset();
     for (unsigned i = 0; i < event_count; ++i) report(route_events[i]);
     report(line);
-    snprintf(line, sizeof(line), "TITLE joints=%u draws=%u visible=%08x", joints, draws, visible);
+    snprintf(line, sizeof(line), "TITLE joints=%u descriptors=%u visible=%08x draws=%u background=%u tick=%u",
+             joints, draws, visible, title_draws, background_draws, gm_804D67EC);
     report(line);
     snprintf(line, sizeof(line), "MOVIE packets=%u mark_draws=%u intervals=%u us=%llu max_us=%llu",
-             movie_packets, mark_draws, movie_draws - 1, (unsigned long long)(route_last - movie_first),
+             movie_packets, mark_draws, movie_draws - 1, (unsigned long long)(movie_last - movie_first),
              (unsigned long long)movie_max);
     report(line);
+    const char* names[] = {"MODEL", "SLIDE", "BACKGROUND"};
+    for (unsigned i = 0; i < 3; ++i) {
+        snprintf(line, sizeof(line), "%s intervals=%u us=%llu max_us=%llu", names[i],
+                 phases[i].count, (unsigned long long)phases[i].us, (unsigned long long)phases[i].max);
+        report(line);
+        if (!phases[i].count) fail("missing opening phase");
+    }
     snprintf(line, sizeof(line), "AUDIO blocks=%u nonzero=%u silence_max=%u gap_us=%u span_us=%llu tail_us=%llu",
              movie_audio.blocks, movie_audio.nonzero, movie_audio.longest_silence, movie_audio.max_gap_us,
              (unsigned long long)(movie_audio.last - movie_audio.first),
@@ -605,8 +629,9 @@ __attribute__((noreturn)) void test_opening(HSD_Archive* archive, HSD_JObj* root
     extern unsigned stream_wraps, stream_stops;
     snprintf(line, sizeof(line), "STREAM wraps=%u stops=%u", stream_wraps, stream_stops);
     report(line);
-    if (stream_stops || stream_wraps < 16 || movie_audio.nonzero < 1500 ||
-        movie_audio.longest_silence > 10 || movie_audio.last - movie_audio.first < 15000000)
+    // Rev 2 opening.hps has 53 stereo packets, ending at 93.99 s.
+    if (stream_stops != 2 || stream_wraps != 106 || movie_audio.nonzero < 9200 ||
+        movie_audio.longest_silence > 10 || movie_audio.last_nonzero - movie_audio.first < 93000000)
         fail("opening audio discontinuity");
     if (window_end) {
         snprintf(line, sizeof(line), "WINDOW intervals=30 us=%llu end_frame=%u",
@@ -632,7 +657,7 @@ __attribute__((noreturn)) void test_opening(HSD_Archive* archive, HSD_JObj* root
     snprintf(line, sizeof(line), "PCM cpu3_requested=%d setter=%08x read=%08x mask=%08x",
              vita_cpu3, vita_pcm_set, vita_pcm_read, vita_pcm_mask);
     report(line);
-    report("NATIVE PASS GM_OPENING_MV GS_MOVIE_OPENING MvOpen tick 950");
+    report("NATIVE PASS GM_OPENING_MV GS_MOVIE_OPENING MvOpen title");
     sceKernelExitProcess(0);
     __builtin_unreachable();
 }
@@ -649,10 +674,21 @@ void test_presented(uint64_t now)
         } else {
             if (now <= route_last) fail("route presentation clock");
             uint64_t delta = now - route_last;
-            if (movie_draws == 1) {
-                movie_interval = delta;
-                movie_first = now;
-            } else if (movie_draws > 1 && delta > movie_max) movie_max = delta;
+            static unsigned last_draws;
+            if (movie_draws != last_draws) {
+                if (!last_draws) {
+                    movie_interval = delta;
+                    movie_first = now;
+                } else if (delta > movie_max) movie_max = delta;
+                movie_last = now;
+                last_draws = movie_draws;
+            }
+            if (movie_draws && ((gm_804D67EC >= 950 && gm_804D67EC < 974) || gm_804D67EC >= 5130)) {
+                unsigned phase = background_draws ? 2 : gm_804D67EC >= 5130 ? 1 : 0;
+                ++phases[phase].count;
+                phases[phase].us += delta;
+                if (delta > phases[phase].max) phases[phase].max = delta;
+            }
             if (delta > route_max) {
                 route_max = delta;
                 route_peak = presents;
@@ -836,7 +872,7 @@ int main(int argc, char** argv)
         route_capture = fgetc(route);
         vita_cpu3 = fgetc(route) == 1;
         if (route_capture != 0 && route_capture != 7 && route_capture != 8 &&
-            route_capture != 19 && route_capture != 20 && route_capture != 21)
+            route_capture != 19 && (route_capture < 20 || route_capture > 24))
             fail("card image route");
         if (card_route < 0 || card_route > 7 || fclose(route)) fail("card route");
     }

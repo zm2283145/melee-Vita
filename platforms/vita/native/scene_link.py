@@ -94,20 +94,25 @@ def bound_dispatch(root, direct):
         start = source.index("    gmTitle_801A1AC0();", source.index("void gm_Scene_Opening_OnEnter("))
         stop = source.index("\n}", start)
         frame = source.index("    if (lbLang_IsSettingUS()", stop)
-        mark = source.index("    if (gm_804D67D4 == NULL", frame)
-        model = source.index("    if ((gm_804D67D8 != NULL)", mark)
+        model = source.index("    if ((gm_804D67D8 != NULL)", frame)
+        preload = source.index("    if (lbMthp_8001F604()", model)
         entry.write_text('#include "notice.h"\nstatic HSD_Archive* opening_title;\n' +
                          source[:start] + "    opening_title = " + source[start:stop].lstrip() + """
     HSD_SObj* sprite = temp_r3_3->hsd_obj;
     if (!sprite || sprite->gobj != temp_r3_3 || sprite->x34 != 640 ||
         sprite->x36 != 480 || sprite->x40 != 0x10)
         OSPanic(__FILE__, __LINE__, "opening sprite");
-""" + source[stop:frame] + source[mark:model] + """
+""" + source[stop:model] + """
     if (gm_804D67EC == 0x3B6) {
         if (!gm_804D67D8 || !gm_804D67D8->hsd_obj || gm_804D67D4)
             OSPanic(__FILE__, __LINE__, "opening model pose");
-        extern void test_opening(HSD_Archive*, HSD_JObj*) __attribute__((noreturn));
-        test_opening(opening_title, gm_804D67D8->hsd_obj);
+        extern void test_title_pose(HSD_JObj*);
+        test_title_pose(gm_804D67D8->hsd_obj);
+    }
+""" + source[model:preload] + """
+    if (lbMthp_8001F604() && gm_804D67D0) {
+        extern void test_opening(HSD_Archive*) __attribute__((noreturn));
+        test_opening(opening_title);
     }
     if (gmMainLib_8046B0F0.xC ||
         (gm_GetButtonsTriggered(PAD_MAX_CONTROLLERS) & (HSD_PAD_START | HSD_PAD_A)))
@@ -284,7 +289,10 @@ def direct_notice(root, main):
          "}\n\nvoid HSD_SObjLib_803A55DC")])
     adapt(root / "src/melee/lb/lbmthp.c", [
         ("        fn_8001F06C(lbMthp_GetDecoder(streamPlayer));",
-         """        notice_movie_next(frame);
+         """        if ((frame == 1250 && streamPlayer->unk_80 != 2500) ||
+            (frame == 1644 && streamPlayer->unk_80 != 2894))
+            OSPanic(__FILE__, __LINE__, "opening cadence boundary");
+        notice_movie_next(frame);
         streamPlayer->unk_78 = frame;"""),
         ("    intr = OSDisableInterrupts();\n    MoviePlayer.unk_90",
          """    static bool started;
@@ -771,6 +779,7 @@ int test_group(int bank, int entry, int first, int count, int bytes)
                 sources.append(Path("src/melee/gr/stage.c"))
                 if direct:
                     sources.append(Path("src/melee/lb/lbspdisplay.c"))
+                    sources.append(Path("src/melee/mn/mn_22EC.c"))
                     sources.extend(Path("src/melee/gm") / f"{name}.c" for name in (
                         "gmmenu", "gmopening", "gmtitle"))
                 sources.extend(Path("src/melee/gm") / f"{name}.c" for name in (
@@ -810,7 +819,10 @@ int main(int argc, char** argv)
 
         if direct:
             sources = [p for p in sources if p.name not in ("gx_startup.c", "gx_draw.c", "display_copy.c")]
-            sources.append(Path("notice.c"))
+            for name in ("texture_decoder.c", "texture_decoder.h"):
+                shutil.copyfile(native.parent / name, root / name)
+            shutil.copyfile(native / "title.c", root / "title.c")
+            sources.extend(map(Path, ("notice.c", "title.c", "texture_decoder.c")))
         if test and not reference:
             sources = [p for p in sources if p.name not in ("AXOut.c", "AXCL.c")]
 

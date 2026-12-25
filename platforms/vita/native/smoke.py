@@ -580,7 +580,7 @@ def launch(args, root, data, command, env, mode, route):
             image_id = 37 if args.css_image == "portraits" else 36
         request = bytes([CARD_ROUTES.index(route), image_id, args.cpu3])
         if route == "menu-css":
-            request += bytes([CSS_MODES.index(args.css_mode), args.css_watch])
+            request += bytes([CSS_MODES.index(args.css_mode), 2 if args.css_stress else args.css_watch])
         elif route == "live":
             request += bytes([args.title_probe | (args.live_start << 1) | (args.live_menu << 2)])
         (data / "MLNAT0001.route").write_bytes(request)
@@ -762,7 +762,19 @@ def launch(args, root, data, command, env, mode, route):
                                                (w["scene"] == "css" and int(c["backdrop_wait_us"]))
                                                for c, w in zip(costs, windows))):
                                     raise ValueError("incomplete live CSS pipeline or preview states")
-                                for phase in ("empty", "enter", "hover", "selected", "leave", "cleared"):
+                                worker = [dict(re.findall(r"(\w+)=(\d+)", row)) for row in lines
+                                          if row.startswith("CSS RETURN ")]
+                                if len(worker) != 1 or not all(int(worker[0][k]) for k in ("reads", "bytes", "worker_us")):
+                                    raise ValueError("missing CSS background reads")
+                                phases = ("empty", "enter", "hover", "selected", "leave", "cleared")
+                                if args.css_stress:
+                                    changes = [f["to"] for f in frames if f["from"] != f["to"]]
+                                    if (changes != ["hover", "selected", "hover", "selected", "hover"]
+                                            or int(worker[0]["worker_us"]) < 4000000
+                                            or not 0 < int(worker[0]["drain_us"]) <= int(returns[0]["return_us"])):
+                                        raise ValueError("missing pending CSS reselect and exit")
+                                    phases = phases[:3]
+                                for phase in phases:
                                     sample = re.search(rf"^CSS {phase} intervals=(\d+) us=(\d+) worst_us=(\d+) "
                                                        r".* icon=(\d+) held=(\d+) hidden=(\d+)$", "\n".join(lines), re.M)
                                     if not sample or not all(map(int, sample.groups()[:3])):
@@ -970,6 +982,7 @@ if __name__ == "__main__":
                         help="capture cursor movement or the VS portrait sequence")
     parser.add_argument("--css-mode", choices=CSS_MODES, default="vs")
     parser.add_argument("--css-watch", action="store_true", help="time 30 seconds of VS portrait changes")
+    parser.add_argument("--css-stress", action="store_true", help="clear, reselect and exit during a delayed ISO read")
     parser.add_argument("--cpu3", action="store_true", help="request CPU3 for the native PCM worker if available")
     parser.add_argument("--title-probe", action="store_true", help="time offscreen held-title layer subsets")
     parser.add_argument("--live-start", action="store_true", help="test Start after 60 movie draws on live-load")
@@ -990,6 +1003,8 @@ if __name__ == "__main__":
         parser.error("CSS options require --card-route menu-css")
     if args.css_image == "portraits" and args.css_mode != "vs":
         parser.error("portrait captures require VS Melee")
+    if args.css_stress:
+        args.css_watch = True
     if args.css_watch and (args.card_route != "menu-css" or args.css_mode != "vs" or args.css_image):
         parser.error("--css-watch requires capture-free VS character select")
     if args.cpu3 and (args.card_route == "capture" or args.card_images or args.movie_image or args.menu_image or args.css_image):

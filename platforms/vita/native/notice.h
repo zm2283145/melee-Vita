@@ -8,6 +8,7 @@
 void notice_init(void);
 extern int card_route;
 extern bool live_css;
+extern bool css_stress;
 void live_title(void);
 void live_menu_exit(void);
 void card_log(const char* operation, int raw, int result);
@@ -44,6 +45,8 @@ void title_draw_object(HSD_DObj* object, Mtx model, float sx, float sy);
 extern unsigned title_draws, background_draws;
 extern int menu_active;
 enum { SharedMenu = 1, CharacterSelect = 2 };
+void css_drain_reads(void);
+extern unsigned css_reads, css_read_us, css_read_bytes, css_drain_us;
 extern unsigned menu_draws;
 extern unsigned menu_archive_us, menu_upload_us;
 extern uint64_t menu_archive_start, menu_first_draw, menu_title_end;

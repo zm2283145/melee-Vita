@@ -752,8 +752,15 @@ void notice_present(void)
     }
 }
 
+unsigned css_drain_us;
+
 void notice_finish(void)
 {
+    if (live_css && menu_active == CharacterSelect) {
+        uint64_t start = sceKernelGetProcessTimeWide();
+        css_drain_reads();
+        css_drain_us = sceKernelGetProcessTimeWide() - start;
+    }
     uint64_t before = sceKernelGetProcessTimeWide();
     retire_frame();
     uint64_t drained = sceKernelGetProcessTimeWide();

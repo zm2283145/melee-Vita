@@ -242,6 +242,20 @@ capture is required. Compare `state=empty`, `hover` and `selected` separately;
 intervals and totals draw and backdrop wait times in microseconds. The scripted
 `menu-css --css-watch` probe uses the same live path with automated input.
 
+Live character select queues fighter preload reads from the same ISO on a
+worker. DevCom still chooses the next file and delivers callbacks on the game
+thread. Clearing a selection keeps the active destination allocated until
+completion. `CSS SPLIT dvd` counts only synchronous reads. `CSS RETURN`
+reports background reads, bytes and worker time across the visit, plus the
+time spent draining outstanding reads before teardown and converting the
+menu archive. Worker time overlaps play; do not add it to `return_us`.
+
+For a pending-read test, use `--card-route menu-css --css-stress` instead of
+`--css-watch`. It delays the first preload by four seconds, selects, clears,
+moves, selects again and holds Circle to exit. The probe fails if the first
+read is not still pending at teardown. The deliberate exit wait is not a
+normal return benchmark. The interactive route never injects this delay.
+
 `CSS FRAME` records each P1 state change and intervals over 40 ms. Its
 `CSS SPLIT` times before-update, update, draw, finish and swap in microseconds.
 Sound requests, preload processing, DVD reads, card transfers, texture uploads

@@ -24,6 +24,11 @@
 #include <db.inc>
 #include "display_copy.h"
 #include "audio_startup.h"
+#ifdef DIRECT_NOTICE
+#include "notice.h"
+#include <psp2/kernel/threadmgr.h>
+#include <psp2/kernel/error.h>
+#endif
 
 DBInterface* __DBInterface;
 enum { MemSize = 24 * 1024 * 1024, DiscSize = 1459978240 };
@@ -173,10 +178,59 @@ static DVDFileInfo* pending_read;
 static s32 read_result;
 void vita_card_dispatch(void);
 
+#ifdef DIRECT_NOTICE
+// DevCom owns a single active transfer. Its state-2 preload allocation
+// stays pinned across changes to the selection until the callback runs.
+static struct {
+    SceUID start, done;
+    BOOL active;
+    void* dst;
+    SceOff offset;
+    s32 length, result;
+    unsigned us;
+} preload;
+unsigned css_reads, css_read_us, css_read_bytes;
+
+static int preload_worker(SceSize size, void* args)
+{
+    BOOL first = TRUE;
+    for (;;) {
+        if (sceKernelWaitSema(preload.start, 1, NULL) < 0)
+            OSPanic(__FILE__, __LINE__, "preload wait");
+        uint64_t before = sceKernelGetProcessTimeWide();
+        if (first && css_stress) sceKernelDelayThread(4000000);
+        first = FALSE;
+        preload.result = sceIoPread(disc, preload.dst, preload.length, preload.offset);
+        preload.us = sceKernelGetProcessTimeWide() - before;
+        if (sceKernelSignalSema(preload.done, 1) < 0)
+            OSPanic(__FILE__, __LINE__, "preload completion");
+    }
+}
+
+static BOOL read_ready(DVDFileInfo* file)
+{
+    if (!preload.active) return TRUE;
+    int status = sceKernelPollSema(preload.done, 1);
+    if (status == (int)SCE_KERNEL_ERROR_SEMA_ZERO) return FALSE;
+    if (status < 0 || preload.result != preload.length)
+        OSPanic(__FILE__, __LINE__, "preload status %d read %d/%d at %u",
+                status, preload.result, preload.length, (unsigned)preload.offset);
+    preload.active = FALSE;
+    ++css_reads;
+    css_read_us += preload.us;
+    css_read_bytes += preload.length;
+    file->cb.transferredSize = read_result = preload.result;
+    return TRUE;
+}
+#endif
+
 static void dispatch_reads(void)
 {
     while (pending_read) {
         DVDFileInfo* file = pending_read;
+#ifdef DIRECT_NOTICE
+        if (!read_ready(file)) return;
+#endif
         pending_read = NULL;
         enabled = FALSE;
         file->callback(read_result, file);
@@ -323,11 +377,16 @@ void DVDInit(void)
 
 DVDDiskID* DVDGetCurrentDiskID(void) { return &((OSBootInfo*) vita_mem1)->DVDDiskID; }
 
+static BOOL valid_read(DVDFileInfo* file, void* dst, long length, long offset)
+{
+    return file && dst && offset >= 0 && length >= 0 && (u32)offset <= file->length &&
+           (u32)length <= OSRoundUp32B(file->length) - offset && disc >= 0;
+}
+
 long DVDReadPrio(DVDFileInfo* file, void* dst, long length, long offset, long priority)
 {
     (void) priority;
-    if (!file || !dst || offset < 0 || length < 0 || (u32) offset > file->length ||
-        (u32) length > OSRoundUp32B(file->length) - offset || disc < 0) return -1;
+    if (!valid_read(file, dst, length, offset)) return -1;
 #ifdef DIRECT_NOTICE
     uint64_t before = title_return.start || menu_active ? sceKernelGetProcessTimeWide() : 0;
     bool title = card_route == 3 && title_address && file->startAddr == title_address &&
@@ -386,6 +445,49 @@ BOOL DVDReadAsyncPrio(DVDFileInfo* file, void* dst, s32 length, s32 offset,
     pending_read = file;
     return TRUE;
 }
+
+#ifdef DIRECT_NOTICE
+void vita_read_memory(BOOL cache, DVDFileInfo* file, void* dst, s32 length, s32 offset,
+                      DVDCallback callback, s32 priority)
+{
+    if (!cache || !live_css || menu_active != CharacterSelect) {
+        if (!DVDReadAsyncPrio(file, dst, length, offset, callback, priority))
+            OSPanic(__FILE__, __LINE__, "DevCom memory read");
+        return;
+    }
+    if (pending_read || !callback || !valid_read(file, dst, length, offset))
+        OSPanic(__FILE__, __LINE__, "invalid preload request");
+    if (!preload.start) {
+        preload.start = sceKernelCreateSema("DVD start", 0, 0, 1, NULL);
+        preload.done = sceKernelCreateSema("DVD done", 0, 0, 1, NULL);
+        SceUID thread = sceKernelCreateThread("DVD preload", preload_worker, 0x10000100,
+                                              0x10000, 0, 0, NULL);
+        if (preload.start < 0 || preload.done < 0 || thread < 0 ||
+            sceKernelStartThread(thread, 0, NULL) < 0)
+            OSPanic(__FILE__, __LINE__, "preload worker");
+    }
+    preload.dst = dst;
+    preload.length = length;
+    preload.offset = (SceOff)file->startAddr + offset;
+    preload.active = TRUE;
+    file->cb.transferredSize = 0;
+    file->callback = callback;
+    pending_read = file;
+    if (sceKernelSignalSema(preload.start, 1) < 0)
+        OSPanic(__FILE__, __LINE__, "preload submission");
+}
+
+void css_drain_reads(void)
+{
+    if (css_stress && (!preload.active || css_reads))
+        OSPanic(__FILE__, __LINE__, "expected pending first CSS read at exit");
+    while (preload.active) {
+        if (!enabled) OSPanic(__FILE__, __LINE__, "preload drain with interrupts disabled");
+        OSRestoreInterrupts(TRUE);
+        if (preload.active) sceKernelDelayThread(200);
+    }
+}
+#endif
 
 // ARQ and AX share CPU memory on Vita, not a separate DMA cache domain.
 void DCStoreRange(void* addr, u32 length)

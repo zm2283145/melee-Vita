@@ -571,6 +571,7 @@ static uint64_t first, last, longest;
 #ifdef DIRECT_NOTICE
 int card_route = 3;
 bool live_css;
+bool css_stress;
 static int route_capture;
 unsigned card_buttons;
 static struct GameCache demo_cache;
@@ -1242,7 +1243,14 @@ static void css_portraits(unsigned frame, uint64_t now)
             if (x < -23.5f) test_css_right = 1;
             else if (y < 11) test_css_vertical = 1;
         }
-        if (phase == 3 && now - begin < 250000) card_buttons = SCE_CTRL_CROSS;
+        if (phase == 3 && css_stress) {
+            unsigned elapsed = (now - begin) / 1000;
+            if (elapsed < 150) card_buttons = SCE_CTRL_CROSS;
+            else if (elapsed >= 300 && elapsed < 450) card_buttons = SCE_CTRL_CIRCLE;
+            else if (elapsed >= 500 && elapsed < 800 && x < -15) test_css_right = 1;
+            else if (elapsed >= 850 && elapsed < 1000) card_buttons = SCE_CTRL_CROSS;
+            else if (elapsed >= 2400) card_buttons = SCE_CTRL_CIRCLE;
+        } else if (phase == 3 && now - begin < 250000) card_buttons = SCE_CTRL_CROSS;
         if (phase == 4) {
             if (now - begin < 250000) card_buttons = SCE_CTRL_CIRCLE;
             else if (y > -9) test_css_vertical = -1;
@@ -1331,6 +1339,7 @@ static void css_live_sample(uint64_t now)
             vita_menu_audio_sample(&discarded);
         }
         if (menu_active == CharacterSelect) {
+            css_reads = css_read_us = css_read_bytes = css_drain_us = 0;
             mode = gm_GetCurrentGameMode();
             snprintf(line, sizeof(line), "CSS LIVE mode=%u entry_us=%u", mode, (unsigned)(now - previous));
             report(line);
@@ -1338,6 +1347,11 @@ static void css_live_sample(uint64_t now)
             snprintf(line, sizeof(line), "CSS LIVE mode=%u return_us=%u back_ticks=%u",
                      mode, (unsigned)(now - previous), test_css_back_ticks);
             report(line);
+            if (live_css) {
+                snprintf(line, sizeof(line), "CSS RETURN drain_us=%u archive_us=%u reads=%u bytes=%u worker_us=%u",
+                         css_drain_us, menu_archive_us, css_reads, css_read_bytes, css_read_us);
+                report(line);
+            }
         }
         scene = menu_active;
     } else {
@@ -2115,7 +2129,9 @@ int main(int argc, char** argv)
         }
         if (card_route == 12) {
             css_selection = fgetc(route);
-            css_watch = fgetc(route) == 1;
+            int watch = fgetc(route);
+            css_stress = watch == 2;
+            css_watch = watch == 1 || css_stress;
             if (css_selection >= ARRAY_SIZE(css_modes)) fail("CSS mode selection");
         }
         if (card_route == 12 ? (route_capture != 0 && route_capture != 36 &&

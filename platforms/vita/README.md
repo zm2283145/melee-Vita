@@ -200,7 +200,9 @@ low uses the slowest contiguous 30 intervals within a phase, never joining
 separate visits across a phase change. Audio
 counts cover PCM output, not verification of individual sound effects.
 Use `--menu-image main`, `selected`, `vs`, `special-preview`, `special`,
-`single-button`, `lightning` or `slomo` for separate untimed captures. The navigation sweep
+`single-button`, `lightning` or `slomo` for separate untimed captures.
+`main-80`, `main-100` and `main-120` sample the animated preview scan and
+check that the right side of the label stays visible. The navigation sweep
 checks all ten Special Melee selections and wraps back to Camera Mode.
 Readback affects the live overlay in these images. Use the capture-free
 `MENU` log for timing. The original menu autosaves power time to the
@@ -209,8 +211,8 @@ disposable card; the harness checks the retained save stays unchanged.
 `--card-route menu-live` skips the movie but leaves Start and menu input
 to the player. Use the D-pad, Cross to confirm and Circle to go back.
 The harness timeout still applies. This build includes the shared
-`mnmain` screens, not separate screens such as Rules, Name Entry or
-character select. Confirm is disabled for these destinations.
+`mnmain` screens. The separate `menu-css` probe enables character select;
+the live route still blocks transitions to separate screens.
 
 The menu also uses the smaller target for the background only. On the
 hardware live route, `MENU LIVE` reports window totals for rendering,
@@ -241,6 +243,20 @@ The live menu can mix up to 50 ms ahead into six 10 ms stereo PCM slots.
 `starved` counts waits over 10 ms for the producer. These are scheduling
 indicators, not hardware underrun counts. A full-scale sample alone does
 not prove audible distortion.
+
+Use `--card-route menu-css` for the VS Melee character-select round trip.
+`--css-mode` selects another route (see `--help`). The probe moves the
+P1 cursor right, holds B through the original exit timer and checks the
+return menu and row. `--css-image` captures the screen after movement
+instead of measuring its 90 presentation intervals.
+
+For VS Melee, `--css-image portraits` captures the initial closed slots,
+P1 hovering, P1 selected and P1 cleared. The closed N/A shutters should
+cover the name tray. Without a tag, the active slot shows the fighter's
+name only while a fighter is previewed or selected. Use `--css-watch`
+instead for a 30-second visible run with separate timing for empty slots,
+entry, hover, selection, exit and the cleared slot. It does not read back
+the framebuffer. Never use capture runs to measure frame rate.
 
 The renderer reads the background, panel, controls and cursor trees from
 `MnMaAll.usd`. It blends envelope matrices, applies animated image and

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -41,14 +42,14 @@ void PSMTXTrans(Mtx m, f32 x, f32 y, f32 z)
 
 
 def demo_preload_sources(root):
-    # Keep the original indices for the eight least-used stages on the
-    # retained save. Never substitute another stage for an unlinked pick.
+    # Keep the original indices for the eight demo picks and the Home-Run
+    # character-select preload. Never substitute an unlinked stage.
     gr = root / "src/melee/gr"
     ground = (gr / "ground.c").read_text(encoding="utf-8")
     start = ground.index("static StageData* stage_datas[111]")
     table = ground[start:ground.index("};", start) + 2]
     stages = ("grcastle", "grkongo", "grgreatbay", "grzebes", "grstory",
-              "grizumi", "grcorneria", "grpstadium")
+              "grizumi", "grcorneria", "grpstadium", "grhomerun")
     names = {}
     for unit in stages:
         path = gr / f"{unit}.c"
@@ -124,16 +125,26 @@ def bound_dispatch(root, direct):
     text = registry.read_text(encoding="utf-8")
     start = text.index("static GameMode modes[]")
     rows = re.compile(r"    \{\n((?:        \w+,\n)+)    \},")
+    css_modes = {
+        "GM_VS": "gmvsmode", "GM_STAMINA_VS": "gmstamina",
+        "GM_SUPER_SUDDEN_DEATH_VS": "gmsupersudden", "GM_GIANT_VS": "gmgiant",
+        "GM_TINY_VS": "gmtiny", "GM_INVISIBLE_VS": "gminvisible",
+        "GM_CAMERA_VS": "gmfixedcamera", "GM_SINGLE_BUTTON_VS": "gmsinglebutton",
+        "GM_LIGHTNING_VS": "gmlightning", "GM_SLOMO_VS": "gmslomo",
+        "GM_TRAINING": "gmtrainingmode", "GM_TARGET_TEST": "gmmultiman",
+        "GM_HOME_RUN_CONTEST": "gmhomerun",
+    }
+    direct_modes = ("GM_OPENING_MV", "GM_TITLE", "GM_MENU", *css_modes)
 
     def project(match):
         fields = re.findall(r"(\w+),", match[1])
         if len(fields) == 6:
-            if fields[1] == "GM_BOOT" or (direct and fields[1] in ("GM_OPENING_MV", "GM_TITLE", "GM_MENU")):
+            if fields[1] == "GM_BOOT" or (direct and fields[1] in direct_modes):
                 return match[0]
             return "    { %s, %s, .on_init = %s }," % (fields[0], fields[1], fields[4])
         if len(fields) != 5:
             raise ValueError(fields)
-        if direct and fields[0] in ("GS_MOVIE_OPENING", "GS_TITLE", "GS_MENU"):
+        if direct and fields[0] in ("GS_MOVIE_OPENING", "GS_TITLE", "GS_MENU", "GS_CSS"):
             return match[0]
         if direct and fields[0] == "GS_VS":
             return "    { GS_VS, .on_enter = %s }," % fields[2]
@@ -154,6 +165,15 @@ def bound_dispatch(root, direct):
     start = text.index("    gm_801A4D34(scene->on_frame, info);")
     end = text.index("\n}", start)
     if direct:
+        for name in css_modes.values():
+            path = gm / f"{name}.c"
+            table = path.read_text(encoding="utf-8")
+            first = table.index("GameModeState gm_Mode_")
+            second = table.index("    },\n    {", first) + len("    },\n")
+            if "GS_CSS," not in table[first:second]:
+                raise ValueError(f"unexpected first state in {name}")
+            table_end = table.index("\n};", second)
+            path.write_text(table[:second] + "    { -1 }," + table[table_end:], encoding="utf-8")
         opening = gm / "gmopeningmode.c"
         table = opening.read_text(encoding="utf-8")
         third = table.index("    {\n        2,", table.index("GameModeState gm_Mode_Opening_States[]"))
@@ -217,7 +237,12 @@ def bound_dispatch(root, direct):
     if (mode_kind != GM_BOOT) OSPanic(__FILE__, __LINE__, "unexpected cold boot mode");
     mode = findMode(mode_kind);""")
     if direct:
-        text = text.replace("mode_kind != GM_BOOT)", "mode_kind != GM_BOOT && mode_kind != GM_OPENING_MV && mode_kind != GM_TITLE && mode_kind != GM_MENU)")
+        allowed = " && ".join(f"mode_kind != {mode}" for mode in direct_modes)
+        text = text.replace("mode_kind != GM_BOOT)", f"mode_kind != GM_BOOT && {allowed})")
+        # A truncated state table would otherwise silently wrap back to CSS.
+        text = text.replace("            state->on_exit(state);", """            state->on_exit(state);
+            if (state->info.scene_kind == GS_CSS && !sm->pending_mode_change)
+                OSPanic(__FILE__, __LINE__, "unlinked scene after character select");""")
     text = text.replace("            modes[i].on_init();", """            modes[i].on_init();
             extern unsigned test_init_count;
             ++test_init_count;""")
@@ -432,7 +457,7 @@ def direct_notice(root, main):
         # Leave unlinked screens disabled before they can change scene state.
         ("    if (inputs_trigger & PAD_BUTTON_A) {", """    int kind = mn_804A04F0.cur_menu;
     int selection = mn_804A04F0.hovered_selection;
-    if (kind != MENU_KIND_MAIN &&
+    if (card_route != 12 && kind != MENU_KIND_MAIN &&
         !(kind == MENU_KIND_VS && selection == SEL_VS_SPECIAL) &&
         !(kind == MENU_KIND_DATA && selection == SEL_DATA_RECORDS) &&
         !(kind == MENU_KIND_1P && (selection == SEL_1P_REG || selection == SEL_1P_STADIUM))) {
@@ -446,6 +471,50 @@ def direct_notice(root, main):
         ("    HSD_FogSet(gobj->hsd_obj);", "    notice_fog(HSD_CObjGetCurrent(), gobj->hsd_obj);"),
         ("        HSD_SetEraseColor(fog->color.r,", "        HSD_GObj_80390ED0(gobj, 7);",
          "        notice_clear(fog->color);\n")])
+    # The SIS encoder consumes Shift-JIS pairs, not UTF-8 source bytes.
+    names = gm / "gm_1601.c"
+    subprocess.run([sys.executable, Path(__file__).resolve().parents[1] / "sjis_literals.py",
+                    names, names], check=True)
+    sis = base / "hsd_3A64.c"
+    source = sis.read_text(encoding="utf-8")
+    formatter = "vsnprintf((char*) buffer, -1, fmt, args);"
+    if source.count(formatter) != 2:
+        raise ValueError("unexpected SIS formatters")
+    sis.write_text(source.replace(formatter, """int length = vsnprintf((char*) buffer, sizeof(buffer), fmt, args);
+        if (length < 0 || length >= (int) sizeof(buffer))
+            OSPanic(__FILE__, __LINE__, "SIS text format");"""), encoding="utf-8")
+    adapt(root / "src/melee/mn/mncharsel.c", [
+        ("            if (new_timer > 0x1E) {", """            if (new_timer > 0x1E) {
+                extern unsigned test_css_back_ticks;
+                test_css_back_ticks = new_timer;"""),
+        ("void mnCharSel_Scene_OnFrame(void)\n{", """float test_css_cursor_x(void)
+{
+    if (!mnCharSel_804A0BC0[0]) OSPanic(__FILE__, __LINE__, "missing player one cursor");
+    return mnCharSel_804A0BC0[0]->xC;
+}
+
+float test_css_cursor_y(void) { return mnCharSel_804A0BC0[0]->x10; }
+
+void test_css_slot(int port, unsigned* kind, unsigned* icon, unsigned* held,
+                   unsigned* hidden)
+{
+    CSSDoor* door = &mnCharSel_803F0DFC.doors[port];
+    HSD_JObj *portrait, *emblem;
+    lb_80011E24(mnCharSel_804D6CC0, &portrait, door->costume_joint, -1);
+    lb_80011E24(mnCharSel_804D6CC0, &emblem, door->emblem_joint, -1);
+    *kind = door->p_kind;
+    *icon = door->sel_icon;
+    *held = mnCharSel_804A0BD0[port]->x5;
+    *hidden = !!(portrait->flags & JOBJ_HIDDEN) | (!!(emblem->flags & JOBJ_HIDDEN) << 1);
+}
+
+void mnCharSel_Scene_OnFrame(void)
+{"""),
+        ("        mn_80231804(mnCharSel_804D6CD4, 1);",
+         '        OSPanic(__FILE__, __LINE__, "unlinked CSS rules");'),
+        ("        mnNameNew_EnterFromMnCharSel(mnCharSel_804D6CD4, mnCharSel_804D6CF9);",
+         '        OSPanic(__FILE__, __LINE__, "unlinked CSS name entry");'),
+        ("    HSD_FogSet(GET_FOG(gobj));", "    notice_fog(HSD_CObjGetCurrent(), GET_FOG(gobj));")])
     adapt(gm / "gmtitle.c", [
         ("    gm_PreloadTitleDemo();", """    if (card_route == 3) {
         live_title();
@@ -752,6 +821,17 @@ static inline long DVDGetDriveStatus(void) { return vita_dvd_pending() ? 1 : 0; 
         text = text.replace("    DVDClose(&fileInfo);", """    DVDClose(&fileInfo);
     vita_sem(AXDriver_804D7798, AXDriver_804D779C);""")
         driver.write_text('#include "sound_data.h"\n' + text, encoding="utf-8")
+        audio = root / "src/melee/lb/lbaudio_ax.c"
+        text = audio.read_text(encoding="utf-8")
+        # Restoring interrupts can deliver the entire DVD/ARQ chain before
+        # HSD_SynthSFXLoad returns. Publish the slot before its callback runs.
+        queue = "lbl_80433A64[slot] = HSD_SynthSFXLoad(cur_ssm_file, 2, fn_80026C04, 0);"
+        if text.count(queue) != 2:
+            raise ValueError("unexpected asynchronous sound loads")
+        text = text.replace(queue, f"""BOOL previous = OSDisableInterrupts();
+        {queue}
+        OSRestoreInterrupts(previous);""")
+        audio.write_text('#include <dolphin/os.h>\n' + text, encoding="utf-8")
         synth = root / "src/sysdolphin/baselib/synth.c"
         text = synth.read_text(encoding="utf-8")
         # SSM relocation uses numeric u32 nibble addresses, AX consumes hi/lo pairs.
@@ -802,7 +882,8 @@ static inline long DVDGetDriveStatus(void) { return vita_dvd_pending() ? 1 : 0; 
     vita_stream_packet(HSD_Synth_804D7780, HSD_Synth_804D7768,
                        pstHakoHeader[HSD_Synth_804D7768].x0, pstHakoHeader[HSD_Synth_804D7768].x4);
 """ + text[start:]
-        text = text.replace("        HSD_ASSERTREPORT(0xCD,", """        vita_ssm_header(hsd_SynthSFXLoadBuf, hsd_SynthSFXBankHead[bankID + 1] - hsd_SynthSFXBank[bankID]);
+        text = text.replace("        HSD_ASSERTREPORT(0xCD,", """        vita_ssm_header(hsd_SynthSFXLoadBuf, hsd_SynthSFXBankHead[bankID + 1] - hsd_SynthSFXBank[bankID],
+                        HSD_Synth_804C2A60[0].entrynum, bankID);
         HSD_ASSERTREPORT(0xCD,""")
         text = text.replace("        bankID = HSD_Synth_804C2A60[0].bankID;", """        vita_ssm_records(HSD_Synth_804D7734, hsd_SynthSFXLoadBuf);
         bankID = HSD_Synth_804C2A60[0].bankID;""")
@@ -984,12 +1065,13 @@ int test_group(int bank, int entry, int first, int count, int bytes)
                 if direct:
                     sources.extend(demo_preload_sources(root))
                     sources.extend(Path("src/sysdolphin/baselib") / f"{name}.c"
-                                   for name in ("particle", "generator", "psappsrt"))
+                                   for name in ("particle", "generator", "psappsrt", "hsd_3A64"))
                     sources.append(Path("src/melee/lb/lbspdisplay.c"))
                     sources.extend(Path("src/melee/mn") / f"{name}.c" for name in (
-                        "mn_22EC", "mnmain", "mngallery", "mnsnap"))
+                        "mn_22EC", "mnmain", "mngallery", "mnsnap", "mncharsel"))
                     sources.extend(Path("src/melee/gm") / f"{name}.c" for name in (
-                        "gmmenu", "gmmenumode", "gmopening", "gmtitle", "gmtitlemode", "gm_181A"))
+                        "gmmenu", "gmmenumode", "gmopening", "gmtitle", "gmtitlemode", "gm_181A",
+                        "gmvsmode", "gm_1B03"))
                 sources.extend(Path("src/melee/gm") / f"{name}.c" for name in (
                     "gm_16F1", "gm_1736", "gm_1884", "gmscdata", "gmscene", "gm_1A36", "gmvsmelee", "gm_1ADD",
                     "gmscmemcard", "gmclassic", "gmadventure", "gmallstar", "gmcameramode",

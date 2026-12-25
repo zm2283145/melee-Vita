@@ -64,6 +64,7 @@ void vita_prepare_archive(u32* words, size_t size)
 #ifdef DIRECT_NOTICE
 #include "notice.h"
 #include "display_copy.h"
+#include <melee/mn/mncharsel.h>
 #include <psp2/kernel/processmgr.h>
 #include <melee/ef/types.h>
 #include <melee/gr/types.h>
@@ -378,6 +379,7 @@ static void perspective(HSD_Archive* archive, HSD_CameraDescPerspective* camera)
 struct ModelData {
     void* tables[163];
     void* weights[140];
+    void* palettes[276];
     int menu;
     unsigned joints, draws, tracks, images;
     bool stage;
@@ -389,23 +391,25 @@ static void model_image(HSD_Archive* a, struct ModelData* data, HSD_ImageDesc* i
     image->width = __builtin_bswap16(image->width);
     image->height = __builtin_bswap16(image->height);
     swap_words(&image->format, 4);
-    if (++data->images > 502 || image->mipmap || !image->width || !image->height ||
+    if (++data->images > (data->menu == CharacterSelect ? 1842 : 502) || image->mipmap || !image->width || !image->height ||
         image->width > 512 || image->height > (data->menu ? 304 : 256))
         OSPanic(__FILE__, __LINE__, "invalid title image");
     unsigned rows = 8;
+    unsigned cols = 8;
     switch (image->format) {
     case GX_TF_C4:
         if (!data->menu) OSPanic(__FILE__, __LINE__, "indexed model texture");
         break;
     case GX_TF_I4: case GX_TF_CMPR: break;
     case GX_TF_I8: case GX_TF_IA4: rows = 4; break;
+    case GX_TF_IA8: rows = cols = 4; break;
     case GX_TF_C8:
         if (!data->stage && !data->menu) OSPanic(__FILE__, __LINE__, "indexed title texture");
         rows = 4;
         break;
     default: OSPanic(__FILE__, __LINE__, "model texture format");
     }
-    require_range(a, image->image_ptr, ((image->width + 7) / 8) *
+    require_range(a, image->image_ptr, ((image->width + cols - 1) / cols) *
                   ((image->height + rows - 1) / rows) * 32);
 }
 
@@ -452,6 +456,15 @@ static void animation_tracks(HSD_Archive* a, unsigned* tracks, HSD_AObjDesc* ani
 
 static void scene_polygon(HSD_Archive* a, struct ModelData* data, HSD_PObjDesc* p);
 
+static void scene_palette(HSD_Archive* a, struct ModelData* data, HSD_TlutDesc* lut)
+{
+    require_range(a, lut, sizeof(*lut));
+    if (!first_reference(data->palettes, ARRAY_SIZE(data->palettes), lut)) return;
+    swap_words(&lut->fmt, 2);
+    lut->n_entries = __builtin_bswap16(lut->n_entries);
+    require_range(a, lut->lut, lut->n_entries * 2);
+}
+
 static void model_draw(HSD_Archive* a, struct ModelData* data, HSD_DObjDesc* d)
 {
     require_range(a, d, sizeof(*d));
@@ -459,7 +472,7 @@ static void model_draw(HSD_Archive* a, struct ModelData* data, HSD_DObjDesc* d)
     HSD_PObjDesc* p = d->pobjdesc;
     require_range(a, m, sizeof(*m));
     require_range(a, p, sizeof(*p));
-    if (++data->draws > (data->menu ? 160 : 34) || d->class_name || m->class_name || m->renderdesc ||
+    if (++data->draws > (data->menu == CharacterSelect ? 409 : data->menu ? 160 : 34) || d->class_name || m->class_name || m->renderdesc ||
         p->class_name || (!data->menu && (p->next || p->u.joint)))
         OSPanic(__FILE__, __LINE__, "title draw layout");
     require_range(a, m->mat, sizeof(*m->mat));
@@ -468,7 +481,13 @@ static void model_draw(HSD_Archive* a, struct ModelData* data, HSD_DObjDesc* d)
     swap_words(&m->mat->alpha, 2);
     for (HSD_TObjDesc* t = m->texdesc; t; t = t->next) {
         require_range(a, t, sizeof(*t));
-        if (t->class_name || t->lod) OSPanic(__FILE__, __LINE__, "scene texture");
+        if (t->class_name) OSPanic(__FILE__, __LINE__, "scene texture");
+        if (t->lod) {
+            require_range(a, t->lod, sizeof(*t->lod));
+            swap_words(&t->lod->minFilt, 2);
+            if (data->menu != CharacterSelect || t->lod->minFilt != GX_LINEAR || t->lod->LODBias)
+                OSPanic(__FILE__, __LINE__, "unexpected texture LOD");
+        }
         swap_words(&t->id, 13);
         swap_words(&t->blend_flags, 3);
         if (t->tev) {
@@ -480,12 +499,9 @@ static void model_draw(HSD_Archive* a, struct ModelData* data, HSD_DObjDesc* d)
         if (!!palette != (t->imagedesc->format == GX_TF_C8 || t->imagedesc->format == GX_TF_C4))
             OSPanic(__FILE__, __LINE__, "model palette mismatch");
         if (palette) {
-            require_range(a, palette, sizeof(*palette));
-            swap_words(&palette->fmt, 2);
-            palette->n_entries = __builtin_bswap16(palette->n_entries);
+            scene_palette(a, data, palette);
             if (data->stage && (palette->n_entries != 256 || palette->fmt != GX_TL_RGB565))
                 OSPanic(__FILE__, __LINE__, "stage palette");
-            require_range(a, palette->lut, palette->n_entries * sizeof(*palette->lut));
         }
     }
     for (; p; p = p->next) scene_polygon(a, data, p);
@@ -528,7 +544,8 @@ static void scene_polygon(HSD_Archive* a, struct ModelData* data, HSD_PObjDesc* 
             if (v->attr_type != GX_DIRECT) require_range(a, v->vertex, v->stride);
         }
     }
-    title_mesh(a, p, data->menu ? data->joints <= 102 : !data->stage && data->joints > 31);
+    title_mesh(a, p, data->menu == SharedMenu ? data->joints <= 102 :
+               !data->menu && !data->stage && data->joints > 31);
 }
 
 static void stage_joints(HSD_Archive* a, struct ModelData* data, HSD_Joint* j)
@@ -585,12 +602,14 @@ void vita_stage_model(UnkArchiveStruct* slot, int id)
 static void title_joints(HSD_Archive* a, struct ModelData* data, HSD_Joint* j,
                          HSD_AnimJoint* anim, HSD_MatAnimJoint* mat, HSD_ShapeAnimJoint* shape)
 {
-    for (; j; j = j->next, anim = anim->next, mat = mat->next, shape = shape->next) {
+    int css = data->menu == CharacterSelect;
+    for (; j; j = j->next, anim = anim ? anim->next : NULL,
+         mat = mat ? mat->next : NULL, shape = shape ? shape->next : NULL) {
         require_range(a, j, sizeof(*j));
-        require_range(a, anim, sizeof(*anim));
-        require_range(a, mat, sizeof(*mat));
-        require_range(a, shape, sizeof(*shape));
-        if (++data->joints > (data->menu ? 264 : 37) || (!data->menu && j->mtx) || j->class_name || j->robjdesc || anim->robj_anim)
+        if (anim || !css) require_range(a, anim, sizeof(*anim));
+        if (mat || !css) require_range(a, mat, sizeof(*mat));
+        if (shape || !css) require_range(a, shape, sizeof(*shape));
+        if (++data->joints > (css ? 305 : data->menu ? 264 : 37) || (!data->menu && j->mtx) || j->class_name || j->robjdesc || (anim && anim->robj_anim))
             OSPanic(__FILE__, __LINE__, "title hierarchy");
         if (j->mtx) {
             require_range(a, j->mtx, sizeof(Mtx));
@@ -598,12 +617,15 @@ static void title_joints(HSD_Archive* a, struct ModelData* data, HSD_Joint* j,
         }
         swap_words(&j->flags, 1);
         swap_words(&j->rotation, 9);
-        swap_words(&anim->flags, 1);
         unsigned limit = data->menu ? 2048 : 175;
-        animation_tracks(a, &data->tracks, anim->aobjdesc, false, limit);
-        HSD_MatAnim* m = mat->matanim;
+        if (anim) {
+            swap_words(&anim->flags, 1);
+            animation_tracks(a, &data->tracks, anim->aobjdesc, false, limit);
+        }
+        HSD_MatAnim* m = mat ? mat->matanim : NULL;
         for (HSD_DObjDesc* d = j->u.dobjdesc; d; d = d->next) {
             model_draw(a, data, d);
+            if (css && !mat) continue;
             require_range(a, m, sizeof(*m));
             if (m->renderanim) OSPanic(__FILE__, __LINE__, "title render animation");
             animation_tracks(a, &data->tracks, m->aobjdesc, false, limit);
@@ -615,7 +637,13 @@ static void title_joints(HSD_Archive* a, struct ModelData* data, HSD_Joint* j,
                 require_range(a, t, sizeof(*t));
                 swap_words(&t->id, 1);
                 t->n_imagetbl = __builtin_bswap16(t->n_imagetbl);
-                if (t->tluttbl || t->n_tluttbl || t->n_imagetbl > (data->menu ? 58 : 30))
+                t->n_tluttbl = __builtin_bswap16(t->n_tluttbl);
+                if (css && t->n_tluttbl && t->n_tluttbl == t->n_imagetbl) {
+                    require_range(a, t->tluttbl, t->n_tluttbl * sizeof(*t->tluttbl));
+                    for (unsigned i = 0; i < t->n_tluttbl; ++i) scene_palette(a, data, t->tluttbl[i]);
+                } else if (t->tluttbl || t->n_tluttbl)
+                    OSPanic(__FILE__, __LINE__, "unexpected palette animation");
+                if (t->n_imagetbl > (css ? 129 : data->menu ? 58 : 30))
                     OSPanic(__FILE__, __LINE__, "title image table");
                 animation_tracks(a, &data->tracks, t->aobjdesc, false, limit);
                 if (t->n_imagetbl) require_range(a, t->imagetbl, t->n_imagetbl * sizeof(*t->imagetbl));
@@ -624,6 +652,7 @@ static void title_joints(HSD_Archive* a, struct ModelData* data, HSD_Joint* j,
                 if (!tex) OSPanic(__FILE__, __LINE__, "title texture track");
                 for (unsigned i = 0; i < t->n_imagetbl; ++i) {
                     model_image(a, data, t->imagetbl[i]);
+                    if (css) continue;
                     if (data->menu) menu_queue_texture(t->imagetbl[i], tex);
                     else model_texture(t->imagetbl[i], tex, false);
                 }
@@ -631,9 +660,48 @@ static void title_joints(HSD_Archive* a, struct ModelData* data, HSD_Joint* j,
             m = m->next;
         }
         if (m) OSPanic(__FILE__, __LINE__, "extra title material");
-        title_joints(a, data, j->child, anim->child, mat->child, shape->child);
+        title_joints(a, data, j->child, anim ? anim->child : NULL, mat ? mat->child : NULL,
+                     shape ? shape->child : NULL);
     }
     if (anim || mat || shape) OSPanic(__FILE__, __LINE__, "extra title animation");
+}
+
+static void css_scene(HSD_Archive* a, struct MnSelectChrDataTable* table)
+{
+    if (a->header.file_size != 3811401 || a->header.data_size != 0x397c24)
+        OSPanic(__FILE__, __LINE__, "unexpected character select revision");
+    require_range(a, table, sizeof(*table));
+    perspective(a, (HSD_CameraDescPerspective*)table->cam);
+    HSD_FogDesc* fog = table->fog;
+    require_range(a, fog, sizeof(*fog));
+    swap_words(&fog->type, 1);
+    swap_words(&fog->start, 2);
+    if (fog->type != GX_FOG_LIN || fog->fogadjdesc)
+        OSPanic(__FILE__, __LINE__, "character select fog");
+    HSD_LightDesc* lights[] = {table->light0, table->light1};
+    for (unsigned i = 0; i < ARRAY_SIZE(lights); ++i) {
+        HSD_LightDesc* light = lights[i];
+        require_range(a, light, sizeof(*light));
+        light->flags = __builtin_bswap16(light->flags);
+        if (light->flags != (i ? 4 : 0xD) || light->next || light->interest || light->attnflags)
+            OSPanic(__FILE__, __LINE__, "character select light");
+    }
+    require_range(a, lights[0]->position, sizeof(*lights[0]->position));
+    require_range(a, lights[0]->u.shininess, sizeof(float));
+    swap_words(&lights[0]->position->pos, 3);
+    swap_words(lights[0]->u.shininess, 1);
+    MnSelectChrModels* m = &table->models;
+    StaticModelDesc* models[] = {&m->background, &m->hand, &m->token, &m->menu,
+        &m->press_start, &m->debug_camera, &m->regend_menu, &m->regend_options, &m->door};
+    menu_active = CharacterSelect;
+    struct ModelData data = { .menu = CharacterSelect };
+    for (unsigned i = 0; i < ARRAY_SIZE(models); ++i) {
+        StaticModelDesc* model = models[i];
+        title_joints(a, &data, model->joint, model->animjoint, model->matanim_joint,
+                     model->shapeanim_joint);
+    }
+    if (data.joints != 305 || data.draws != 409 || data.images != 1842 || data.tracks != 529)
+        OSPanic(__FILE__, __LINE__, "incomplete character select archive");
 }
 
 static void menu_scene(HSD_Archive* a, HSD_CameraDescPerspective* camera)
@@ -662,8 +730,8 @@ static void menu_scene(HSD_Archive* a, HSD_CameraDescPerspective* camera)
             swap_words(light->u.point, 3);
         }
     }
-    menu_active = 1;
-    struct ModelData data = { .menu = 1 };
+    menu_active = SharedMenu;
+    struct ModelData data = { .menu = SharedMenu };
 #define MENU_TREE(name) title_joints(a, &data, \
     HSD_ArchiveGetPublicAddress(a, "MenMain" name "_Top_joint"), \
     HSD_ArchiveGetPublicAddress(a, "MenMain" name "_Top_animjoint"), \
@@ -1026,8 +1094,16 @@ void vita_notice_camera(HSD_Archive* archive)
     }
 #endif
 #ifdef DIRECT_NOTICE
+    struct MnSelectChrDataTable* css = HSD_ArchiveGetPublicAddress(archive, "MnSelectChrDataTable");
+    if (css) {
+        css_scene(archive, css);
+        return;
+    }
     HSD_CameraDescPerspective* menu_camera = HSD_ArchiveGetPublicAddress(archive, "ScMenMain_cam_int1_camera");
     if (menu_camera) {
+        // MnExtAll shares this camera symbol but only Rules and Name Entry use it.
+        if (menu_active == CharacterSelect && archive->header.file_size == 1315321 &&
+            archive->header.data_size == 1284152) return;
         menu_archive_start = sceKernelGetProcessTimeWide();
         menu_scene(archive, menu_camera);
         menu_archive_us = sceKernelGetProcessTimeWide() - menu_archive_start;

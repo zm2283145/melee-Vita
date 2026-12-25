@@ -62,6 +62,7 @@ struct OpeningTimes {
     uint64_t begin, tick_start;
     uint64_t post_end, events_end, input_end;
     unsigned pre_audio, pre_output, pre_blocks, polls;
+    unsigned css_sound, css_preload;
     unsigned read, prepare, decode, upload, wait, draw, finish, submit;
     unsigned ticks, packets, skipped, cpu;
     unsigned background, bands, glow, lettering, hud, passes, culled;

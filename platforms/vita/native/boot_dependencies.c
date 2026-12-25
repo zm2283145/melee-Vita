@@ -132,7 +132,7 @@ static void queue_report(const char* first, const char* second, uint64_t peak_en
         memcpy(deferred.text + deferred.used, telemetry.text, n);
         deferred.used += n;
         deferred.text[deferred.used++] = '\n';
-        telemetry.begin = telemetry.end = 0;
+        if (!live_css) telemetry.begin = telemetry.end = 0;
         return;
     }
     if (sceKernelSignalSema(telemetry.ready, 1) < 0) sceKernelExitProcess(1);
@@ -1285,15 +1285,51 @@ static unsigned css_menu_row(void)
                                                        mn_804A04F0.hovered_selection;
 }
 
+static unsigned css_windows;
+
+static void css_report(const char* line, const char* detail, uint64_t end, unsigned interval, bool window)
+{
+    if (!live_css) {
+        queue_report(line, detail, end, interval);
+        return;
+    }
+    // The title recovery buffer is idle while the menu owns the screen.
+    deferred.active = true;
+    queue_report(line, detail, end, interval);
+    deferred.active = false;
+    if (window) ++css_windows;
+    if (css_windows == 5 || deferred.used > sizeof(deferred.text) - 1024) {
+        submit_deferred();
+        css_windows = 0;
+    }
+}
+
 static void css_live_sample(uint64_t now)
 {
     extern unsigned css_preview_state(void);
     static const char* const states[] = { "empty", "hover", "selected", "mixed" };
     static uint64_t previous, start, peak_end;
     static unsigned scene, frames, peak, slow, mode, state, pipelined, wait, draw;
+    static unsigned last_state, last_dvd, last_card, last_upload;
     unsigned current = menu_active == CharacterSelect ? css_preview_state() : 0;
     char line[160];
+    unsigned audio = costs.audio - last_menu_audio, output = costs.output - last_menu_output;
+    unsigned dvd = menu_dvd_us - last_dvd, card = transfer_us - last_card, upload = menu_upload_us - last_upload;
+    last_menu_audio = costs.audio;
+    last_menu_output = costs.output;
+    last_menu_blocks = vita_audio_frames();
+    last_dvd = menu_dvd_us;
+    last_card = transfer_us;
+    last_upload = menu_upload_us;
     if (!menu_active || scene != menu_active) {
+        if (scene && live_css && deferred.used) {
+            submit_deferred();
+            css_windows = 0;
+        }
+        if (menu_active) {
+            struct MenuAudio discarded;
+            vita_menu_audio_sample(&discarded);
+        }
         if (menu_active == CharacterSelect) {
             mode = gm_GetCurrentGameMode();
             snprintf(line, sizeof(line), "CSS LIVE mode=%u entry_us=%u", mode, (unsigned)(now - previous));
@@ -1306,6 +1342,21 @@ static void css_live_sample(uint64_t now)
         scene = menu_active;
     } else {
         unsigned delta = now - previous;
+        if (live_css && (current != last_state || delta > 40000)) {
+            struct OpeningTimes* p = &opening_times;
+            snprintf(line, sizeof(line), "CSS FRAME frame=%u from=%s to=%s us=%u ticks=%u",
+                     presents, scene == CharacterSelect ? states[last_state] : "menu",
+                     scene == CharacterSelect ? states[current] : "menu", delta, p->ticks);
+            char split[384];
+            int n = snprintf(split, sizeof(split),
+                "CSS SPLIT before=%u update=%u draw=%u finish=%u swap=%u "
+                "audio=%u output=%u sound=%u preload=%u dvd=%u card=%u upload=%u",
+                (unsigned)(p->tick_start - previous), (unsigned)(p->begin - p->tick_start),
+                p->draw, p->finish, p->submit, audio, output, p->css_sound, p->css_preload, dvd, card, upload);
+            if (n < 0 || (size_t)n >= sizeof(split)) fail("CSS split log");
+            css_report(line, split, now, delta, false);
+        }
+        last_state = current;
         if (current != state) state = 3;
         pipelined += opening_times.pipelined;
         wait += opening_times.backdrop_wait;
@@ -1325,13 +1376,17 @@ static void css_live_sample(uint64_t now)
                  scene == CharacterSelect ? "css" : "menu", frames, (unsigned)(now - start),
                  (unsigned)(frames * 100000000ULL / (now - start)), peak, slow,
                  scene == CharacterSelect ? states[state] : "menu");
-        char detail[128];
-        snprintf(detail, sizeof(detail), "CSS COST pipelined=%u draw_us=%u backdrop_wait_us=%u",
-                 pipelined, draw, wait);
-        queue_report(line, detail, peak_end, peak);
+        struct MenuAudio pcm;
+        vita_menu_audio_sample(&pcm);
+        char detail[288];
+        snprintf(detail, sizeof(detail), "CSS COST pipelined=%u draw_us=%u backdrop_wait_us=%u\n"
+                 "CSS PCM frame=%u blocks=%u silent=%u late=%u max_gap_us=%u starved=%u max_wait_us=%u",
+                 pipelined, draw, wait, presents, pcm.blocks, pcm.silent, pcm.late, pcm.max_gap_us,
+                 pcm.starved, pcm.max_wait_us);
+        css_report(line, detail, peak_end, peak, true);
     }
     previous = start = now;
-    state = current;
+    state = last_state = current;
     frames = peak = slow = pipelined = wait = draw = 0;
 }
 

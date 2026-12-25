@@ -242,6 +242,16 @@ capture is required. Compare `state=empty`, `hover` and `selected` separately;
 intervals and totals draw and backdrop wait times in microseconds. The scripted
 `menu-css --css-watch` probe uses the same live path with automated input.
 
+`CSS FRAME` records each P1 state change and intervals over 40 ms. Its
+`CSS SPLIT` times before-update, update, draw, finish and swap in microseconds.
+Sound requests, preload processing, DVD reads, card transfers, texture uploads
+and audio polling can overlap those phases; `output` is part of `audio`.
+`CSS PCM frame` ends the one-second window containing earlier frame numbers.
+Check the next window too: audio output runs independently. A completion gap
+is not proof of an audible dropout. Reports are buffered for five windows or
+until a scene change or buffer limit. Closing the app can lose the last
+partial batch. `LIVE deferred` reports any rows dropped before submission.
+
 Character select draws directly at 960x544. Its archive has no reduced
 background meshes, so `backdrop_wait_us` should be zero there. The live
 CSS route rotates three 1 MiB vertex banks for Vita2D's two pending

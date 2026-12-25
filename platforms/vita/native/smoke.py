@@ -738,6 +738,23 @@ def launch(args, root, data, command, env, mode, route):
                                 costs = [dict(re.findall(r"(\w+)=(\d+)", row)) for row in lines
                                          if row.startswith("CSS COST ")]
                                 windows = [r for r in live if "scene" in r]
+                                pcm = [dict(re.findall(r"(\w+)=(\d+)", row)) for row in lines
+                                       if row.startswith("CSS PCM ")]
+                                frames = [dict(re.findall(r"(\w+)=(\w+)", row)) for row in lines
+                                          if row.startswith("CSS FRAME ")]
+                                splits = [dict(re.findall(r"(\w+)=(\d+)", row)) for row in lines
+                                          if row.startswith("CSS SPLIT ")]
+                                batches = [row for row in lines if row.startswith("LIVE deferred ")]
+                                if (len(pcm) != len(windows) or not any(int(r["blocks"]) for r in pcm)
+                                        or len(frames) != len(splits)
+                                        or not any(f["from"] == "hover" and f["to"] == "selected"
+                                                   and int(s["sound"]) for f, s in zip(frames, splits))
+                                        or any(sum(int(s[k]) for k in ("before", "update", "draw", "finish", "swap"))
+                                               != int(f["us"]) or int(s["output"]) > int(s["audio"])
+                                               for f, s in zip(frames, splits))
+                                        or not 0 < len(batches) < len(windows)
+                                        or any(not r.endswith(" lost=0") for r in batches)):
+                                    raise ValueError("invalid CSS frame, audio or batch diagnostics")
                                 if ("CSS live watch" not in lines or "LIVE title skip" not in lines
                                         or not {"empty", "hover", "selected"} <= {r["state"] for r in samples}
                                         or len(costs) != len(windows)

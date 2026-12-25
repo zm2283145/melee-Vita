@@ -521,7 +521,18 @@ void mnHyaku_8024C68C(HSD_GObj* arg0)""")])
     sis.write_text(source.replace(formatter, """int length = vsnprintf((char*) buffer, sizeof(buffer), fmt, args);
         if (length < 0 || length >= (int) sizeof(buffer))
             OSPanic(__FILE__, __LINE__, "SIS text format");"""), encoding="utf-8")
-    adapt(root / "src/melee/mn/mncharsel.c", [
+    css = root / "src/melee/mn/mncharsel.c"
+    sound_pairs = re.findall(r"lbAudioAx_80023870\(\s*icons\[sel\]\.sfx,[^;]+;\s*gm_80168C5C\([^;]+;",
+                             css.read_text(encoding="utf-8"))
+    if len(sound_pairs) != 3:
+        raise ValueError("unexpected CSS fighter sound calls")
+    adapt(css, [
+        ("        lbDvd_80018254();", """        uint64_t preload_start = sceKernelGetProcessTimeWide();
+        lbDvd_80018254();
+        opening_times.css_preload += sceKernelGetProcessTimeWide() - preload_start;"""),
+        *((pair, "uint64_t sound_start = sceKernelGetProcessTimeWide();\n" + pair +
+           "\nopening_times.css_sound += sceKernelGetProcessTimeWide() - sound_start;")
+          for pair in sound_pairs),
         ("            if (new_timer > 0x1E) {", """            if (new_timer > 0x1E) {
                 extern unsigned test_css_back_ticks;
                 test_css_back_ticks = new_timer;"""),

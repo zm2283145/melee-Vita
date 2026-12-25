@@ -335,6 +335,26 @@ def check_card_frame(frame):
     return None
 
 
+def check_menu_frame(frame, state):
+    # Sample inside the plates, clear of the text, edges and cursor glow.
+    def patch(x, y):
+        return [sum(frame[4 * (960 * row + col) + c] for row in range(y, y + 8)
+                    for col in range(x, x + 8)) // 64 for c in range(3)]
+
+    if state not in ("main", "selected"):
+        return None
+    one, vs = patch(279, 160), patch(228, 216)
+    selected, idle = (one, vs) if state == "main" else (vs, one)
+    if selected[0] < 220 or selected[1] < 160 or selected[2] > 45:
+        return "missing selected menu plate"
+    if max(idle) > 65:
+        return "idle menu plate lost its dark interior"
+    r, g, b = patch(665, 181)
+    if state == "main" and min(g, b) < r + 10:
+        return "missing teal preview panel"
+    return None
+
+
 def save_scanout(path, frame):
     # Display alpha is unused. Encode RGB so the pillarboxes remain opaque.
     def chunk(tag, data):
@@ -542,13 +562,15 @@ def launch(args, root, data, command, env, mode, route):
                             break
                         if not image_id:
                             if route == "menu":
-                                for phase, count in (("idle", 240), ("navigation", 660), ("transition", 1080)):
-                                    sample = re.search(rf"^MENU {phase} intervals={count} us=(\d+) worst_us=(\d+) over20=(\d+)$",
+                                for phase, count in (("warmup", 59), ("idle", 240), ("navigation", 660), ("transition", 1080)):
+                                    sample = re.search(rf"^MENU {phase} intervals={count} us=(\d+) worst_us=(\d+) over20=(\d+) "
+                                                       r"frame=(\d+) slow30_us=(\d+) upload_us=\d+$",
                                                        "\n".join(lines), re.M)
-                                    if not sample or not int(sample[1]):
+                                    if not sample or not int(sample[1]) or not int(sample[5]):
                                         raise ValueError(f"missing menu {phase} timing")
                                     ms = int(sample[1]) / (count * 1000)
-                                    print(f"{phase}: {1000/ms:.2f} FPS {ms:.2f} ms, worst {int(sample[2])/1000:.2f} ms")
+                                    print(f"{phase}: {1000/ms:.2f} FPS {ms:.2f} ms, worst {int(sample[2])/1000:.2f} ms"
+                                          f" at frame {sample[4]}, 30-frame low {30_000_000/int(sample[5]):.2f} FPS")
                             return 0
                         image = data / f"card-{image_id}-0.rgba"
                         if args.movie_image and image.is_file():
@@ -577,7 +599,11 @@ def launch(args, root, data, command, env, mode, route):
                                 reason = "dim title wordmark"
                                 break
                         if args.menu_image:
-                            save_scanout(args.vpk.with_name(f"menu-{args.menu_image}.png"), image.read_bytes())
+                            pixels = image.read_bytes()
+                            save_scanout(args.vpk.with_name(f"menu-{args.menu_image}.png"), pixels)
+                            reason = check_menu_frame(pixels, args.menu_image)
+                            if reason:
+                                break
                         elif not args.movie_image:
                             save_scanout(args.vpk.with_name(f"card-{args.card_route}.png"), image.read_bytes())
                         return 0

@@ -62,6 +62,7 @@ void vita_prepare_archive(u32* words, size_t size)
 
 #ifdef DIRECT_NOTICE
 #include "notice.h"
+#include <psp2/kernel/processmgr.h>
 #include <melee/ef/types.h>
 #include <melee/gr/types.h>
 #include <melee/it/it_3F14.h>
@@ -511,8 +512,10 @@ static void title_joints(HSD_Archive* a, struct TitleData* data, HSD_Joint* j,
             require_range(a, m, sizeof(*m));
             if (m->renderanim) OSPanic(__FILE__, __LINE__, "title render animation");
             title_tracks(a, data, m->aobjdesc);
-            for (HSD_TObjDesc* tex = d->mobjdesc->texdesc; tex; tex = tex->next)
-                title_texture(tex->imagedesc, tex);
+            if (!data->menu) {
+                for (HSD_TObjDesc* tex = d->mobjdesc->texdesc; tex; tex = tex->next)
+                    title_texture(tex->imagedesc, tex);
+            }
             for (HSD_TexAnim* t = m->texanim; t; t = t->next) {
                 require_range(a, t, sizeof(*t));
                 swap_words(&t->id, 1);
@@ -526,7 +529,8 @@ static void title_joints(HSD_Archive* a, struct TitleData* data, HSD_Joint* j,
                 if (!tex) OSPanic(__FILE__, __LINE__, "title texture track");
                 for (unsigned i = 0; i < t->n_imagetbl; ++i) {
                     title_image(a, data, t->imagetbl[i]);
-                    title_texture(t->imagetbl[i], tex);
+                    if (data->menu) menu_queue_texture(t->imagetbl[i], tex);
+                    else title_texture(t->imagetbl[i], tex);
                 }
             }
             m = m->next;
@@ -872,7 +876,9 @@ void vita_notice_camera(HSD_Archive* archive)
 #ifdef DIRECT_NOTICE
     HSD_CameraDescPerspective* menu_camera = HSD_ArchiveGetPublicAddress(archive, "ScMenMain_cam_int1_camera");
     if (menu_camera) {
+        menu_archive_start = sceKernelGetProcessTimeWide();
         menu_scene(archive, menu_camera);
+        menu_archive_us = sceKernelGetProcessTimeWide() - menu_archive_start;
         return;
     }
 #endif

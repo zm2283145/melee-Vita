@@ -4,11 +4,16 @@
 #include <sysdolphin/baselib/archive.h>
 #include <sysdolphin/baselib/displayfunc.h>
 #include <sysdolphin/baselib/dobj.h>
+#include <sysdolphin/baselib/fog.h>
+#include <sysdolphin/baselib/lobj.h>
+#include <sysdolphin/baselib/wobj.h>
 #include <sysdolphin/baselib/jobj.h>
 #include <sysdolphin/baselib/mobj.h>
 #include <sysdolphin/baselib/pobj.h>
 #include <sysdolphin/baselib/tobj.h>
 #include <dolphin/os.h>
+#include <math.h>
+#include <psp2/kernel/processmgr.h>
 #include <string.h>
 #include <vita2d.h>
 
@@ -17,6 +22,7 @@
 
 typedef struct {
     Vec3 pos;
+    Vec3 normal;
     GXColor color;
     float uv[2][2];
     unsigned joint;
@@ -33,6 +39,7 @@ static struct { unsigned first, count; SceGxmPrimitiveType type; } parts[1024];
 static Model models[163];
 int menu_active;
 unsigned menu_draws;
+unsigned menu_archive_us, menu_upload_us;
 static unsigned point_count, part_count, model_count;
 unsigned title_draws, background_draws;
 
@@ -102,7 +109,11 @@ void title_mesh(HSD_Archive* a, HSD_PObjDesc* poly, int background)
                 size_t off = (uintptr_t)attr->vertex - (uintptr_t)a->data;
                 CHECK(off < a->header.data_size && (index + 1) * attr->stride <= a->header.data_size - off);
                 const u8* src = (const u8*)attr->vertex + index * attr->stride;
-                if (menu_active && attr->attr == GX_VA_NRM) continue;
+                if (menu_active && attr->attr == GX_VA_NRM) {
+                    CHECK(attr->comp_type == GX_S8 && attr->stride == 3);
+                    v->normal = (Vec3){(s8)src[0]/64.f, (s8)src[1]/64.f, (s8)src[2]/64.f};
+                    continue;
+                }
                 CHECK(attr->frac < 24);
                 float unit = 1.0f / (1u << attr->frac);
                 if (attr->attr == GX_VA_POS) {
@@ -133,15 +144,21 @@ static struct {
     vita2d_texture* texture;
 } images[317 + 59];
 static unsigned image_count;
+static struct {
+    HSD_ImageDesc* image;
+    HSD_TObjDesc* texture;
+} pending[317];
+static unsigned pending_count;
 
 void title_release(void)
 {
+    pending_count = menu_upload_us = 0;
     while (image_count) vita2d_free_texture(images[--image_count].texture);
     model_count = part_count = point_count = 0;
     memset(models, 0, sizeof(models));
 }
 
-enum { Raw, Opaque, WhiteMask, SkyMask, SkyBlue, SkyRed, LabelOutline };
+enum { Raw, Opaque, WhiteMask, SkyMask, SkyBlue, SkyRed, Inverse, InverseOpaque, Squared };
 
 // Draw descriptor order in the pinned Rev 2 TtlMoji and TtlBg trees.
 enum {
@@ -194,9 +211,13 @@ static void load_texture(HSD_ImageDesc* im, HSD_TObjDesc* tex, unsigned palette)
                                          pixels, COUNT(pixels)));
     for (unsigned i = 0; i < w*h; ++i) {
         unsigned x = pixels[i] & 255;
-        if (palette == Opaque) pixels[i] |= 0xff000000u;
+        if (palette == Opaque || palette == InverseOpaque) pixels[i] |= 0xff000000u;
         if (palette == WhiteMask) pixels[i] |= 0xffffff;
-        if (palette == LabelOutline) pixels[i] ^= 0xffffff;
+        if (palette == Inverse || palette == InverseOpaque) pixels[i] ^= 0xffffff;
+        if (palette == Squared) {
+            unsigned y = (x*x + 127)/255;
+            pixels[i] = RGBA8(y,y,y,x);
+        }
         if (palette == SkyMask) pixels[i] = RGBA8(x,x,x,127 + (128*x + 127)/255);
         if (palette == SkyBlue || palette == SkyRed) {
             CHECK(tex->tev);
@@ -222,25 +243,55 @@ static void load_texture(HSD_ImageDesc* im, HSD_TObjDesc* tex, unsigned palette)
     images[image_count++] = (typeof(images[0])){im->image_ptr, w, h, im->format, wrap, palette, image};
 }
 
-static int menu_label(HSD_ImageDesc* im)
-{
-    return im->format == GX_TF_IA4 && im->width == 176 && im->height == 30;
-}
-
 void title_texture(HSD_ImageDesc* im, HSD_TObjDesc* tex)
 {
-    if (!menu_active) {
-        load_texture(im, tex, palette_for(model_count - 1, tex->id));
-        return;
+    load_texture(im, tex, palette_for(model_count - 1, tex->id));
+}
+
+void menu_queue_texture(HSD_ImageDesc* image, HSD_TObjDesc* texture)
+{
+    CHECK(pending_count < COUNT(pending));
+    pending[pending_count++] = (typeof(pending[0])){image, texture};
+}
+
+// Cursor tracks are registered last. Warm one key per frame so entering a
+// submenu doesn't upload all of its word labels in the first draw.
+void menu_warm_texture(void)
+{
+    if (!pending_count) return;
+    uint64_t start = sceKernelGetProcessTimeWide();
+    --pending_count;
+    HSD_ImageDesc* im = pending[pending_count].image;
+    HSD_TObjDesc* tex = pending[pending_count].texture;
+    unsigned palette = menu_palette(tex->tlutdesc ? tex->tlutdesc->lut : NULL, im->format,
+                                    tex->tev ? tex->tev->active : 0);
+    load_texture(im, tex, palette);
+    if (im->format == GX_TF_IA4 && im->width == 176 && im->height == 30)
+        load_texture(im, tex, Inverse);
+    menu_upload_us += sceKernelGetProcessTimeWide() - start;
+}
+
+static vita2d_texture* menu_texture(HSD_TObj* t, unsigned palette)
+{
+    unsigned wrap = t->wrap_s | t->wrap_t << 2;
+    vita2d_texture* image = lookup(t->imagedesc, wrap, palette);
+    if (image) return image;
+    uint64_t start = sceKernelGetProcessTimeWide();
+    HSD_TObjDesc desc = {.wrap_s = t->wrap_s, .wrap_t = t->wrap_t};
+    HSD_TlutDesc lut;
+    if (t->tlut) {
+        lut = (HSD_TlutDesc){.lut = t->tlut->lut, .fmt = t->tlut->fmt, .n_entries = t->tlut->n_entries};
+        desc.tlutdesc = &lut;
     }
-    load_texture(im, tex, menu_palette(tex->tlutdesc ? tex->tlutdesc->lut : NULL, im->format,
-                                       tex->tev ? tex->tev->active : 0));
-    if (menu_label(im)) load_texture(im, tex, LabelOutline);
+    load_texture(t->imagedesc, &desc, palette);
+    menu_upload_us += sceKernelGetProcessTimeWide() - start;
+    return lookup(t->imagedesc, wrap, palette);
 }
 
 // Title letters and background layers have independent mask and color UVs.
 // Keep coverage in destination alpha between the two native GXM draws.
-enum { Mask, MultiplyMask, Masked, Translucent, Additive, MaskedAdditive, VertexColor, PassCount };
+enum { Mask, MultiplyMask, BlendMask, Masked, Translucent, Additive, MaskedAdditive,
+       VertexColor, VertexMask, PassCount };
 extern const SceGxmProgram texture_v_gxp_start, texture_tint_f_gxp_start;
 extern const SceGxmProgram color_v_gxp_start, color_f_gxp_start;
 static SceGxmVertexProgram* vertex[2];
@@ -273,10 +324,11 @@ static void programs(int color)
         int masked = i == Masked || i == MaskedAdditive;
         int additive = i == Additive || i == MaskedAdditive;
         SceGxmBlendInfo blend = {
-            .colorMask = i <= MultiplyMask ? SCE_GXM_COLOR_MASK_A : SCE_GXM_COLOR_MASK_ALL & ~SCE_GXM_COLOR_MASK_A,
+            .colorMask = i <= BlendMask || i == VertexMask ? SCE_GXM_COLOR_MASK_A : SCE_GXM_COLOR_MASK_ALL & ~SCE_GXM_COLOR_MASK_A,
             .alphaFunc = SCE_GXM_BLEND_FUNC_ADD,
-            .alphaSrc = i == MultiplyMask ? SCE_GXM_BLEND_FACTOR_DST_ALPHA : SCE_GXM_BLEND_FACTOR_ONE,
-            .alphaDst = SCE_GXM_BLEND_FACTOR_ZERO,
+            .alphaSrc = i == MultiplyMask ? SCE_GXM_BLEND_FACTOR_DST_ALPHA :
+                        i == BlendMask ? SCE_GXM_BLEND_FACTOR_SRC_ALPHA : SCE_GXM_BLEND_FACTOR_ONE,
+            .alphaDst = i == BlendMask ? SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : SCE_GXM_BLEND_FACTOR_ZERO,
             .colorFunc = SCE_GXM_BLEND_FUNC_ADD,
             .colorSrc = masked ? SCE_GXM_BLEND_FACTOR_DST_ALPHA : SCE_GXM_BLEND_FACTOR_SRC_ALPHA,
             .colorDst = additive ? SCE_GXM_BLEND_FACTOR_ONE :
@@ -337,7 +389,61 @@ static unsigned menu_matrices(HSD_PObj* p, Mtx view, Mtx model, Mtx out[10])
     return count;
 }
 
-void menu_draw_object(HSD_DObj* object, Mtx view, Mtx model, float sx, float sy)
+static float saturate(float x)
+{
+    return x < 0 ? 0 : x > 1 ? 1 : x;
+}
+
+// The native texture program takes one tint per primitive. Sample lighting
+// at the strip center, using the same blended transforms as its vertices.
+static GXColor menu_tint(HSD_MObj* mat, GXColor color, Mtx view, Mtx* joints,
+                         Point* pt, unsigned n, HSD_LObj* lights, HSD_Fog* fog)
+{
+    Vec3 center = {0}, normal = {0};
+    for (unsigned j = 0; j < n; ++j) {
+        MtxPtr m = joints[pt[j].joint];
+        Vec3 q, v = pt[j].normal;
+        C_MTXMultVec(m, &pt[j].pos, &q);
+        center.x += q.x; center.y += q.y; center.z += q.z;
+        normal.x += m[0][0]*v.x + m[0][1]*v.y + m[0][2]*v.z;
+        normal.y += m[1][0]*v.x + m[1][1]*v.y + m[1][2]*v.z;
+        normal.z += m[2][0]*v.x + m[2][1]*v.y + m[2][2]*v.z;
+    }
+    center.x /= n; center.y /= n; center.z /= n;
+    float shade[3] = {0};
+    if (mat->rendermode & RENDER_DIFFUSE) {
+        float length = sqrtf(normal.x*normal.x + normal.y*normal.y + normal.z*normal.z);
+        for (HSD_LObj* l = lights; l; l = l->next) {
+            if (l->flags & LOBJ_HIDDEN) continue;
+            if ((l->flags & LOBJ_TYPE_MASK) == LOBJ_AMBIENT) {
+                for (int k = 0; k < 3; ++k)
+                    shade[k] += ((u8*)&mat->mat->ambient)[k] * ((u8*)&l->color)[k] / 65025.f;
+                continue;
+            }
+            CHECK(l->position && l->u.point.dist_func == GX_DA_STEEP);
+            Vec3 p;
+            C_MTXMultVec(view, &l->position->pos, &p);
+            float x = p.x-center.x, y = p.y-center.y, z = p.z-center.z;
+            float d2 = x*x + y*y + z*z;
+            if (!length || !d2) continue;
+            float dot = (x*normal.x + y*normal.y + z*normal.z)/(length*sqrtf(d2));
+            float br = l->u.point.ref_br, dist = l->u.point.ref_dist;
+            float intensity = saturate(dot)/(1 + d2*(1-br)/(br*dist*dist));
+            for (int k = 0; k < 3; ++k) shade[k] += intensity*((u8*)&l->color)[k]/255.f;
+        }
+    }
+    float fade = fog ? saturate((-center.z-fog->start)/(fog->end-fog->start)) : 0;
+    for (int k = 0; k < 3; ++k) {
+        float c = ((u8*)&color)[k];
+        if (mat->rendermode & RENDER_DIFFUSE) c *= saturate(shade[k]);
+        if (fade) c += (((u8*)&fog->color)[k]-c)*fade;
+        ((u8*)&color)[k] = c + 0.5f;
+    }
+    return color;
+}
+
+void menu_draw_object(HSD_DObj* object, Mtx view, Mtx model, float sx, float sy,
+                      HSD_LObj* lights, HSD_Fog* fog)
 {
     HSD_MObj* mat = object->mobj;
     GXColor color = mat->mat->diffuse;
@@ -362,11 +468,15 @@ void menu_draw_object(HSD_DObj* object, Mtx view, Mtx model, float sx, float sy)
         for (unsigned part = mesh->first; part < mesh->first + mesh->count; ++part) {
             unsigned n = parts[part].count;
             Point* pt = points + parts[part].first;
+            for (unsigned j = 0; j < n; ++j) CHECK(pt[j].joint < count);
+            GXColor base = menu_tint(mat, color, view, joints, pt, n, lights, fog);
+            int additive = mat->pe && mat->pe->dst_factor == GX_BL_ONE;
+            vita2d_texture_vertex* first_uv = NULL;
+            GXColor first_ink = base;
             for (HSD_TObj* t = mat->tobj; t; t = t->next) {
                 vita2d_texture_vertex* v = vita2d_pool_memalign(n * sizeof(*v), 16);
                 CHECK(v && (t->src == GX_TG_TEX0 || t->src == GX_TG_TEX1));
                 for (unsigned j = 0; j < n; ++j) {
-                    CHECK(pt[j].joint < count);
                     Vec3 q;
                     C_MTXMultVec(joints[pt[j].joint], &pt[j].pos, &q);
                     float* uv = pt[j].uv[t->src - GX_TG_TEX0];
@@ -376,36 +486,81 @@ void menu_draw_object(HSD_DObj* object, Mtx view, Mtx model, float sx, float sy)
                 }
                 unsigned active = t->tev ? t->tev->active : 0;
                 unsigned palette = menu_palette(t->tlut ? t->tlut->lut : NULL, t->imagedesc->format, active);
-                vita2d_texture* image = lookup(t->imagedesc, t->wrap_s | t->wrap_t << 2, palette);
-                GXColor ink = color;
+                int mix = (active & TOBJ_TEVREG_ACTIVE_COLOR_TEV) && !t->next && t == mat->tobj &&
+                          !(mat->rendermode & RENDER_VERTEX) &&
+                          (t->tev->tev0.r != t->tev->konst.r || t->tev->tev0.g != t->tev->konst.g ||
+                           t->tev->tev0.b != t->tev->konst.b);
+                if (mix) palette = Raw;
+                if (tobj_alphamap(t) == TEX_ALPHAMAP_NONE && !t->tlut) palette = Opaque;
+                vita2d_texture* image = menu_texture(t, palette);
+                GXColor ink = base;
                 if (active & TOBJ_TEVREG_ACTIVE_COLOR_TEV) {
-                    ink.r = color.r * t->tev->konst.r / 255;
-                    ink.g = color.g * t->tev->konst.g / 255;
-                    ink.b = color.b * t->tev->konst.b / 255;
+                    ink.r = base.r * t->tev->konst.r / 255;
+                    ink.g = base.g * t->tev->konst.g / 255;
+                    ink.b = base.b * t->tev->konst.b / 255;
                 }
                 if ((active & TOBJ_TEVREG_ACTIVE_ALPHA_TEV) && t->tev->alpha_c == 4)
                     ink.a = color.a * t->tev->konst.a / 255;
-                if (menu_label(t->imagedesc)) {
-                    // IA4 stores the fill/outline mix independently of coverage.
-                    // Apply coverage once, then add the animated fill contribution.
-                    CHECK(t->tev && !t->next && !t->wrap_s && !t->wrap_t);
+                if (t->next) {
+                    first_uv = v;
+                    first_ink = ink;
+                    submit(Mask, projection, v, part, image, ink);
+                } else if (tobj_colormap(t) == TEX_COLORMAP_RGB_MASK) {
+                    // ConTop mixes the teal plate with its scrolling intensity
+                    // map: both RGB and coverage use a*(1-x) + x*x.
+                    CHECK(first_uv && tobj_alphamap(t) == TEX_ALPHAMAP_ALPHA_MASK);
+                    GXColor white = {255,255,255,255};
+                    submit(BlendMask, projection, v, part, image, white);
+                    submit(Masked, projection, v, part, menu_texture(t, Inverse), first_ink);
+                    submit(MaskedAdditive, projection, v, part, menu_texture(t, Squared), white);
+                } else if (tobj_colormap(t) == TEX_COLORMAP_PASS) {
+                    CHECK(first_uv && tobj_alphamap(t) == TEX_ALPHAMAP_MODULATE);
+                    ink.a = t->tev->konst.a;
+                    submit(MultiplyMask, projection, v, part, image, ink);
+                    submit(additive ? MaskedAdditive : Masked, projection, first_uv, part,
+                           menu_texture(mat->tobj, WhiteMask), first_ink);
+                } else if (mat->rendermode & RENDER_VERTEX) {
+                    // These strips have constant RGB but varying vertex alpha.
+                    // IA4 intensity still selects black vs. the animated ink.
+                    vita2d_color_vertex* vc = vita2d_pool_memalign(n * sizeof(*vc), 16);
+                    CHECK(vc && !t->next);
+                    GXColor rgb = pt[0].color;
+                    for (unsigned j = 0; j < n; ++j) {
+                        GXColor c = pt[j].color;
+                        CHECK(c.r == rgb.r && c.g == rgb.g && c.b == rgb.b);
+                        vc[j] = (vita2d_color_vertex){v[j].x,v[j].y,v[j].z,RGBA8(c.r,c.g,c.b,c.a)};
+                    }
+                    ink.r = rgb.r * ink.r / 255;
+                    ink.g = rgb.g * ink.g / 255;
+                    ink.b = rgb.b * ink.b / 255;
+                    ink.a = 255;
+                    submit(VertexMask, projection, vc, part, NULL, ink);
+                    submit(MultiplyMask, projection, v, part, image, ink);
+                    submit(Masked, projection, v, part, image, ink);
+                } else if (mix) {
+                    // Intensity interpolates two animated colors. Apply coverage
+                    // once, then add the fill (including the IA4 word labels).
                     GXColor outline = t->tev->tev0;
+                    outline.r = base.r * outline.r / 255;
+                    outline.g = base.g * outline.g / 255;
+                    outline.b = base.b * outline.b / 255;
                     outline.a = ink.a;
-                    submit(Translucent, projection, v, part, lookup(t->imagedesc, 0, LabelOutline), outline);
+                    submit(additive ? Additive : Translucent, projection, v, part,
+                           menu_texture(t, palette == Opaque ? InverseOpaque : Inverse), outline);
                     submit(Additive, projection, v, part, image, ink);
                 } else {
-                    submit(t->next ? Mask : t == mat->tobj ? Translucent : Masked,
-                           projection, v, part, image, ink);
+                    int pass = first_uv ? Masked : Translucent;
+                    if (additive) pass = first_uv ? MaskedAdditive : Additive;
+                    submit(pass, projection, v, part, image, ink);
                 }
             }
             if (!mat->tobj) {
                 vita2d_color_vertex* v = vita2d_pool_memalign(n * sizeof(*v), 16);
                 CHECK(v);
                 for (unsigned j = 0; j < n; ++j) {
-                    CHECK(pt[j].joint < count);
                     Vec3 q;
                     C_MTXMultVec(joints[pt[j].joint], &pt[j].pos, &q);
-                    GXColor c = mat->rendermode & RENDER_VERTEX ? pt[j].color : color;
+                    GXColor c = mat->rendermode & RENDER_VERTEX ? pt[j].color : base;
                     v[j] = (vita2d_color_vertex){q.x,q.y,q.z,RGBA8(c.r,c.g,c.b,c.a)};
                 }
                 submit(VertexColor, projection, v, part, NULL, color);

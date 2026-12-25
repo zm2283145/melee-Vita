@@ -114,13 +114,17 @@ python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native
 ```
 
 After the initial save creation, `menu` skips the movie after 60 draws,
-presses Start on the standalone
-title, and checks the original selection through VS, Special Melee,
+presses Start on the standalone title, and checks the original selection
+through VS, Special Melee,
 Trophies, Options, Data, Records, 1-P, Regular Match and Stadium,
 including returns to the parent menus. `entry_us` runs from the last title presentation
-to the first menu presentation. After 60 warmup frames the guest counts
+to the first menu presentation. The log separates archive conversion and
+first-frame texture uploads from later uploads. The first 60 presentations
+give 59 warmup intervals. The guest then counts
 240 idle intervals, 660 directional navigation intervals and 1080 submenu
-transition intervals. Each button starts a 60-interval window. Audio
+transition intervals. Each button starts a 60-interval window. The 30-frame
+low uses the slowest contiguous 30 intervals within a phase, never joining
+separate visits across a phase change. Audio
 counts cover PCM output, not verification of individual sound effects.
 Use `--menu-image main`, `selected` or `vs` for separate untimed captures.
 Readback affects the live overlay in these images. Use the capture-free
@@ -136,7 +140,10 @@ character select. Unsupported destinations stop the probe.
 The renderer reads the background, panel, controls and cursor trees from
 `MnMaAll.usd`. It blends envelope matrices, applies animated image and
 color keys to the label textures and renders descriptions through SIS.
-Lighting, fog and layered materials are not a pixel match.
+Menu textures upload on first use, with one pending animation key warmed
+per frame after the first presentation. The native tint shader samples the
+animated lights and linear fog once per primitive, not per pixel. Specular
+highlights and layered materials are not a pixel match.
 
 `title.c` decodes the pinned rigid meshes and texture frames at archive load.
 Native GXM uses the animated HSD transforms, texture selection, color and

@@ -26,12 +26,17 @@ void notice_camera(Mtx44 projection);
 void title_mesh(HSD_Archive* archive, HSD_PObjDesc* polygon, int background);
 struct _HSD_TObjDesc;
 void title_texture(HSD_ImageDesc* image, struct _HSD_TObjDesc* texture);
+void menu_queue_texture(HSD_ImageDesc* image, struct _HSD_TObjDesc* texture);
+void menu_warm_texture(void);
 void title_release(void);
 void title_draw_object(HSD_DObj* object, Mtx model, float sx, float sy);
 extern unsigned title_draws, background_draws;
 extern int menu_active;
 extern unsigned menu_draws;
-void menu_draw_object(HSD_DObj* object, Mtx view, Mtx model, float sx, float sy);
+extern unsigned menu_archive_us, menu_upload_us;
+extern uint64_t menu_archive_start, menu_first_draw, menu_title_end;
+void menu_draw_object(HSD_DObj* object, Mtx view, Mtx model, float sx, float sy,
+                      HSD_LObj* lights, HSD_Fog* fog);
 void notice_material(HSD_MObj* material);
 void notice_mesh(HSD_Archive* archive, HSD_PObjDesc* polygon);
 void notice_draw_object(HSD_DObj* object, Mtx view, Mtx model);

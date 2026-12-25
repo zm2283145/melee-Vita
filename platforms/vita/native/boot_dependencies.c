@@ -650,6 +650,7 @@ void test_save_time(int done)
 }
 
 static unsigned menu_frames;
+static struct FrameCosts menu_entry_costs;
 static void capture_choice(unsigned age)
 {
     if (route_capture >= 25) {
@@ -724,35 +725,58 @@ static void menu_presented(uint64_t now)
         {MENU_KIND_STADIUM, SEL_STADIUM_TARGET, SCE_CTRL_CIRCLE},
         {MENU_KIND_1P, SEL_1P_STADIUM, SCE_CTRL_CIRCLE},
     };
-    static struct { unsigned count, worst, over20; uint64_t us; } samples[3];
+    static struct { unsigned count, worst, over20, frame, slow30, upload; uint64_t us; } samples[4];
+    static unsigned window[30], sum, run, last_phase;
     static uint64_t previous, entry;
-    static unsigned audio, nonzero, last_draws;
+    static unsigned audio, nonzero, last_draws, first_upload;
+    static unsigned last_upload;
     if (!menu_frames) {
         if (!loaded || !demo_start || gm_GetCurrentGameMode() != GM_MENU ||
             gm_GetPreviousGameMode() != GM_TITLE) fail("menu dispatch");
         entry = now - route_last;
+        menu_entry_costs.draw = costs.draw - menu_entry_costs.draw;
+        menu_entry_costs.finish = costs.finish - menu_entry_costs.finish;
+        menu_entry_costs.submit = costs.submit - menu_entry_costs.submit;
+        first_upload = menu_upload_us;
+        if (menu_title_end < route_last || menu_archive_start < menu_title_end ||
+            menu_first_draw < menu_archive_start + menu_archive_us || now < menu_first_draw)
+            fail("menu entry clock");
         audio = movie_audio.blocks;
         nonzero = movie_audio.nonzero;
     }
     ++menu_frames;
     card_buttons = 0;
-    if (menu_frames == 1) report("MENU GS_MENU");
     if (card_route == 11) return;
     if (menu_frames == 60) memset(&costs, 0, sizeof(costs));
     if (menu_frames > 60 && last_draws == menu_draws) fail("no menu draws");
     last_draws = menu_draws;
     unsigned elapsed = menu_frames > 300 ? menu_frames - 300 : 0;
     unsigned step = elapsed / 60 % ARRAY_SIZE(steps);
-    if (menu_frames > 60) {
+    if (menu_frames > 1 && !route_capture) {
         unsigned button = elapsed ? steps[(elapsed - 1) / 60 % ARRAY_SIZE(steps)].button : 0;
         unsigned phase = !button ? 0 : (button == SCE_CTRL_CROSS || button == SCE_CTRL_CIRCLE) ? 2 : 1;
-        uint64_t us = now - previous;
+        if (menu_frames <= 60) phase = 3;
+        if (phase != last_phase) sum = run = 0;
+        last_phase = phase;
+        if (now <= previous) fail("menu presentation clock");
+        unsigned us = now - previous;
+        unsigned slot = run % ARRAY_SIZE(window);
+        if (run >= ARRAY_SIZE(window)) sum -= window[slot];
+        window[slot] = us;
+        sum += us;
+        if (++run >= ARRAY_SIZE(window) && sum > samples[phase].slow30)
+            samples[phase].slow30 = sum;
         samples[phase].us += us;
         ++samples[phase].count;
-        if (us > samples[phase].worst) samples[phase].worst = us;
+        if (us > samples[phase].worst) {
+            samples[phase].worst = us;
+            samples[phase].frame = menu_frames;
+            samples[phase].upload = menu_upload_us - last_upload;
+        }
         if (us > 20000) ++samples[phase].over20;
     }
     previous = now;
+    last_upload = menu_upload_us;
     if (menu_frames >= 300 && elapsed % 60 < 3) {
         if (elapsed % 60 == 0 && (mn_804A04F0.cur_menu != steps[step].menu ||
             mn_804A04F0.hovered_selection != steps[step].selection)) {
@@ -776,16 +800,25 @@ static void menu_presented(uint64_t now)
     snprintf(line, sizeof(line), "MENU entry_us=%llu draws=%u audio_blocks=%u nonzero=%u",
              (unsigned long long)entry, menu_draws, blocks, audible);
     report(line);
+    snprintf(line, sizeof(line), "MENU exit_us=%u preload_us=%u setup_us=%u first_draw_present_us=%u",
+             (unsigned)(menu_title_end - route_last), (unsigned)(menu_archive_start - menu_title_end),
+             (unsigned)(menu_first_draw - menu_archive_start - menu_archive_us),
+             (unsigned)(route_last + entry - menu_first_draw));
+    report(line);
+    snprintf(line, sizeof(line), "MENU archive_us=%u first_upload_us=%u later_upload_us=%u draw_us=%u finish_us=%u submit_us=%u",
+             menu_archive_us, first_upload, menu_upload_us - first_upload,
+             (unsigned)menu_entry_costs.draw, (unsigned)menu_entry_costs.finish, (unsigned)menu_entry_costs.submit);
+    report(line);
     unsigned intervals = menu_frames - 60;
     snprintf(line, sizeof(line), "MENU us/frame draw=%u finish=%u overlay=%u submit=%u audio=%u wait=%u",
              (unsigned)(costs.draw/intervals), (unsigned)(costs.finish/intervals), (unsigned)(costs.overlay/intervals),
              (unsigned)(costs.submit/intervals), (unsigned)(costs.audio/intervals), (unsigned)(costs.wait/intervals));
     report(line);
-    static const char* const names[] = {"idle", "navigation", "transition"};
-    for (int i = 0; i < 3; ++i) {
-        snprintf(line, sizeof(line), "MENU %s intervals=%u us=%llu worst_us=%u over20=%u",
+    static const char* const names[] = {"idle", "navigation", "transition", "warmup"};
+    for (unsigned i = 0; i < ARRAY_SIZE(samples); ++i) {
+        snprintf(line, sizeof(line), "MENU %s intervals=%u us=%llu worst_us=%u over20=%u frame=%u slow30_us=%u upload_us=%u",
                  names[i], samples[i].count, (unsigned long long)samples[i].us,
-                 samples[i].worst, samples[i].over20);
+                 samples[i].worst, samples[i].over20, samples[i].frame, samples[i].slow30, samples[i].upload);
         report(line);
     }
     AIReset();
@@ -978,6 +1011,7 @@ void test_presented(uint64_t now)
         }
         recent[presents % 30] = now;
         route_last = now;
+        if (card_route >= 10) menu_entry_costs = costs;
         if (save_start && !save_frame) save_frame = now;
         if (route_capture && route_capture < 25) capture_choice(age);
         card_buttons = 0;

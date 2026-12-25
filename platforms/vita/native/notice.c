@@ -23,6 +23,9 @@
 #define CHECK(x) do { if (!(x)) OSPanic(__FILE__, __LINE__, #x); } while (0)
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 int draw_overlay(uint64_t now);
+static HSD_Fog* world_fog;
+static HSD_LObj* world_lights;
+uint64_t menu_archive_start, menu_first_draw, menu_title_end;
 
 // The stock notice has 13 polygons. Convert the indexed DAT streams once,
 // before HSD loads the objects; the renderer never walks a command stream.
@@ -227,7 +230,7 @@ void notice_draw_object(HSD_DObj* d, Mtx view, Mtx model)
     unsigned i = 0;
     while (i < loaded && meshes[i].key != p->display) ++i;
     if (menu_active && i == loaded) {
-        menu_draw_object(d, view, model, scale_x, scale_y);
+        menu_draw_object(d, view, model, scale_x, scale_y, world_lights, world_fog);
         return;
     }
     CHECK(i < loaded && !p->next && m->mat);
@@ -323,10 +326,8 @@ void notice_glyph(Mtx view, GXColor color, unsigned glyph, float l, float t, flo
     ++glyphs;
 }
 
-// Lighting and fog apply to the title's world pass, not the movie quad.
+// Lighting and fog apply to the world pass, not the movie quad.
 static HSD_CObj* world_camera;
-static HSD_Fog* world_fog;
-static HSD_LObj* world_lights;
 
 void notice_fog(HSD_CObj* camera, HSD_Fog* fog)
 {
@@ -349,6 +350,7 @@ void notice_begin(void)
     world_fog = NULL;
     world_lights = NULL;
     started = sceKernelGetProcessTimeWide();
+    if (menu_active && !menu_first_draw) menu_first_draw = started;
     objects = glyphs = 0;
     vita2d_start_drawing();
     vita2d_clear_screen();
@@ -508,6 +510,7 @@ void notice_present(void)
     vita2d_end_drawing();
     vita2d_wait_rendering_done();
     CHARGE(finish, fence);
+    if (menu_active && started != menu_first_draw) menu_warm_texture();
     MARK(swap);
     vita2d_swap_buffers();
     CHECK(!sceGxmDisplayQueueFinish());
@@ -534,4 +537,5 @@ void notice_finish(void)
     // GM_MENU reloads the card icon after the previous scene heap is gone.
     while (materials) vita2d_free_texture(textures[--materials].image);
     while (loaded) meshes[--loaded] = (Mesh){0};
+    if (card_route >= 10 && !menu_first_draw) menu_title_end = sceKernelGetProcessTimeWide();
 }

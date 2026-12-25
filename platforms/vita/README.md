@@ -211,7 +211,15 @@ The menu also uses the smaller target for the background only. On the
 hardware live route, `MENU LIVE` reports window totals for rendering,
 display retirement and mixing. `background` counts background passes and
 `reduced` counts passes submitted before the upscale. Exclude `mixed=1`
-windows when timing one menu. `probe_us` excludes the earlier backdrop wait.
+windows when timing one menu. `finish` includes `backdrop_wait_us` and
+`gpu_wait_us` (waiting to reuse the previous frame's geometry and backdrop).
+The live menu leaves scanout queued until teardown. `probe_us` excludes the
+earlier backdrop wait. Returning from the menu starts a new title window.
+
+Periodic live title and menu rows are written in pairs on a worker.
+`prev_write_us` measures the previous pair's file I/O, not time to subtract
+from this frame. `log_wait_us` measures the game thread's wait to reuse the
+single snapshot, including worker setup on the first submission.
 
 The live menu can mix up to 50 ms ahead into six 10 ms stereo PCM slots.
 `MENU PCM` counts completed output calls, silent packets, samples at either

@@ -26,6 +26,7 @@
 #ifdef DIRECT_NOTICE
 #include "notice.h"
 #include <psp2/kernel/cpu.h>
+#include <psp2/kernel/threadmgr.h>
 #include <melee/gm/gmopening.h>
 #include <melee/mn/mnmain.h>
 #include <melee/gr/grdatfiles.h>
@@ -64,11 +65,66 @@ int test_group(int bank, int entry, int first, int count, int bytes);
 void vita_launch(int argc, char** argv);
 #include <melee/gm/startup.inc>
 
-static void report(const char* message)
+static void write_report(const char* message)
 {
     FILE* log = fopen("ux0:data/MLNAT0001.txt", "a");
     if (!log || fprintf(log, "%s\n", message) < 0 || fclose(log))
         sceKernelExitProcess(1);
+}
+
+#ifdef DIRECT_NOTICE
+// A single outstanding snapshot bounds both memory and storage backlog.
+static struct {
+    SceUID ready, done;
+    bool pending;
+    unsigned write_us;
+    char text[768];
+} telemetry;
+
+static int telemetry_worker(SceSize size, void* args)
+{
+    for (;;) {
+        if (sceKernelWaitSema(telemetry.ready, 1, NULL) < 0) sceKernelExitProcess(1);
+        uint64_t before = sceKernelGetProcessTimeWide();
+        write_report(telemetry.text);
+        telemetry.write_us = sceKernelGetProcessTimeWide() - before;
+        if (sceKernelSignalSema(telemetry.done, 1) < 0) sceKernelExitProcess(1);
+    }
+}
+
+static void flush_report(void)
+{
+    if (!telemetry.pending) return;
+    if (sceKernelWaitSema(telemetry.done, 1, NULL) < 0) sceKernelExitProcess(1);
+    telemetry.pending = false;
+}
+
+static void queue_report(const char* first, const char* second)
+{
+    uint64_t before = sceKernelGetProcessTimeWide();
+    if (!telemetry.ready) {
+        telemetry.ready = sceKernelCreateSema("Log ready", 0, 0, 1, NULL);
+        telemetry.done = sceKernelCreateSema("Log done", 0, 0, 1, NULL);
+        SceUID id = sceKernelCreateThread("Live log", telemetry_worker, 0x10000100, 0x10000, 0, 0, NULL);
+        if (telemetry.ready < 0 || telemetry.done < 0 || id < 0 ||
+            sceKernelStartThread(id, 0, NULL) < 0) sceKernelExitProcess(1);
+    }
+    flush_report();
+    unsigned wait = sceKernelGetProcessTimeWide() - before;
+    int n = snprintf(telemetry.text, sizeof(telemetry.text),
+                     "%s prev_write_us=%u log_wait_us=%u\n%s", first, telemetry.write_us, wait, second);
+    if (n < 0 || (size_t)n >= sizeof(telemetry.text) ||
+        sceKernelSignalSema(telemetry.ready, 1) < 0) sceKernelExitProcess(1);
+    telemetry.pending = true;
+}
+#endif
+
+static void report(const char* message)
+{
+#ifdef DIRECT_NOTICE
+    flush_report();
+#endif
+    write_report(message);
 }
 
 static void fail(const char* where)
@@ -713,6 +769,7 @@ static void add_cost(struct OpeningTimes* t)
     t->draw += opening_times.draw;
     t->finish += opening_times.finish;
     t->backdrop_wait += opening_times.backdrop_wait;
+    t->gpu_wait += opening_times.gpu_wait;
     t->submit += opening_times.submit;
     t->ticks += opening_times.ticks;
     t->packets += opening_times.packets;
@@ -741,6 +798,14 @@ static void live_sample(uint64_t now, unsigned delta)
     static unsigned frames, peak, batch, previous, previous_audio, layers;
     static unsigned consumed, bypassed;
     unsigned phase = live_start ? 4 : background_draws ? 3 : gm_804D67EC >= 5130 ? 2 : 1;
+    if (!delta) {
+        start = now;
+        audio = costs.audio;
+        previous_audio = vita_audio_frames();
+        frames = peak = batch = 0;
+        t = (struct OpeningTimes){0};
+        return;
+    }
     bool mixed = phase != previous || layers != opening_times.layers;
     if (!start) {
         start = now - delta;
@@ -763,7 +828,8 @@ static void live_sample(uint64_t now, unsigned delta)
              t.packets, t.skipped, t.read, t.prepare, t.decode, t.upload, t.wait, t.draw, t.finish, t.submit,
              (unsigned long long)(costs.audio-audio), blocks-previous_audio, sceKernelGetCpuId(), t.cpu,
              mixed, opening_times.layers, opening_times.probe);
-    report(line);
+    bool periodic = phase == 4 && !mixed && t.passes && !t.packets && !t.repeated;
+    if (!periodic) report(line);
     if (phase == 4 && previous != 4) {
         if (consumed + bypassed > movie_packets) fail("movie packet accounting");
         snprintf(line, sizeof(line), "VIDEO requested=%u consumed=%u skipped=%u pending=%u",
@@ -776,9 +842,11 @@ static void live_sample(uint64_t now, unsigned delta)
         report(line);
     }
     if (t.passes) {
-        snprintf(line, sizeof(line), "TITLE CPU us background=%u bands=%u glow=%u lettering=%u hud=%u passes=%u culled=%u backdrop_wait_us=%u",
+        char cpu[224];
+        snprintf(cpu, sizeof(cpu), "TITLE CPU us background=%u bands=%u glow=%u lettering=%u hud=%u passes=%u culled=%u backdrop_wait_us=%u",
                  t.background, t.bands, t.glow, t.lettering, t.hud, t.passes, t.culled, t.backdrop_wait);
-        report(line);
+        if (periodic) queue_report(line, cpu);
+        else report(cpu);
     }
     previous = phase;
     layers = opening_times.layers;
@@ -919,7 +987,9 @@ static void live_menu_sample(uint64_t now)
     static struct OpeningTimes t;
     static uint64_t start, previous, audio;
     static unsigned frames, peak, kind;
-    if (!start) {
+    if (menu_frames == 1) {
+        t = (struct OpeningTimes){0};
+        frames = peak = 0;
         start = previous = now;
         audio = costs.audio;
         kind = mn_804A04F0.cur_menu;
@@ -939,15 +1009,15 @@ static void live_menu_sample(uint64_t now)
     char line[384];
     snprintf(line, sizeof(line),
              "MENU LIVE kind=%u mixed=%d frames=%u us=%llu peak=%u ticks=%u draw=%u finish=%u "
-             "backdrop_wait_us=%u swap=%u passes=%u background=%u reduced=%u probe_us=%u audio_us=%llu",
+             "backdrop_wait_us=%u gpu_wait_us=%u swap=%u passes=%u background=%u reduced=%u probe_us=%u audio_us=%llu",
              kind, mixed, frames, (unsigned long long)(now-start), peak, t.ticks, t.draw, t.finish,
-             t.backdrop_wait, t.submit, t.passes, t.background_passes, t.reduced_passes,
+             t.backdrop_wait, t.gpu_wait, t.submit, t.passes, t.background_passes, t.reduced_passes,
              opening_times.probe, (unsigned long long)(costs.audio-audio));
-    report(line);
-    snprintf(line, sizeof(line),
+    char sound[224];
+    snprintf(sound, sizeof(sound),
              "MENU PCM blocks=%u silent=%u rail_samples=%u peak=%u late=%u max_gap_us=%u starved=%u max_wait_us=%u",
              pcm.blocks, pcm.silent, pcm.clipped, pcm.peak, pcm.late, pcm.max_gap_us, pcm.starved, pcm.max_wait_us);
-    report(line);
+    queue_report(line, sound);
     start = now;
     audio = reset_costs ? 0 : costs.audio;
     kind = mn_804A04F0.cur_menu;
@@ -1008,7 +1078,7 @@ static void menu_presented(uint64_t now)
         if (card_route == 3) {
             if (gm_GetPreviousGameMode() != GM_TITLE && gm_GetPreviousGameMode() != GM_OPENING_MV)
                 fail("live menu source");
-            report("LIVE main menu");
+            queue_report("MENU timing start", "LIVE main menu");
         } else if (!loaded || !demo_start || gm_GetPreviousGameMode() != GM_TITLE) fail("menu dispatch");
         entry = now - route_last;
         menu_entry_costs.draw = costs.draw - menu_entry_costs.draw;
@@ -1253,6 +1323,12 @@ void test_presented(uint64_t now)
         if (menu_active) {
             menu_presented(now);
             return;
+        }
+        if (card_route == 3 && menu_frames) {
+            menu_frames = 0;
+            menu_title_end = menu_first_draw = 0;
+            route_last = 0;
+            live_sample(now, 0);
         }
         unsigned age = presents - since;
         if (demo_start) {

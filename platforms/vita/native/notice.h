@@ -58,7 +58,7 @@ struct OpeningTimes {
     unsigned ticks, packets, skipped, cpu;
     unsigned background, bands, glow, lettering, hud, passes, culled;
     unsigned background_passes, reduced_passes, reduced_rays;
-    unsigned probe, layers, backdrop_wait;
+    unsigned probe, layers, backdrop_wait, gpu_wait;
     unsigned unique, repeated, superseded, hidden;
 };
 void opening_codec(int stage, int code);

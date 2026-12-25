@@ -364,9 +364,16 @@ static void retire_frame(void)
 
 void notice_begin(void)
 {
-    // The display callback waits on this scene's render sync object. Retire it
-    // before recycling the Vita2D pool or returning any movie image to the worker.
-    retire_frame();
+    if (queued && menu_active && card_route == 3) {
+        // The GPU owns the pool and backdrop; the display callback only needs
+        // the scanout buffer. Leave its vblank queued until scene teardown.
+        uint64_t before = sceKernelGetProcessTimeWide();
+        vita2d_wait_rendering_done();
+        opening_times.gpu_wait = sceKernelGetProcessTimeWide() - before;
+        opening_times.finish += opening_times.gpu_wait;
+    } else {
+        retire_frame();
+    }
     if (card_route == 3) live_movie_update();
     world_camera = NULL;
     world_fog = NULL;

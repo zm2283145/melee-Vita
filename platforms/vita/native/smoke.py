@@ -592,7 +592,10 @@ def launch(args, root, data, command, env, mode, route):
                     if (not windows or len(windows) != len(pcm)
                             or not any(int(row["background"]) > 0 and row["background"] == row["reduced"]
                                        for row in windows if row["kind"] == "0" and row["mixed"] == "0")
-                            or any(int(row["audio_us"]) >= 2**32 for row in windows)
+                            or any(not {"prev_write_us", "log_wait_us", "gpu_wait_us"} <= row.keys()
+                                   or int(row["audio_us"]) >= 2**32
+                                   or int(row["gpu_wait_us"]) + int(row["backdrop_wait_us"]) > int(row["finish"])
+                                   for row in windows)
                             or not any(re.match(r"MENU PCM blocks=[1-9]\d* .*peak=[1-9]", row) for row in pcm)):
                         reason = "invalid menu rendering or PCM diagnostics"
                         break

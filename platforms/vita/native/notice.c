@@ -26,6 +26,9 @@
 #define CHECK(x) do { if (!(x)) OSPanic(__FILE__, __LINE__, #x); } while (0)
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 int draw_overlay(uint64_t now);
+static HSD_Fog* world_fog;
+static HSD_LObj* world_lights;
+uint64_t menu_archive_start, menu_first_draw, menu_title_end;
 
 // The stock notice has 13 polygons. Convert the indexed DAT streams once,
 // before HSD loads the objects; the renderer never walks a command stream.
@@ -132,7 +135,7 @@ static unsigned texture_index(HSD_TObj* t)
 
 static vita2d_texture* mark_texture;
 
-void notice_material(HSD_MObj* m)
+static void card_material(HSD_MObj* m)
 {
     HSD_TObj* t = m->tobj;
     if (!t) return;
@@ -169,6 +172,11 @@ void notice_material(HSD_MObj* m)
     textures[materials].source = im;
     textures[materials].mode = texture_mode(t);
     textures[materials++].image = image;
+}
+
+void notice_material(HSD_MObj* m)
+{
+    if (!mark_texture && !menu_active) card_material(m);
 }
 
 void notice_init(void)
@@ -227,6 +235,10 @@ void notice_draw_object(HSD_DObj* d, Mtx view, Mtx model)
     HSD_TObj* t = m->tobj;
     unsigned i = 0;
     while (i < loaded && meshes[i].key != p->display) ++i;
+    if (menu_active && i == loaded) {
+        menu_draw_object(d, view, model, scale_x, scale_y, world_lights, world_fog);
+        return;
+    }
     CHECK(i < loaded && !p->next && m->mat);
     Mesh* mesh = &meshes[i];
     Mtx joints[4], node;
@@ -253,6 +265,7 @@ void notice_draw_object(HSD_DObj* d, Mtx view, Mtx model)
     GXColor c = m->mat->diffuse;
     c.a = m->mat->alpha * 255 + 0.5f;
     if (t) {
+        if (menu_active && texture_index(t) == materials) card_material(m);
         i = texture_index(t);
         CHECK(i < materials);
         vita2d_texture_vertex* v = vertices(mesh->count * sizeof(*v));
@@ -319,10 +332,8 @@ void notice_glyph(Mtx view, GXColor color, unsigned glyph, float l, float t, flo
     ++glyphs;
 }
 
-// Lighting and fog apply to the title's world pass, not the movie quad.
+// Lighting and fog apply to the world pass, not the movie quad.
 static HSD_CObj* world_camera;
-static HSD_Fog* world_fog;
-static HSD_LObj* world_lights;
 
 void notice_fog(HSD_CObj* camera, HSD_Fog* fog)
 {
@@ -361,6 +372,7 @@ void notice_begin(void)
     world_fog = NULL;
     world_lights = NULL;
     started = sceKernelGetProcessTimeWide();
+    if (menu_active && !menu_first_draw) menu_first_draw = started;
     objects = glyphs = 0;
     title_begin();
     vita2d_clear_screen();
@@ -695,6 +707,7 @@ void notice_present(void)
     }
     CHARGE(finish, fence);
     uint64_t end_finish = sceKernelGetProcessTimeWide();
+    if (menu_active && started != menu_first_draw) menu_warm_texture();
     MARK(swap);
     vita2d_swap_buffers();
     if (overlap) queued = true;
@@ -725,5 +738,13 @@ void notice_finish(void)
 {
     retire_frame();
     if (!movie_frame && mark_texture) close_title();
+    if (menu_active) {
+        title_release();
+        menu_active = 0;
+    }
     if (!card_route) CHECK(frames == 278 && objects && glyphs && loaded == 13);
+    // GM_MENU reloads the card icon after the previous scene heap is gone.
+    while (materials) vita2d_free_texture(textures[--materials].image);
+    while (loaded) meshes[--loaded] = (Mesh){0};
+    if ((card_route >= 10 || card_route == 3) && !menu_first_draw) menu_title_end = sceKernelGetProcessTimeWide();
 }

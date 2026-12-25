@@ -56,11 +56,13 @@ lines of text, both choices, selection, border and overlay in `dispatch\card.png
 Append `--card-route live` to the direct `--boot-dispatch` smoke command
 for Vita input (left/right, Cross or Start to confirm; Circle is not cancel).
 The live guest holds the animated title after natural playback or the
-original Start skip, without entering the unfinished demo or menu. The
+original Start skip. Press Start again to enter the native main menu. The
 harness stops after 600 title presentations (150-second timeout). Use
 `--card-route live-load` for the same guest with the isolated retained card
 and the ISO under `ux0:data/melee`. It requires natural playback unless
 `--live-start` requests Start after 60 movie draws and checks the skip.
+`--live-menu` adds a second Start after 600 title presentations and runs
+the navigation sweep below on the same live route.
 `--card-route yes`, `no` and `error` replay buttons
 before PAD mapping. No declines creation, retries from the warning, then
 continues without saving. Error opens a missing file without create flags.
@@ -122,7 +124,9 @@ finish rendering and presentation before reading the framebuffer.
 
 For a separate diagnostic run, add `--title-probe` to `live-load` or `live`
 (optional fourth route byte: bit 0 probes, bit 1 scripts Start on a retained
-save; omitted means neither). After 60 held-title presentations the guest
+save, bit 2 runs the automated menu sweep). For manual menu testing use
+`03 00 00 03` to skip the movie, wait for the probe and press Start yourself.
+After 60 held-title presentations the guest
 replays one frame's title geometry offscreen without the HUD, using the
 same split resolution as the display. `passes` counts source draws, not
 the extra upscale. `wait_us` includes both render waits where applicable.
@@ -166,6 +170,48 @@ and return to title are not covered. The item task cannot run in this test.
 after the preload request; `slow30_us` is the longest 30-interval window.
 `to_setup_us` measures from the last title presentation to that VS boundary,
 not a gameplay frame. No gameplay FPS is reported.
+
+### Main menu
+
+Use the direct `-BootDispatch` build and the same isolated opening save:
+
+```powershell
+python platforms\vita\native\smoke.py D:\Claude\Vita3K\app_new build-vita\native\dispatch\native.vpk --boot-dispatch --iso D:\Claude\Vita3K\GALE01.iso --card-route menu
+```
+
+After the initial save creation, `menu` skips the movie after 60 draws,
+presses Start on the standalone title, and checks the original selection
+through VS, Special Melee,
+Trophies, Options, Data, Records, 1-P, Regular Match and Stadium,
+including returns to the parent menus. `entry_us` runs from the last title presentation
+to the first menu presentation. The log separates archive conversion and
+first-frame texture uploads from later uploads. The first 60 presentations
+give 59 warmup intervals. The guest then counts
+240 idle intervals, 1260 directional navigation intervals and 1080 submenu
+transition intervals. Each button starts a 60-interval window. The 30-frame
+low uses the slowest contiguous 30 intervals within a phase, never joining
+separate visits across a phase change. Audio
+counts cover PCM output, not verification of individual sound effects.
+Use `--menu-image main`, `selected`, `vs`, `special-preview`, `special`,
+`single-button`, `lightning` or `slomo` for separate untimed captures. The navigation sweep
+checks all ten Special Melee selections and wraps back to Camera Mode.
+Readback affects the live overlay in these images. Use the capture-free
+`MENU` log for timing. The original menu autosaves power time to the
+disposable card; the harness checks the retained save stays unchanged.
+
+`--card-route menu-live` skips the movie but leaves Start and menu input
+to the player. Use the D-pad, Cross to confirm and Circle to go back.
+The harness timeout still applies. This build includes the shared
+`mnmain` screens, not separate screens such as Rules, Name Entry or
+character select. Confirm is disabled for these destinations.
+
+The renderer reads the background, panel, controls and cursor trees from
+`MnMaAll.usd`. It blends envelope matrices, applies animated image and
+color keys to the label textures and renders descriptions through SIS.
+Menu textures upload on first use, with one pending animation key warmed
+per frame after the first presentation. The native tint shader samples the
+animated lights and linear fog once per primitive, not per pixel. Specular
+highlights and layered materials are not a pixel match.
 
 `title.c` decodes the pinned rigid meshes and texture frames at archive load.
 Native GXM uses the animated HSD transforms, texture selection, color and

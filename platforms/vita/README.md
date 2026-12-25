@@ -127,7 +127,9 @@ low uses the slowest contiguous 30 intervals within a phase, never joining
 separate visits across a phase change. Audio
 counts cover PCM output, not verification of individual sound effects.
 Use `--menu-image main`, `selected`, `vs`, `special-preview`, `special`,
-`single-button`, `lightning` or `slomo` for separate untimed captures. The navigation sweep
+`single-button`, `lightning` or `slomo` for separate untimed captures.
+`main-80`, `main-100` and `main-120` sample the animated preview scan and
+check that the right side of the label stays visible. The navigation sweep
 checks all ten Special Melee selections and wraps back to Camera Mode.
 Readback affects the live overlay in these images. Use the capture-free
 `MENU` log for timing. The original menu autosaves power time to the

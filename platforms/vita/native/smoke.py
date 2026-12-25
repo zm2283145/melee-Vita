@@ -350,8 +350,17 @@ def check_menu_frame(frame, state):
             if ink < 150:
                 return f"missing Special Melee row {row}"
         return None
+    if state.startswith("main-"):
+        state = "main"
     if state not in ("main", "selected"):
         return None
+    # Right half of Regular Match / Special Melee, where a missing alpha
+    # endpoint made the last word disappear during the preview scan.
+    top = 202 if state == "main" else 254
+    ink = sum(min(frame[i], frame[i + 1]) > 115 for y in range(top, top + 19)
+              for i in range(4 * (960 * y + 717), 4 * (960 * y + 764), 4))
+    if ink < 100:
+        return "missing right-hand preview text"
     one, vs = patch(279, 160), patch(228, 216)
     selected, idle = (one, vs) if state == "main" else (vs, one)
     if selected[0] < 220 or selected[1] < 160 or selected[2] > 45:
@@ -711,7 +720,8 @@ def launch(args, root, data, command, env, mode, route):
 
 
 CARD_ROUTES = ("capture", "yes", "no", "live", "error", "seed", "load", "corrupt", "demo", "demo-full", "menu", "menu-live")
-MENU_IMAGES = ("main", "selected", "vs", "special-preview", "special", "single-button", "lightning", "slomo")
+MENU_IMAGES = ("main", "selected", "vs", "special-preview", "special", "single-button", "lightning", "slomo",
+               "main-80", "main-100", "main-120")
 MOVIE_IMAGES = ("video", "mark", "model", "slide", "title")
 
 if __name__ == "__main__":

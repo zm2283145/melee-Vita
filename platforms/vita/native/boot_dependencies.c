@@ -650,7 +650,7 @@ void test_save_time(int done)
 }
 
 static unsigned menu_frames;
-static const unsigned menu_capture_frames[] = {60, 330, 390, 510, 570, 990, 1050, 1110};
+static const unsigned menu_capture_frames[] = {60, 330, 390, 510, 570, 990, 1050, 1110, 80, 100, 120};
 static struct FrameCosts menu_entry_costs;
 static void capture_choice(unsigned age)
 {

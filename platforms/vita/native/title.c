@@ -158,7 +158,7 @@ void title_release(void)
     memset(models, 0, sizeof(models));
 }
 
-enum { Raw, Opaque, WhiteMask, SkyMask, SkyBlue, SkyRed, Inverse, InverseOpaque, Squared };
+enum { Raw, Opaque, WhiteMask, SkyMask, SkyBlue, SkyRed, Inverse, InverseOpaque, Squared, InverseAlpha };
 
 // Draw descriptor order in the pinned Rev 2 TtlMoji and TtlBg trees.
 enum {
@@ -213,6 +213,7 @@ static void load_texture(HSD_ImageDesc* im, HSD_TObjDesc* tex, unsigned palette)
         unsigned x = pixels[i] & 255;
         if (palette == Opaque || palette == InverseOpaque) pixels[i] |= 0xff000000u;
         if (palette == WhiteMask) pixels[i] |= 0xffffff;
+        if (palette == InverseAlpha) pixels[i] ^= 0xff000000u;
         if (palette == Inverse || palette == InverseOpaque) pixels[i] ^= 0xffffff;
         if (palette == Squared) {
             unsigned y = (x*x + 127)/255;
@@ -290,7 +291,7 @@ static vita2d_texture* menu_texture(HSD_TObj* t, unsigned palette)
 
 // Title letters and background layers have independent mask and color UVs.
 // Keep coverage in destination alpha between the two native GXM draws.
-enum { Mask, MultiplyMask, BlendMask, Masked, Translucent, Additive, MaskedAdditive,
+enum { Mask, MultiplyMask, AddMask, BlendMask, Masked, Translucent, Additive, MaskedAdditive,
        VertexColor, VertexMask, PassCount };
 extern const SceGxmProgram texture_v_gxp_start, texture_tint_f_gxp_start;
 extern const SceGxmProgram color_v_gxp_start, color_f_gxp_start;
@@ -328,7 +329,8 @@ static void programs(int color)
             .alphaFunc = SCE_GXM_BLEND_FUNC_ADD,
             .alphaSrc = i == MultiplyMask ? SCE_GXM_BLEND_FACTOR_DST_ALPHA :
                         i == BlendMask ? SCE_GXM_BLEND_FACTOR_SRC_ALPHA : SCE_GXM_BLEND_FACTOR_ONE,
-            .alphaDst = i == BlendMask ? SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : SCE_GXM_BLEND_FACTOR_ZERO,
+            .alphaDst = i == AddMask ? SCE_GXM_BLEND_FACTOR_ONE :
+                        i == BlendMask ? SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : SCE_GXM_BLEND_FACTOR_ZERO,
             .colorFunc = SCE_GXM_BLEND_FUNC_ADD,
             .colorSrc = masked ? SCE_GXM_BLEND_FACTOR_DST_ALPHA : SCE_GXM_BLEND_FACTOR_SRC_ALPHA,
             .colorDst = additive ? SCE_GXM_BLEND_FACTOR_ONE :
@@ -449,6 +451,11 @@ void menu_draw_object(HSD_DObj* object, Mtx view, Mtx model, float sx, float sy,
     GXColor color = mat->mat->diffuse;
     color.a = mat->mat->alpha * 255 + 0.5f;
     if (!color.a) return;
+    // ConTop retracts its glints to 1e-5. HSD clamps animated scales to
+    // 1e-3, leaving subpixel strips that can still hit a GXM sample.
+    if (mat->tobj && mat->tobj->imagedesc->width == 8 && mat->tobj->imagedesc->height == 32 &&
+        mat->tobj->wrap_s == GX_MIRROR && fabsf(HSD_JObjGetScaleY(HSD_JObjGetCurrent())) <= 1e-3f)
+        return;
     if (!vertex[0]) {
         programs(0);
         programs(1);
@@ -504,7 +511,8 @@ void menu_draw_object(HSD_DObj* object, Mtx view, Mtx model, float sx, float sy,
                 if (t->next) {
                     first_uv = v;
                     first_ink = ink;
-                    submit(Mask, projection, v, part, image, ink);
+                    if (tobj_colormap(t->next) != TEX_COLORMAP_PASS)
+                        submit(Mask, projection, v, part, image, ink);
                 } else if (tobj_colormap(t) == TEX_COLORMAP_RGB_MASK) {
                     // ConTop mixes the teal plate with its scrolling intensity
                     // map: both RGB and coverage use a*(1-x) + x*x.
@@ -514,11 +522,26 @@ void menu_draw_object(HSD_DObj* object, Mtx view, Mtx model, float sx, float sy,
                     submit(Masked, projection, v, part, menu_texture(t, Inverse), first_ink);
                     submit(MaskedAdditive, projection, v, part, menu_texture(t, Squared), white);
                 } else if (tobj_colormap(t) == TEX_COLORMAP_PASS) {
-                    CHECK(first_uv && tobj_alphamap(t) == TEX_ALPHAMAP_MODULATE);
-                    ink.a = t->tev->konst.a;
-                    submit(MultiplyMask, projection, v, part, image, ink);
-                    submit(additive ? MaskedAdditive : Masked, projection, first_uv, part,
-                           menu_texture(mat->tobj, WhiteMask), first_ink);
+                    CHECK(first_uv && tobj_alphamap(t) == TEX_ALPHAMAP_MODULATE &&
+                          (active & TOBJ_TEVREG_ACTIVE_ALPHA_TEV) &&
+                          t->tev->alpha_a == TOBJ_TEV_CA_TEX0_A && t->tev->alpha_b == TOBJ_TEV_CA_KONST_A &&
+                          t->tev->alpha_c == GX_CA_TEXA && t->tev->alpha_d == GX_CA_ZERO);
+                    // ConTop animates both ends of the scan: (1-x)*tev0.a + x*konst.a.
+                    // Apply the word mask only after combining the two endpoints.
+                    vita2d_texture* words = menu_texture(mat->tobj, WhiteMask);
+                    if (t->tev->tev0.a == t->tev->konst.a) {
+                        first_ink.a = (first_ink.a * t->tev->konst.a + 127) / 255;
+                        submit(additive ? Additive : Translucent, projection, first_uv, part, words, first_ink);
+                    } else {
+                        ink.a = t->tev->konst.a;
+                        submit(Mask, projection, v, part, image, ink);
+                        if (t->tev->tev0.a) {
+                            ink.a = t->tev->tev0.a;
+                            submit(AddMask, projection, v, part, menu_texture(t, InverseAlpha), ink);
+                        }
+                        submit(MultiplyMask, projection, first_uv, part, words, first_ink);
+                        submit(additive ? MaskedAdditive : Masked, projection, first_uv, part, words, first_ink);
+                    }
                 } else if (mat->rendermode & RENDER_VERTEX) {
                     // These strips have constant RGB but varying vertex alpha.
                     // IA4 intensity still selects black vs. the animated ink.

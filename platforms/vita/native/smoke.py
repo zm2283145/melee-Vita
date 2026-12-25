@@ -533,6 +533,7 @@ def title_probe_complete(lines):
     groups, passes, submit, wait, total = zip(*(map(int, row.groups()) for row in rows))
     full, clear, foreground, sky, rays, background, repeat = passes
     return (groups == (7, 0, 1, 2, 4, 6, 7) and clear == 0 and min(foreground, sky, rays) > 0
+            and f"TITLE TARGET background={background} reduced={background} reduced_rays={rays}" in lines
             and full == repeat == foreground + background and background == sky + rays
             and all(a + b == c > 0 for a, b, c in zip(submit, wait, total)))
 
@@ -585,6 +586,15 @@ def launch(args, root, data, command, env, mode, route):
                         return 0
                     if "LIVE main menu" not in lines:
                         reason = "missing live menu"
+                        break
+                    windows = [dict(re.findall(r"(\w+)=(\d+)", row)) for row in lines if row.startswith("MENU LIVE ")]
+                    pcm = [row for row in lines if row.startswith("MENU PCM ")]
+                    if (not windows or len(windows) != len(pcm)
+                            or not any(int(row["background"]) > 0 and row["background"] == row["reduced"]
+                                       for row in windows if row["kind"] == "0" and row["mixed"] == "0")
+                            or any(int(row["audio_us"]) >= 2**32 for row in windows)
+                            or not any(re.match(r"MENU PCM blocks=[1-9]\d* .*peak=[1-9]", row) for row in pcm)):
+                        reason = "invalid menu rendering or PCM diagnostics"
                         break
                 if status is not None:
                     if route != "capture":

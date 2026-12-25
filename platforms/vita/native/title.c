@@ -164,6 +164,7 @@ static bool drawing_backdrop;
 void title_release(void)
 {
     CHECK(!drawing_backdrop);
+    title_probe = false;
     if (backdrop) vita2d_free_texture(backdrop);
     backdrop = NULL;
     pending_count = menu_upload_us = 0;
@@ -418,8 +419,17 @@ static void begin_target(vita2d_texture* target)
     sceGxmSetViewport(vita2d_get_context(), x, x, y, -y, 0, 1);
 }
 
+static void prepare_backdrop(void)
+{
+    if (backdrop) return;
+    backdrop = vita2d_create_empty_texture_rendertarget(480, 272, SCE_GXM_TEXTURE_FORMAT_A8B8G8R8);
+    CHECK(backdrop);
+    vita2d_texture_set_filters(backdrop, SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
+}
+
 void title_begin(void)
 {
+    if (menu_active) prepare_backdrop();
     drawing_backdrop = backdrop != NULL;
     if (!drawing_backdrop) {
         vita2d_start_drawing();
@@ -472,6 +482,7 @@ static void submit(int pass, const float* projection, const void* data, unsigned
         memcpy(d->projection, projection, sizeof(d->projection));
     }
     ++opening_times.passes;
+    if (drawing_backdrop) ++opening_times.reduced_passes;
     draw_pass(pass, projection, data, part, image, c);
 }
 
@@ -487,6 +498,9 @@ void title_measure(void)
     CHECK(target);
     FILE* log = fopen("ux0:data/MLNAT0001.txt", "a");
     CHECK(log);
+    CHECK(fprintf(log, "TITLE TARGET background=%u reduced=%u reduced_rays=%u\n",
+                  opening_times.background_passes, opening_times.reduced_passes,
+                  opening_times.reduced_rays) > 0);
     const unsigned groups[] = {7, 0, Foreground, Sky, Rays, Sky | Rays, 7};
     for (unsigned k = 0; k < COUNT(groups); ++k) {
         unsigned passes = 0, wait = 0;
@@ -640,6 +654,8 @@ void menu_draw_object(HSD_DObj* object, Mtx view, Mtx model, float sx, float sy,
         while (id < model_count && models[id].key != p->display) ++id;
         CHECK(id < model_count);
         Model* mesh = &models[id];
+        if (!mesh->background) title_resolve();
+        unsigned before = opening_times.passes;
         Mtx joints[10];
         unsigned count = menu_matrices(p, view, model, joints);
         float projection[16] = {[0] = sx / (mesh->background ? 362 : 480), [5] = -sy / 272,
@@ -746,6 +762,7 @@ void menu_draw_object(HSD_DObj* object, Mtx view, Mtx model, float sx, float sy,
                 submit(VertexColor, projection, v, part, NULL, color);
             }
         }
+        if (mesh->background) opening_times.background_passes += opening_times.passes - before;
         ++menu_draws;
     }
     sceGxmSetCullMode(vita2d_get_context(), SCE_GXM_CULL_NONE);
@@ -757,13 +774,11 @@ void title_draw_object(HSD_DObj* object, Mtx m, float sx, float sy)
     while (id < model_count && models[id].key != object->pobj->display) ++id;
     CHECK(id < model_count);
     Model* model = &models[id];
-    // The blue gradient is drawn after the wordmark, not with the early sky.
-    if (!model->background || id == BlueSky) title_resolve();
-    if (id == RedSky && !backdrop) {
-        backdrop = vita2d_create_empty_texture_rendertarget(480, 272, SCE_GXM_TEXTURE_FORMAT_A8B8G8R8);
-        CHECK(backdrop);
-        vita2d_texture_set_filters(backdrop, SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
-    }
+    // The gradient order changes with the animation. Only the first actual
+    // foreground draw ends the reduced pass; never reorder a late gradient.
+    if (!model->background) title_resolve();
+    else prepare_backdrop();
+    unsigned before = opening_times.passes;
     uint64_t begin = card_route == 3 ? sceKernelGetProcessTimeWide() : 0;
     if (title_probe) probe_group = !model->background ? Foreground : id >= FirstRay ? Rays : Sky;
     HSD_MObj* mat = object->mobj;
@@ -873,6 +888,10 @@ void title_draw_object(HSD_DObj* object, Mtx m, float sx, float sy)
         else if (additive) opening_times.glow += elapsed;
         else opening_times.lettering += elapsed;
     }
-    if (model->background) ++background_draws;
+    if (model->background) {
+        opening_times.background_passes += opening_times.passes - before;
+        if (drawing_backdrop && id >= FirstRay) opening_times.reduced_rays += opening_times.passes - before;
+        ++background_draws;
+    }
     else ++title_draws;
 }

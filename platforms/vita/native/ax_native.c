@@ -426,7 +426,13 @@ void vita_audio_poll(void)
     if (!running || polling) return;
 #ifdef VITA_MIXER
     // Defer work, without advancing the clock, while the device owns all slots.
-    if (sceKernelGetProcessTimeWide() < next_block || vita_audio_full()) return;
+    unsigned lead = 0;
+#ifdef DIRECT_NOTICE
+    // Keep callbacks on the game thread, but cover a slow menu render before
+    // it blocks that thread. Never skip or repeat a mixer block.
+    lead = vita_audio_lead_us();
+#endif
+    if (sceKernelGetProcessTimeWide() + lead < next_block || vita_audio_full()) return;
 #else
     if (OSGetTime() < deadline) return;
 #endif

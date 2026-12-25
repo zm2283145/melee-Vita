@@ -14,6 +14,11 @@ struct MovieAudio {
     u64 first, last, last_nonzero;
 };
 extern struct MovieAudio movie_audio;
+struct MenuAudio {
+    unsigned blocks, silent, clipped, peak, late, max_gap_us, starved, max_wait_us;
+};
+void vita_menu_audio_sample(struct MenuAudio* sample);
+unsigned vita_audio_lead_us(void);
 #endif
 extern int vita_cpu3, vita_pcm_mask, vita_pcm_set, vita_pcm_read;
 int vita_audio_full(void);

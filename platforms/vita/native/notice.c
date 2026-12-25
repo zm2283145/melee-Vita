@@ -698,9 +698,9 @@ void notice_present(void)
     opening_times.hud = end_draw - panel;
     MARK(fence);
     vita2d_end_drawing();
-    bool overlap = card_route == 3 && (movie_frame || mark_texture);
+    bool overlap = card_route == 3 && (movie_frame || mark_texture || menu_active);
     if (!overlap) vita2d_wait_rendering_done();
-    else if (opening_times.layers && frames % 180 == 0) {
+    else if ((opening_times.layers || menu_active) && frames % 180 == 0) {
         uint64_t probe = sceKernelGetProcessTimeWide();
         vita2d_wait_rendering_done();
         opening_times.probe = sceKernelGetProcessTimeWide() - probe;

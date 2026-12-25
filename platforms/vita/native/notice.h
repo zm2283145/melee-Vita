@@ -57,6 +57,7 @@ struct OpeningTimes {
     unsigned read, prepare, decode, upload, wait, draw, finish, submit;
     unsigned ticks, packets, skipped, cpu;
     unsigned background, bands, glow, lettering, hud, passes, culled;
+    unsigned background_passes, reduced_passes, reduced_rays;
     unsigned probe, layers, backdrop_wait;
     unsigned unique, repeated, superseded, hidden;
 };

@@ -111,10 +111,12 @@ On live runs, game updates overlap the previous render. The next scene
 waits for the queued display callback before Vita2D resets its vertex pool
 or the movie worker gets the old front texture back. `finish` includes
 that retirement wait and can include vblank; it is not a GPU timer.
-Once the early sky appears, subsequent frames draw that sky and the rays
-into a 480x272 surface at the original animation rate. A bilinear opaque
-copy fills the 960x544 display before drawing the lettering, bands, late
-blue gradient and HUD at native resolution. `backdrop_wait_us` is the
+After the first background frame, the sky and rays preceding the first
+foreground object draw into a 480x272 surface at the original animation
+rate. A bilinear opaque copy fills the 960x544 display before drawing the
+lettering, bands, any later gradients and HUD at native resolution.
+`TITLE TARGET` counts the passes actually submitted to the smaller target.
+`backdrop_wait_us` is the
 offscreen completion wait included in `finish`, not CPU submission time.
 `probe_us` samples the remaining final-scene GXM wait after submission
 every 180 frames with title geometry. `TITLE CPU` reports submission time
@@ -204,6 +206,19 @@ to the player. Use the D-pad, Cross to confirm and Circle to go back.
 The harness timeout still applies. This build includes the shared
 `mnmain` screens, not separate screens such as Rules, Name Entry or
 character select. Confirm is disabled for these destinations.
+
+The menu also uses the smaller target for the background only. On the
+hardware live route, `MENU LIVE` reports window totals for rendering,
+display retirement and mixing. `background` counts background passes and
+`reduced` counts passes submitted before the upscale. Exclude `mixed=1`
+windows when timing one menu. `probe_us` excludes the earlier backdrop wait.
+
+The live menu can mix up to 50 ms ahead into six 10 ms stereo PCM slots.
+`MENU PCM` counts completed output calls, silent packets, samples at either
+16-bit limit and peak magnitude. `late` counts completion gaps over 15 ms;
+`starved` counts waits over 10 ms for the producer. These are scheduling
+indicators, not hardware underrun counts. A full-scale sample alone does
+not prove audible distortion.
 
 The renderer reads the background, panel, controls and cursor trees from
 `MnMaAll.usd`. It blends envelope matrices, applies animated image and

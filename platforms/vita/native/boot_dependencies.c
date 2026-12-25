@@ -727,6 +727,9 @@ static void add_cost(struct OpeningTimes* t)
     t->lettering += opening_times.lettering;
     t->hud += opening_times.hud;
     t->passes += opening_times.passes;
+    t->background_passes += opening_times.background_passes;
+    t->reduced_passes += opening_times.reduced_passes;
+    t->reduced_rays += opening_times.reduced_rays;
     t->culled += opening_times.culled;
     if (opening_times.packets) t->cpu = opening_times.cpu;
 }
@@ -911,6 +914,47 @@ static void capture_choice(unsigned age)
     sceKernelExitProcess(0);
 }
 
+static void live_menu_sample(uint64_t now)
+{
+    static struct OpeningTimes t;
+    static uint64_t start, previous, audio;
+    static unsigned frames, peak, kind;
+    if (!start) {
+        start = previous = now;
+        audio = costs.audio;
+        kind = mn_804A04F0.cur_menu;
+        struct MenuAudio discarded;
+        vita_menu_audio_sample(&discarded);
+        return;
+    }
+    add_cost(&t);
+    ++frames;
+    if (now - previous > peak) peak = now - previous;
+    previous = now;
+    bool mixed = kind != mn_804A04F0.cur_menu;
+    bool reset_costs = scripted_menu && menu_frames == 60;
+    if (!mixed && !reset_costs && now - start < 3000000 && !opening_times.probe) return;
+    struct MenuAudio pcm;
+    vita_menu_audio_sample(&pcm);
+    char line[384];
+    snprintf(line, sizeof(line),
+             "MENU LIVE kind=%u mixed=%d frames=%u us=%llu peak=%u ticks=%u draw=%u finish=%u "
+             "backdrop_wait_us=%u swap=%u passes=%u background=%u reduced=%u probe_us=%u audio_us=%llu",
+             kind, mixed, frames, (unsigned long long)(now-start), peak, t.ticks, t.draw, t.finish,
+             t.backdrop_wait, t.submit, t.passes, t.background_passes, t.reduced_passes,
+             opening_times.probe, (unsigned long long)(costs.audio-audio));
+    report(line);
+    snprintf(line, sizeof(line),
+             "MENU PCM blocks=%u silent=%u rail_samples=%u peak=%u late=%u max_gap_us=%u starved=%u max_wait_us=%u",
+             pcm.blocks, pcm.silent, pcm.clipped, pcm.peak, pcm.late, pcm.max_gap_us, pcm.starved, pcm.max_wait_us);
+    report(line);
+    start = now;
+    audio = reset_costs ? 0 : costs.audio;
+    kind = mn_804A04F0.cur_menu;
+    frames = peak = 0;
+    t = (struct OpeningTimes){0};
+}
+
 static void menu_presented(uint64_t now)
 {
     static const struct { unsigned menu, selection, button; } steps[] = {
@@ -978,6 +1022,7 @@ static void menu_presented(uint64_t now)
         nonzero = movie_audio.nonzero;
     }
     ++menu_frames;
+    if (card_route == 3) live_menu_sample(now);
     card_buttons = 0;
     if (card_route == 11 || (card_route == 3 && !scripted_menu)) return;
     if (menu_frames == 60) memset(&costs, 0, sizeof(costs));

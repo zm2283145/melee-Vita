@@ -145,27 +145,95 @@ u32 OSGetSoundMode(void)
 #ifdef VITA_MIXER
 // Only copied PCM crosses threads. Game callbacks and voice ownership stay
 // on the game thread; a full queue applies backpressure rather than dropping audio.
-enum { QueueSize = 4 };
+enum { QueueSize = 6 };
 static struct {
     SceUID thread, free, ready;
     unsigned write, queued;
-    struct { s16 pcm[VitaPacket * 2]; int stop, movie; } slots[QueueSize];
+    struct { s16 pcm[VitaPacket * 2]; int stop, movie, menu; } slots[QueueSize];
 } output;
 
 int vita_audio_full(void)
 {
-    return __atomic_load_n(&output.queued, __ATOMIC_ACQUIRE) == QueueSize;
+    unsigned limit = 4;
+#ifdef DIRECT_NOTICE
+    if (menu_active && card_route == 3) limit = QueueSize;
+#endif
+    return __atomic_load_n(&output.queued, __ATOMIC_ACQUIRE) >= limit;
 }
+
+#ifdef DIRECT_NOTICE
+static struct MenuAudio menu_pcm;
+
+unsigned vita_audio_lead_us(void)
+{
+    return menu_active && card_route == 3 ? (QueueSize - 1) * 10000 : 0;
+}
+
+void vita_menu_audio_sample(struct MenuAudio* sample)
+{
+#define TAKE(field) sample->field = __atomic_exchange_n(&menu_pcm.field, 0, __ATOMIC_RELAXED)
+    TAKE(blocks);
+    TAKE(silent);
+    TAKE(clipped);
+    TAKE(peak);
+    TAKE(late);
+    TAKE(max_gap_us);
+    TAKE(starved);
+    TAKE(max_wait_us);
+#undef TAKE
+}
+
+static void maximum(unsigned* value, unsigned n)
+{
+    unsigned old = __atomic_load_n(value, __ATOMIC_RELAXED);
+    while (n > old && !__atomic_compare_exchange_n(value, &old, n, false,
+                                                   __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
+static void measure_pcm(const s16* pcm, unsigned wait, unsigned gap)
+{
+    unsigned peak = 0, clipped = 0;
+    for (unsigned i = 0; i < VitaPacket * 2; ++i) {
+        unsigned level = pcm[i] < 0 ? -pcm[i] : pcm[i];
+        if (level > peak) peak = level;
+        clipped += pcm[i] == -32768 || pcm[i] == 32767;
+    }
+    __atomic_add_fetch(&menu_pcm.blocks, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&menu_pcm.silent, !peak, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&menu_pcm.clipped, clipped, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&menu_pcm.late, gap > 15000, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&menu_pcm.starved, wait > 10000, __ATOMIC_RELAXED);
+    maximum(&menu_pcm.peak, peak);
+    maximum(&menu_pcm.max_gap_us, gap);
+    maximum(&menu_pcm.max_wait_us, wait);
+}
+#endif
 
 static int output_thread(SceSize size, void* args)
 {
+#ifdef DIRECT_NOTICE
+    u64 previous = 0;
+#endif
     for (unsigned i = 0; ; i = (i + 1) % QueueSize) {
+#ifdef DIRECT_NOTICE
+        u64 start = sceKernelGetProcessTimeWide();
+#endif
         if (sceKernelWaitSema(output.ready, 1, NULL) < 0)
             OSPanic(__FILE__, __LINE__, "audio queue wait");
         if (output.slots[i].stop) return 0;
+#ifdef DIRECT_NOTICE
+        unsigned wait = sceKernelGetProcessTimeWide() - start;
+#endif
         if (sceAudioOutOutput(dsp, output.slots[i].pcm) < 0)
             OSPanic(__FILE__, __LINE__, "Vita PCM output");
 #ifdef DIRECT_NOTICE
+        if (output.slots[i].menu) {
+            u64 now = sceKernelGetProcessTimeWide();
+            measure_pcm(output.slots[i].pcm, wait, previous ? now - previous : 0);
+            previous = now;
+        } else {
+            previous = 0;
+        }
         if (output.slots[i].movie) {
             struct MovieAudio* a = &movie_audio;
             u64 now = sceKernelGetProcessTimeWide();
@@ -182,9 +250,9 @@ static int output_thread(SceSize size, void* args)
             } else if (++a->silent > a->longest_silence) a->longest_silence = a->silent;
         }
 #endif
+        __atomic_sub_fetch(&output.queued, 1, __ATOMIC_RELEASE);
         if (sceKernelSignalSema(output.free, 1) < 0)
             OSPanic(__FILE__, __LINE__, "audio queue release");
-        __atomic_sub_fetch(&output.queued, 1, __ATOMIC_RELEASE);
     }
 
 }
@@ -224,6 +292,7 @@ static void enqueue(const s16* samples)
     if (samples) {
 #ifdef DIRECT_NOTICE
         output.slots[i].movie = movie_draws != 0;
+        output.slots[i].menu = menu_active && card_route == 3;
 #endif
         memcpy(output.slots[i].pcm, samples, sizeof(output.slots[i].pcm));
         __atomic_add_fetch(&output.queued, 1, __ATOMIC_RELEASE);

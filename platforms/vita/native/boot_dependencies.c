@@ -570,6 +570,7 @@ static uint64_t first, last, longest;
 
 #ifdef DIRECT_NOTICE
 int card_route = 3;
+bool live_css;
 static int route_capture;
 unsigned card_buttons;
 static struct GameCache demo_cache;
@@ -597,7 +598,7 @@ const PreloadCache* test_demo_cache(void);
 
 void test_demo_preload(void)
 {
-    if (card_route >= 10 && gm_GetCurrentGameMode() == GM_TITLE && (!demo_start || card_route == 11)) {
+    if (card_route >= 10 && gm_GetCurrentGameMode() == GM_TITLE && !demo_start) {
         demo_start = presents;
         demo_frames = 0;
         report("MENU GS_TITLE");
@@ -940,10 +941,10 @@ void test_load_result(int result)
     if (card_route == 5) {
         if (result != LbCardResult_NoFile || *matches) fail("seed defaults");
         *matches = 37;
-    } else if (scripted_start) {
+    } else if (scripted_start && !live_css) {
         if (result != LbCardResult_Ready) fail("live Start requires saved card");
         loaded = 1;
-    } else if (card_route == 6 || card_route >= 8) {
+    } else if (live_css || card_route == 6 || card_route >= 8) {
         if (result != LbCardResult_Ready || *matches != 37) fail("save restoration");
         loaded = 1;
     } else if (card_route == 7) {
@@ -1286,8 +1287,11 @@ static unsigned css_menu_row(void)
 
 static void css_live_sample(uint64_t now)
 {
+    extern unsigned css_preview_state(void);
+    static const char* const states[] = { "empty", "hover", "selected", "mixed" };
     static uint64_t previous, start, peak_end;
-    static unsigned scene, frames, peak, slow, mode;
+    static unsigned scene, frames, peak, slow, mode, state, pipelined, wait, draw;
+    unsigned current = menu_active == CharacterSelect ? css_preview_state() : 0;
     char line[160];
     if (!menu_active || scene != menu_active) {
         if (menu_active == CharacterSelect) {
@@ -1302,6 +1306,10 @@ static void css_live_sample(uint64_t now)
         scene = menu_active;
     } else {
         unsigned delta = now - previous;
+        if (current != state) state = 3;
+        pipelined += opening_times.pipelined;
+        wait += opening_times.backdrop_wait;
+        draw += opening_times.draw;
         ++frames;
         if (delta > 20000) ++slow;
         if (delta > peak) {
@@ -1313,13 +1321,18 @@ static void css_live_sample(uint64_t now)
             return;
         }
         snprintf(line, sizeof(line),
-                 "CSS LIVE scene=%s intervals=%u us=%u fps_x100=%u worst_us=%u over20=%u",
+                 "CSS LIVE scene=%s intervals=%u us=%u fps_x100=%u worst_us=%u over20=%u state=%s",
                  scene == CharacterSelect ? "css" : "menu", frames, (unsigned)(now - start),
-                 (unsigned)(frames * 100000000ULL / (now - start)), peak, slow);
-        queue_report(line, scene == CharacterSelect ? "CSS GS_CSS" : "CSS GM_MENU", peak_end, peak);
+                 (unsigned)(frames * 100000000ULL / (now - start)), peak, slow,
+                 scene == CharacterSelect ? states[state] : "menu");
+        char detail[128];
+        snprintf(detail, sizeof(detail), "CSS COST pipelined=%u draw_us=%u backdrop_wait_us=%u",
+                 pipelined, draw, wait);
+        queue_report(line, detail, peak_end, peak);
     }
     previous = start = now;
-    frames = peak = slow = 0;
+    state = current;
+    frames = peak = slow = pipelined = wait = draw = 0;
 }
 
 static void css_presented(uint64_t now)
@@ -1788,16 +1801,22 @@ void test_presented(uint64_t now)
 #ifdef DIRECT_NOTICE
     if (card_route) {
         if (menu_active) {
-            if ((card_route == 11 || card_route == 12) && !route_capture) css_live_sample(now);
-            if (card_route == 11) {
+            if ((live_css || card_route == 12) && !route_capture) css_live_sample(now);
+            if (live_css && !css_watch) {
+                if (!menu_frames) {
+                    if (recovery.first) sample_recovery(route_last, 0, true);
+                    ++visit;
+                }
+                ++menu_frames;
+                last_menu = now;
                 card_buttons = 0;
                 return;
             }
-            if (card_route == 12) css_presented(now);
+            if (card_route == 12 || css_watch) css_presented(now);
             else menu_presented(now);
             return;
         }
-        if (card_route == 11) css_live_sample(now);
+        if (live_css) css_live_sample(now);
         if (card_route == 3 && menu_frames) {
             begin_recovery(now);
             menu_frames = 0;
@@ -1867,6 +1886,7 @@ void test_presented(uint64_t now)
         }
         if (skip_start && !live_start && presents - skip_start < 2) card_buttons = SCE_CTRL_START;
         if (scripted_menu && live_start && presents - live_start == 600) card_buttons = SCE_CTRL_START;
+        if (css_watch && live_start && presents - live_start == 60) card_buttons = SCE_CTRL_START;
         if (sweep_done && visit == 1 && !recovery.first) card_buttons = SCE_CTRL_START;
         if ((card_route == 10 || card_route == 12) && demo_start && demo_frames >= 60 && demo_frames < 62)
             card_buttons = SCE_CTRL_START;
@@ -2049,6 +2069,13 @@ int main(int argc, char** argv)
             route_capture != 19 && (route_capture < 20 || route_capture >= 25 + (int)ARRAY_SIZE(menu_capture_frames)))
             fail("card image route");
         if (card_route < 0 || card_route > 12 || fclose(route)) fail("card route");
+        // CSS input policy is independent of the live decoder and frame pipeline.
+        if (card_route == 11 || css_watch) {
+            if (route_capture || css_selection) fail("live CSS route");
+            live_css = scripted_start = true;
+            card_route = 3;
+            report(css_watch ? "CSS live watch" : "CSS live interactive");
+        }
     }
 #endif
     vita_launch(argc, argv);

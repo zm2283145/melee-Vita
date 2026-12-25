@@ -219,15 +219,17 @@ Readback affects the live overlay in these images. Use the capture-free
 `MENU` log for timing. The original menu autosaves power time to the
 disposable card; the harness checks the retained save stays unchanged.
 
-`--card-route menu-live` skips the movie but leaves Start and menu input
-to the player. Use the D-pad, Cross to confirm and Circle to go back.
-The harness timeout still applies. This build includes the shared
+`--card-route menu-live` requests Start after 60 movie draws, then leaves
+title and menu input to the player. The smoke harness stops after 600 idle
+title presentations; the hardware build waits for Start. Use the D-pad,
+Cross to confirm and Circle to go back. This build includes the shared
 `mnmain` screens, the Multi-Man selector and character select for VS Melee,
 Special Melee (except Camera Mode), Training, Target Test, Home-Run Contest,
 all six Multi-Man rows and Regular Match. Fixed Camera is supported.
 All-Star requires an unlocked save. Event Match and Tournament are not linked.
 Use a disposable copy of the seeded 37-match card: the original menu autosaves. For hardware, use
-`MLNAT0001.route` bytes `0B 00 00`. Press Start at the title, then move
+`MLNAT0001.route` bytes `0B 00 00`. This selects live decoding, buffering
+and presentation without the scripted navigation sweep. Press Start at the title, then move
 the P1 cursor with the left stick, select with Cross, tap Circle to clear
 and hold Circle for 31 game ticks to return. Avoid Rules, Name Entry and
 advancing to stage selection or a match; those paths stop the probe.
@@ -235,7 +237,10 @@ advancing to stage selection or a match; those paths stop the probe.
 `CSS LIVE` reports the gap from the last menu presentation to the first
 character-select presentation and the reverse gap on return. The periodic
 frame counts and elapsed microseconds exclude those transitions. No screen
-capture is required. The scripted `menu-css` route uses the same menu gates.
+capture is required. Compare `state=empty`, `hover` and `selected` separately;
+`mixed` means P1 changed state during that window. `CSS COST` counts pipelined
+intervals and totals draw and backdrop wait times in microseconds. The scripted
+`menu-css --css-watch` probe uses the same live path with automated input.
 
 The menu also uses the smaller target for the background only. On the
 hardware live route, `MENU LIVE` reports window totals for rendering,

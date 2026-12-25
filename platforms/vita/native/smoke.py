@@ -599,6 +599,16 @@ def launch(args, root, data, command, env, mode, route):
                 if any(line.startswith("NATIVE FAIL") for line in lines):
                     reason = "guest"
                     break
+                if route == "menu-live" and status is None and "LIVE title 600 presentations" in lines:
+                    if ("CSS live interactive" not in lines or "LOAD result=0 time_matches=37" not in lines
+                            or "LIVE opening Start" not in lines or "LIVE title skip" not in lines
+                            or not any(line.startswith("LIVE codec=") for line in lines)
+                            or not any(re.search(r"^TITLE CPU .* pipelined=[1-9]\d*", line) for line in lines)):
+                        reason = "incomplete interactive CSS title"
+                        break
+                    print(*lines, sep="\n")
+                    print("NATIVE PASS interactive CSS title waiting for Start")
+                    return 0
                 if route == "live" and (status is not None if args.live_menu else
                                         status is None and "LIVE title 600 presentations" in lines):
                     if "LIVE title 600 presentations" not in lines:
@@ -725,6 +735,12 @@ def launch(args, root, data, command, env, mode, route):
                                                for r in samples)):
                                     raise ValueError("invalid CSS live timing")
                             if route == "menu-css" and args.css_watch:
+                                costs = [int(row.split()[2].split("=")[1]) for row in lines
+                                         if row.startswith("CSS COST pipelined=")]
+                                if ("CSS live watch" not in lines or "LIVE title skip" not in lines
+                                        or not {"empty", "hover", "selected"} <= {r["state"] for r in samples}
+                                        or costs != [int(r["intervals"]) for r in live if "scene" in r]):
+                                    raise ValueError("incomplete live CSS pipeline or preview states")
                                 for phase in ("empty", "enter", "hover", "selected", "leave", "cleared"):
                                     sample = re.search(rf"^CSS {phase} intervals=(\d+) us=(\d+) worst_us=(\d+) "
                                                        r".* icon=(\d+) held=(\d+) hidden=(\d+)$", "\n".join(lines), re.M)

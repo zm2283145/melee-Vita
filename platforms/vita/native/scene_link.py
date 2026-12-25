@@ -479,7 +479,7 @@ def direct_notice(root, main):
         # Leave unlinked screens disabled before they can change scene state.
         ("    if (inputs_trigger & PAD_BUTTON_A) {", """    int kind = mn_804A04F0.cur_menu;
     int selection = mn_804A04F0.hovered_selection;
-    bool css = (card_route == 11 || card_route == 12) &&
+    bool css = (live_css || card_route == 12) &&
         ((kind == MENU_KIND_VS && selection == SEL_VS_MELEE) ||
          (kind == MENU_KIND_SPECIAL && selection >= SEL_SPECIAL_VS_STAMINA &&
           selection <= SEL_SPECIAL_VS_SLOMO) ||
@@ -533,6 +533,12 @@ void mnHyaku_8024C68C(HSD_GObj* arg0)""")])
 
 float test_css_cursor_y(void) { return mnCharSel_804A0BC0[0]->x10; }
 
+unsigned css_preview_state(void)
+{
+    if (mnCharSel_803F0DFC.doors[0].sel_icon >= 25) return 0;
+    return mnCharSel_804A0BD0[0] && mnCharSel_804A0BD0[0]->x5 ? 1 : 2;
+}
+
 void test_css_slot(int port, unsigned* kind, unsigned* icon, unsigned* held,
                    unsigned* hidden)
 {
@@ -561,7 +567,7 @@ void mnCharSel_Scene_OnFrame(void)
         extern void test_demo_preload(void);
         test_demo_preload();
     }"""),
-        ("    if (frame_count > 600) {", "    if (card_route != 3 && card_route != 11 && frame_count > 600) {"),
+        ("    if (frame_count > 600) {", "    if (card_route != 3 && frame_count > 600) {"),
         ("        HSD_SisLib_803A611C(", "\n    }",
          '        OSPanic(__FILE__, __LINE__, "debug title timestamp");'),
         ("        HSD_SetEraseColor(erase_color.r,", "        HSD_CObjEndCurrent();",

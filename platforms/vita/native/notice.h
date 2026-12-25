@@ -7,6 +7,7 @@
 
 void notice_init(void);
 extern int card_route;
+extern bool live_css;
 void live_title(void);
 void live_menu_exit(void);
 void card_log(const char* operation, int raw, int result);

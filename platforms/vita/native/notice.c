@@ -720,7 +720,9 @@ void notice_present(void)
     vita2d_swap_buffers();
     if (overlap) {
         queued = true;
-        queued_geometry = opening_times.reduced_passes != 0;
+        // CSS resolves a cleared backdrop before its first full-size draw.
+        // That fence retires the previous vertex bank even without reduced draws.
+        queued_geometry = menu_active == CharacterSelect || opening_times.reduced_passes != 0;
     } else CHECK(!sceGxmDisplayQueueFinish());
     if (title_return.start && !menu_active && opening_times.layers) {
         uint64_t before = sceKernelGetProcessTimeWide();

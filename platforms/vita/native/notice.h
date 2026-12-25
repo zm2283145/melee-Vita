@@ -3,6 +3,7 @@
 #include <sysdolphin/baselib/forward.h>
 #include <dolphin/gx.h>
 #include <dolphin/mtx.h>
+#include <psp2/kernel/processmgr.h>
 
 void notice_init(void);
 extern int card_route;
@@ -33,6 +34,7 @@ bool stage_texture_ready(HSD_TObj* texture);
 void menu_queue_texture(HSD_ImageDesc* image, struct _HSD_TObjDesc* texture);
 void menu_warm_texture(void);
 void title_release(void);
+unsigned title_bind_images(HSD_Archive* archive);
 void title_begin(bool overlap, bool standalone);
 void title_resolve(void);
 extern bool title_probe;
@@ -55,7 +57,7 @@ void notice_glyph(Mtx view, GXColor color, unsigned glyph, float l, float t, flo
 void notice_flush_text(void);
 void notice_present(void);
 struct OpeningTimes {
-    uint64_t begin;
+    uint64_t begin, tick_start;
     unsigned read, prepare, decode, upload, wait, draw, finish, submit;
     unsigned ticks, packets, skipped, cpu;
     unsigned background, bands, glow, lettering, hud, passes, culled;

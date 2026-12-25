@@ -862,27 +862,25 @@ static void live_sample(uint64_t now, unsigned delta)
              t.packets, t.skipped, t.read, t.prepare, t.decode, t.upload, t.wait, t.draw, t.finish, t.submit,
              (unsigned long long)(costs.audio-audio), blocks-previous_audio, sceKernelGetCpuId(), t.cpu,
              mixed, opening_times.layers, opening_times.probe);
-    bool periodic = phase == 4 && !mixed && t.passes && !t.packets && !t.repeated;
-    if (!periodic) report(line);
+    char requested[112] = "", video[128] = "", cpu[224] = "";
     if (phase == 4 && previous != 4) {
         if (consumed + bypassed > movie_packets) fail("movie packet accounting");
-        snprintf(line, sizeof(line), "VIDEO requested=%u consumed=%u skipped=%u pending=%u",
+        snprintf(requested, sizeof(requested), "VIDEO requested=%u consumed=%u skipped=%u pending=%u\n",
                  movie_packets, consumed, bypassed, movie_packets - consumed - bypassed);
-        report(line);
     }
     if (t.packets || t.repeated) {
-        snprintf(line, sizeof(line), "VIDEO unique=%u repeated=%u superseded=%u hidden=%u requested=%u",
-                 t.unique, t.repeated, t.superseded, t.hidden, movie_packets);
-        report(line);
+        snprintf(video, sizeof(video), "VIDEO unique=%u repeated=%u superseded=%u hidden=%u requested=%u%s",
+                 t.unique, t.repeated, t.superseded, t.hidden, movie_packets, t.passes ? "\n" : "");
     }
     if (t.passes) {
-        char cpu[224];
         snprintf(cpu, sizeof(cpu), "TITLE CPU us background=%u bands=%u glow=%u lettering=%u hud=%u passes=%u culled=%u "
                  "backdrop_wait_us=%u pipelined=%u gpu_wait_us=%u",
                  t.background, t.bands, t.glow, t.lettering, t.hud, t.passes, t.culled, t.backdrop_wait, t.pipelined, t.gpu_wait);
-        if (periodic) queue_report(line, cpu, peak_end, peak);
-        else report(cpu);
     }
+    char detail[sizeof(requested) + sizeof(video) + sizeof(cpu)];
+    snprintf(detail, sizeof(detail), "%s%s%s", requested, video, cpu);
+    if (*detail) queue_report(line, detail, peak_end, peak);
+    else report(line);
     previous = phase;
     layers = opening_times.layers;
     previous_audio = blocks;
@@ -999,9 +997,11 @@ static void begin_recovery(uint64_t now)
     char line[320], frame[192];
     snprintf(line, sizeof(line),
              "TITLE RETURN visit=%u exit_us=%llu gap_us=%llu drain_us=%u release_us=%u "
-             "reads=%u bytes=%u read_us=%u archive_us=%u scanout_us=%u",
+             "reads=%u bytes=%u read_us=%u archive_us=%u scanout_us=%u "
+             "cached_reads=%u cached_images=%u archive_at_us=%u draw_at_us=%u",
              visit, (unsigned long long)(now-r->start), (unsigned long long)(now-last_menu),
-             r->drain, r->release, r->reads, r->bytes, r->read_us, r->archive, r->scanout);
+             r->drain, r->release, r->reads, r->bytes, r->read_us, r->archive, r->scanout,
+             r->cached_reads, r->cached_images, r->archive_at, r->draw_at);
     snprintf(frame, sizeof(frame),
              "TITLE FIRST visit=%u draw=%u backdrop_wait_us=%u background=%u reduced=%u",
              visit, opening_times.draw, opening_times.backdrop_wait,
@@ -1094,13 +1094,18 @@ static void capture_choice(unsigned age)
 static void live_menu_sample(uint64_t now)
 {
     static struct OpeningTimes t;
-    static uint64_t start, previous, audio, peak_end;
+    static uint64_t start, previous, audio, peak_end, last_audio;
+    static unsigned last_card, last_dvd, last_upload;
+    static char detail[320];
     static unsigned frames, peak, kind;
     if (menu_frames == 1) {
         t = (struct OpeningTimes){0};
         frames = peak = 0;
         start = previous = now;
-        audio = costs.audio;
+        audio = last_audio = costs.audio;
+        last_card = transfer_us;
+        last_dvd = menu_dvd_us;
+        last_upload = menu_upload_us;
         kind = mn_804A04F0.cur_menu;
         struct MenuAudio discarded;
         vita_menu_audio_sample(&discarded);
@@ -1108,10 +1113,24 @@ static void live_menu_sample(uint64_t now)
     }
     add_cost(&t);
     ++frames;
-    if (now - previous > peak) { peak = now - previous; peak_end = now; }
-    previous = now;
     bool mixed = kind != mn_804A04F0.cur_menu;
     bool reset_costs = scripted_menu && !sweep_done && menu_frames == 60;
+    if (now - previous > peak) {
+        peak = now - previous;
+        peak_end = now;
+        struct OpeningTimes* p = &opening_times;
+        snprintf(detail, sizeof(detail),
+                 "MENU PEAK frame=%u ticks=%u before_ticks=%u update=%u draw=%u finish=%u swap=%u "
+                 "audio=%u card=%u dvd=%u upload=%u",
+                 menu_frames, p->ticks, (unsigned)(p->tick_start-previous), (unsigned)(p->begin-p->tick_start),
+                 p->draw, p->finish, p->submit, (unsigned)(costs.audio-last_audio),
+                 transfer_us-last_card, menu_dvd_us-last_dvd, menu_upload_us-last_upload);
+    }
+    previous = now;
+    last_audio = reset_costs ? 0 : costs.audio;
+    last_card = transfer_us;
+    last_dvd = menu_dvd_us;
+    last_upload = menu_upload_us;
     if (!mixed && !reset_costs && now - start < 3000000 && !opening_times.probe) return;
     struct MenuAudio pcm;
     vita_menu_audio_sample(&pcm);
@@ -1122,10 +1141,10 @@ static void live_menu_sample(uint64_t now)
              kind, mixed, frames, (unsigned long long)(now-start), peak, t.ticks, t.draw, t.finish,
              t.backdrop_wait, t.pipelined, t.gpu_wait, t.submit, t.passes, t.background_passes, t.reduced_passes,
              opening_times.probe, (unsigned long long)(costs.audio-audio), visit);
-    char sound[224];
+    char sound[544];
     snprintf(sound, sizeof(sound),
-             "MENU PCM blocks=%u silent=%u rail_samples=%u peak=%u late=%u max_gap_us=%u starved=%u max_wait_us=%u",
-             pcm.blocks, pcm.silent, pcm.clipped, pcm.peak, pcm.late, pcm.max_gap_us, pcm.starved, pcm.max_wait_us);
+             "MENU PCM blocks=%u silent=%u rail_samples=%u peak=%u late=%u max_gap_us=%u starved=%u max_wait_us=%u\n%s",
+             pcm.blocks, pcm.silent, pcm.clipped, pcm.peak, pcm.late, pcm.max_gap_us, pcm.starved, pcm.max_wait_us, detail);
     queue_report(line, sound, peak_end, peak);
     start = now;
     audio = reset_costs ? 0 : costs.audio;

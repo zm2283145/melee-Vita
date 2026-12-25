@@ -233,18 +233,28 @@ windows when timing one menu. `finish` includes `backdrop_wait_us` and
 `gpu_wait_us` (a separate frame-start wait when overlap is unavailable).
 Compare their sum and `swap` across builds, not just the frame-start wait.
 The live menu leaves scanout queued until teardown. `probe_us` excludes the
-earlier backdrop wait. The live route keeps the two standalone backdrop
-surfaces across scene changes, but releases scene textures after retirement.
+earlier backdrop wait. `MENU PEAK` splits the longest interval in each
+`MENU LIVE` window into time before the input ticks, game update through
+draw start, draw, finish and swap, in microseconds. Audio, card transfers,
+DVD reads and texture uploads can overlap these phases; do not add them.
+
+The live route keeps both standalone backdrop surfaces and the immutable
+title textures. Texture keys use offsets into the pinned title archive,
+not addresses from a previous scene heap. Menu textures are released after
+retirement. The first full read of `GmTtAll.usd` saves the original padded
+bytes in RAM; each reload gets a fresh copy for relocation and byte swapping.
 
 `TITLE RETURN` measures Back to the first completed title presentation.
-`gap_us` starts at the last menu presentation instead. `read_us` can overlap
-archive processing; do not add the two. `TITLE FIRST` describes that first
+`gap_us` starts at the last menu presentation instead. `archive_at_us` and
+`draw_at_us` are offsets from Back. `reads` includes `cached_reads`, and
+`read_us` includes RAM copies. `cached_images` counts retained title
+textures at archive entry. `TITLE FIRST` describes that first
 draw. Each visit then reports `TITLE RECOVERY` and `TITLE COST` in roughly
 one-second windows for three seconds, separate from steady title timing.
 An early menu reentry ends the current window with `partial=1`.
 
-Periodic live title and menu rows are written in pairs on a worker.
-`prev_write_us` measures the previous pair's file I/O, not time to subtract
+Periodic live title and menu rows are written in groups on a worker.
+`prev_write_us` measures the previous group's file I/O, not time to subtract
 from this frame. `log_wait_us` measures the game thread's wait to reuse the
 single snapshot, including worker setup on the first submission.
 `peak_write_us` measures how much of the slowest frame interval overlapped

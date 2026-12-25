@@ -379,6 +379,8 @@ void notice_begin(void)
     world_fog = NULL;
     world_lights = NULL;
     started = sceKernelGetProcessTimeWide();
+    if (title_return.start && !menu_active && mark_texture)
+        title_return.draw_at = started - title_return.start;
     if (menu_active && !menu_first_draw) menu_first_draw = started;
     objects = glyphs = 0;
     title_begin(pipeline, card_route == 3 && mark_texture && !movie_frame);

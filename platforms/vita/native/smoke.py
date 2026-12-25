@@ -633,12 +633,18 @@ def launch(args, root, data, command, env, mode, route):
                         reason = "incomplete Main/1P logging comparison"
                         break
                     reason = None
+                    retained = None
                     for visit in (1, 2):
                         def samples(label):
                             return [dict(re.findall(r"(\w+)=(\d+)", line)) for line in lines
                                     if line.startswith(f"TITLE {label} visit={visit} ")]
                         exits, first, recovery = samples("RETURN"), samples("FIRST"), samples("RECOVERY")
                         if (len(exits) != 1 or int(exits[0]["exit_us"]) <= 0
+                                or exits[0].get("cached_reads") != "1" or exits[0]["reads"] != "1"
+                                or int(exits[0].get("cached_images", 0)) <= 0
+                                or (retained is not None and exits[0]["cached_images"] != retained)
+                                or not 0 < int(exits[0]["archive_at_us"]) + int(exits[0]["archive_us"])
+                                <= int(exits[0]["draw_at_us"]) < int(exits[0]["exit_us"])
                                 or int(exits[0]["scanout_us"]) > int(exits[0]["exit_us"])
                                 or len(first) != 1 or int(first[0]["background"]) == 0
                                 or first[0]["background"] != first[0]["reduced"]
@@ -648,6 +654,7 @@ def launch(args, root, data, command, env, mode, route):
                                 or sum(int(r["us"]) for r in recovery) != int(recovery[-1]["elapsed_us"])):
                             reason = f"invalid title recovery visit {visit}"
                             break
+                        retained = exits[0]["cached_images"]
                     if reason:
                         break
                     if not any(re.search(r"\bpipelined=[1-9]\d* gpu_wait_us=\d+", row)
@@ -655,8 +662,11 @@ def launch(args, root, data, command, env, mode, route):
                         reason = "no pipelined title frames"
                         break
                     windows = [dict(re.findall(r"(\w+)=(\d+)", row)) for row in lines if row.startswith("MENU LIVE ")]
+                    peaks = [dict(re.findall(r"(\w+)=(\d+)", row)) for row in lines if row.startswith("MENU PEAK ")]
                     pcm = [row for row in lines if row.startswith("MENU PCM ")]
-                    if (not windows or len(windows) != len(pcm)
+                    if (not windows or len(windows) != len(pcm) or len(windows) != len(peaks)
+                            or any(sum(int(p[k]) for k in ("before_ticks", "update", "draw", "finish", "swap"))
+                                   != int(w["peak"]) for p, w in zip(peaks, windows))
                             or not any(int(row["background"]) > 0 and row["background"] == row["reduced"]
                                        for row in windows if row["kind"] == "0" and row["mixed"] == "0")
                             or sum(row["mixed"] == "1" and row["deferred"] == "1" for row in windows) != 12

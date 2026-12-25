@@ -581,7 +581,9 @@ void mnCharSel_Scene_OnFrame(void)
         ("    HSD_OSInit();", "    HSD_DVDInit();", "    HSD_OSInit();\n    notice_init();\n")])
     adapt(gm / "gmscene.c", [
         ("        for (i = 0; i < pad_queue_count; i++) {",
-         "        opening_times.ticks = pad_queue_count;\n        for (i = 0; i < pad_queue_count; i++) {"),
+         "        opening_times.ticks = pad_queue_count;\n"
+         "        if (menu_active) opening_times.tick_start = sceKernelGetProcessTimeWide();\n"
+         "        for (i = 0; i < pad_queue_count; i++) {"),
         ("        GXInvalidateVtxCache();", "        HSD_GObj_80390FC0();", "        notice_begin();\n"),
         ("        HSD_VICopyXFBAsync(HSD_RP_SCREEN);", "        notice_present();"),
         ("    HSD_VIWaitXFBFlush();", "    notice_finish();"),

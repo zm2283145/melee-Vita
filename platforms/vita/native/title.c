@@ -152,12 +152,17 @@ void title_mesh(HSD_Archive* a, HSD_PObjDesc* poly, int background)
     CHECK(model->count);
 }
 
-static struct {
-    const void* data;
+static struct Image {
+    uintptr_t data;
     unsigned w, h, format, wrap, palette;
     vita2d_texture* texture;
     const void* lut;
-} images[1842];
+} scene_images[1842];
+// The pinned title's immutable textures outlive the relocated archive.
+static struct Image title_images[502];
+static struct Image* images = scene_images;
+static unsigned title_count;
+static uintptr_t title_base;
 static struct {
     HSD_ImageDesc* image;
     HSD_TObjDesc* texture;
@@ -168,17 +173,32 @@ static vita2d_texture *backdrop, *alternate;
 static bool drawing_backdrop;
 static bool second_bank;
 
+unsigned title_bind_images(HSD_Archive* archive)
+{
+    if (card_route != 3) return 0;
+    CHECK(!image_count && !title_base);
+    title_base = (uintptr_t)archive->data;
+    images = title_images;
+    image_count = title_count;
+    return title_count;
+}
+
 void title_release(void)
 {
     CHECK(!drawing_backdrop);
     title_probe = false;
-    // Only these two empty render surfaces are independent of the scene heap.
     if (card_route != 3) {
         if (backdrop) vita2d_free_texture(backdrop);
         if (alternate) vita2d_free_texture(alternate);
         backdrop = alternate = NULL;
     }
     pending_count = menu_upload_us = 0;
+    if (title_base) {
+        title_count = image_count;
+        images = scene_images;
+        image_count = 0;
+        title_base = 0;
+    }
     while (image_count) vita2d_free_texture(images[--image_count].texture);
     model_count = part_count = point_count = 0;
     memset(models, 0, sizeof(models));
@@ -215,7 +235,7 @@ static unsigned menu_palette(const void* lut, unsigned format, unsigned active)
 static vita2d_texture* lookup_image(HSD_ImageDesc* im, unsigned wrap, unsigned palette, const void* lut)
 {
     for (unsigned i = 0; i < image_count; ++i)
-        if (images[i].data == im->image_ptr && images[i].w == im->width &&
+        if (images[i].data == (uintptr_t)im->image_ptr - title_base && images[i].w == im->width &&
             images[i].h == im->height && images[i].format == im->format && images[i].wrap == wrap &&
             images[i].palette == palette && images[i].lut == lut)
             return images[i].texture;
@@ -243,7 +263,7 @@ static void load_texture(HSD_ImageDesc* im, HSD_TObjDesc* tex, unsigned palette)
     HSD_TlutDesc* lut = tex->tlutdesc;
     const void* key = lut && !menu_active ? lut->lut : NULL;
     if (lookup_image(im, wrap, palette, key)) return;
-    CHECK(image_count < COUNT(images));
+    CHECK(image_count < (title_base ? COUNT(title_images) : COUNT(scene_images)));
     static uint32_t pixels[512 * 304];
     CHECK(!melee_vita_decode_texture_raw(im->image_ptr, w, h, im->format,
                                          lut ? (const u8*)lut->lut : NULL, lut ? lut->fmt : 0, lut ? lut->n_entries : 0,
@@ -296,7 +316,9 @@ static void load_texture(HSD_ImageDesc* im, HSD_TObjDesc* tex, unsigned palette)
         for (unsigned y = 0; y < h; ++y) memcpy(dst + pitch*y, pixels + w*y, w*4);
     }
     vita2d_texture_set_filters(image, SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
-    images[image_count++] = (typeof(images[0])){im->image_ptr, w, h, im->format, wrap, palette, image, key};
+    CHECK(!title_base || !key);
+    images[image_count++] = (struct Image){(uintptr_t)im->image_ptr - title_base, w, h,
+                                           im->format, wrap, palette, image, key};
 }
 
 void model_texture(HSD_ImageDesc* im, HSD_TObjDesc* tex, bool stage)

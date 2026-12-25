@@ -263,6 +263,14 @@ static void load_sis_atlas(u32 dol)
     OSPanic(__FILE__, __LINE__, "missing SIS atlas section");
 }
 
+#ifdef DIRECT_NOTICE
+extern int card_route, menu_active;
+unsigned menu_dvd_us;
+static u32 title_address;
+static u8 title_bytes[OSRoundUp32B(276257)];
+static bool title_cached;
+#endif
+
 void DVDInit(void)
 {
     if (disc >= 0) return;
@@ -298,6 +306,10 @@ void DVDInit(void)
                 OSPanic(__FILE__, __LINE__, "disc directory");
         } else if (entry[1] > DiscSize || entry[2] > DiscSize - entry[1]) {
             OSPanic(__FILE__, __LINE__, "disc file");
+#ifdef DIRECT_NOTICE
+        } else if (entry[2] == 276257 && !strcmp((char*)table + name, "GmTtAll.usd")) {
+            title_address = entry[1];
+#endif
         }
     }
     info->FSTLocation = table;
@@ -314,15 +326,32 @@ DVDDiskID* DVDGetCurrentDiskID(void) { return &((OSBootInfo*) vita_mem1)->DVDDis
 long DVDReadPrio(DVDFileInfo* file, void* dst, long length, long offset, long priority)
 {
     (void) priority;
-#ifdef DIRECT_NOTICE
-    uint64_t before = title_return.start ? sceKernelGetProcessTimeWide() : 0;
-#endif
     if (!file || !dst || offset < 0 || length < 0 || (u32) offset > file->length ||
-        (u32) length > OSRoundUp32B(file->length) - offset || disc < 0 ||
-        sceIoPread(disc, dst, length, (SceOff)file->startAddr + offset) != length) return -1;
+        (u32) length > OSRoundUp32B(file->length) - offset || disc < 0) return -1;
 #ifdef DIRECT_NOTICE
-    if (before) {
+    uint64_t before = title_return.start || menu_active ? sceKernelGetProcessTimeWide() : 0;
+    bool title = card_route == 3 && title_address && file->startAddr == title_address &&
+                 !offset && length == sizeof(title_bytes);
+    bool cached = title && title_cached;
+    if (cached) {
+        memcpy(dst, title_bytes, length);
+    } else
+#endif
+    {
+        if (sceIoPread(disc, dst, length, (SceOff)file->startAddr + offset) != length) return -1;
+#ifdef DIRECT_NOTICE
+        // HSD relocates and swaps the caller's copy in place.
+        if (title) {
+            memcpy(title_bytes, dst, length);
+            title_cached = true;
+        }
+#endif
+    }
+#ifdef DIRECT_NOTICE
+    if (menu_active) menu_dvd_us += sceKernelGetProcessTimeWide() - before;
+    if (title_return.start) {
         ++title_return.reads;
+        title_return.cached_reads += cached;
         title_return.bytes += length;
         title_return.read_us += sceKernelGetProcessTimeWide() - before;
     }

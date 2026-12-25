@@ -765,6 +765,8 @@ static void title_scene(HSD_Archive* archive, HSD_CameraDescPerspective* camera)
         OSPanic(__FILE__, __LINE__, "unexpected opening mark");
     require_range(archive, image->image_ptr, image->width * image->height / 2);
     notice_mark_load(image);
+    unsigned retained = title_bind_images(archive);
+    if (title_return.start) title_return.cached_images = retained;
     struct ModelData data = { 0 };
     title_joints(archive, &data, HSD_ArchiveGetPublicAddress(archive, "TtlMoji_Top_joint"),
                  HSD_ArchiveGetPublicAddress(archive, "TtlMoji_Top_animjoint"),
@@ -1114,6 +1116,7 @@ void vita_notice_camera(HSD_Archive* archive)
     if (title) {
 #ifdef DIRECT_NOTICE
         uint64_t before = sceKernelGetProcessTimeWide();
+        if (title_return.start) title_return.archive_at = before - title_return.start;
 #endif
         title_scene(archive, title);
 #ifdef DIRECT_NOTICE

@@ -16,8 +16,10 @@ extern struct FrameCosts costs;
 struct TitleReturn {
     uint64_t start;
     unsigned drain, release, reads, bytes, read_us, archive, scanout;
+    unsigned cached_reads, cached_images, archive_at, draw_at;
 };
 extern struct TitleReturn title_return;
+extern unsigned menu_dvd_us;
 #endif
 #define MARK(name) uint64_t name = sceKernelGetProcessTimeWide()
 #define CHARGE(field, start) (costs.field += sceKernelGetProcessTimeWide() - (start))

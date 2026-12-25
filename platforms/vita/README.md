@@ -107,17 +107,21 @@ separate first draws (`unique`), draws of the same image (`repeated`),
 images replaced before drawing (`superseded`) and hidden sprite updates.
 Strict non-live tests still decode every packet.
 
-On live runs, game updates overlap the previous render. The next scene
-waits for the queued display callback before Vita2D resets its vertex pool
-or the movie worker gets the old front texture back. `finish` includes
-that retirement wait and can include vblank; it is not a GPU timer.
+On live runs, game updates overlap the previous render. The movie worker
+gets its old front texture back only after rendering completes. `finish`
+can include display retirement and vblank; it is not a GPU timer.
 After the first background frame, the sky and rays preceding the first
 foreground object draw into a 480x272 surface at the original animation
 rate. A bilinear opaque copy fills the 960x544 display before drawing the
 lettering, bands, any later gradients and HUD at native resolution.
 `TITLE TARGET` counts the passes actually submitted to the smaller target.
-`backdrop_wait_us` is the
-offscreen completion wait included in `finish`, not CPU submission time.
+On the live standalone title and menu, `pipelined` counts frames that
+draw the next background into a second surface while the previous foreground
+can still be in flight. The live route alternates two 1 MiB vertex banks.
+The backdrop fence retires both scenes before bank reuse and
+before the foreground samples the new surface. `backdrop_wait_us` includes
+any outstanding previous-frame work at that fence, not just background cost.
+The offscreen probe keeps its vertices until all replays finish.
 `probe_us` samples the remaining final-scene GXM wait after submission
 every 180 frames with title geometry. `TITLE CPU` reports submission time
 in microseconds, not fragment time. GXM markers identify the background,
@@ -212,7 +216,8 @@ hardware live route, `MENU LIVE` reports window totals for rendering,
 display retirement and mixing. `background` counts background passes and
 `reduced` counts passes submitted before the upscale. Exclude `mixed=1`
 windows when timing one menu. `finish` includes `backdrop_wait_us` and
-`gpu_wait_us` (waiting to reuse the previous frame's geometry and backdrop).
+`gpu_wait_us` (a separate frame-start wait when overlap is unavailable).
+Compare their sum and `swap` across builds, not just the frame-start wait.
 The live menu leaves scanout queued until teardown. `probe_us` excludes the
 earlier backdrop wait. Returning from the menu starts a new title window.
 

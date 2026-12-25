@@ -587,13 +587,18 @@ def launch(args, root, data, command, env, mode, route):
                     if "LIVE main menu" not in lines:
                         reason = "missing live menu"
                         break
+                    if not any(re.search(r"\bpipelined=[1-9]\d* gpu_wait_us=\d+", row)
+                               for row in lines if row.startswith("TITLE CPU ")):
+                        reason = "no pipelined title frames"
+                        break
                     windows = [dict(re.findall(r"(\w+)=(\d+)", row)) for row in lines if row.startswith("MENU LIVE ")]
                     pcm = [row for row in lines if row.startswith("MENU PCM ")]
                     if (not windows or len(windows) != len(pcm)
                             or not any(int(row["background"]) > 0 and row["background"] == row["reduced"]
                                        for row in windows if row["kind"] == "0" and row["mixed"] == "0")
-                            or any(not {"prev_write_us", "log_wait_us", "gpu_wait_us"} <= row.keys()
+                            or any(not {"prev_write_us", "log_wait_us", "gpu_wait_us", "pipelined"} <= row.keys()
                                    or int(row["audio_us"]) >= 2**32
+                                   or row["pipelined"] != row["frames"]
                                    or int(row["gpu_wait_us"]) + int(row["backdrop_wait_us"]) > int(row["finish"])
                                    for row in windows)
                             or not any(re.match(r"MENU PCM blocks=[1-9]\d* .*peak=[1-9]", row) for row in pcm)):

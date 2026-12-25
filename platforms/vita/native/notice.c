@@ -181,7 +181,7 @@ void notice_material(HSD_MObj* m)
 
 void notice_init(void)
 {
-    CHECK(vita2d_init_advanced(1024 * 1024));
+    CHECK(vita2d_init_advanced(card_route == 3 ? 2 * NoticeFrameBytes : NoticeFrameBytes));
     vita2d_set_clear_color(RGBA8(0,0,0,255));
     atlas = vita2d_create_empty_texture(576, 648);
     CHECK(atlas && vita2d_texture_get_stride(atlas) == 576 * 4);
@@ -351,7 +351,8 @@ void notice_lights(HSD_CObj* camera, HSD_LObj* lights)
 }
 
 static void live_movie_update(void);
-static bool queued;
+static bool queued, queued_geometry;
+static vita2d_texture* movie_frame;
 
 static void retire_frame(void)
 {
@@ -364,14 +365,13 @@ static void retire_frame(void)
 
 void notice_begin(void)
 {
-    if (queued && menu_active && card_route == 3) {
-        // The GPU owns the pool and backdrop; the display callback only needs
-        // the scanout buffer. Leave its vblank queued until scene teardown.
+    bool pipeline = queued && queued_geometry && !movie_frame && !title_probe;
+    if (queued && queued_geometry && !pipeline) {
         uint64_t before = sceKernelGetProcessTimeWide();
         vita2d_wait_rendering_done();
         opening_times.gpu_wait = sceKernelGetProcessTimeWide() - before;
         opening_times.finish += opening_times.gpu_wait;
-    } else {
+    } else if (!pipeline) {
         retire_frame();
     }
     if (card_route == 3) live_movie_update();
@@ -381,7 +381,7 @@ void notice_begin(void)
     started = sceKernelGetProcessTimeWide();
     if (menu_active && !menu_first_draw) menu_first_draw = started;
     objects = glyphs = 0;
-    title_begin();
+    title_begin(pipeline);
     vita2d_clear_screen();
 }
 
@@ -390,7 +390,6 @@ void notice_clear(GXColor color)
     vita2d_draw_rectangle(0, 0, 960, 544, RGBA8(color.r, color.g, color.b, 255));
 }
 
-static vita2d_texture* movie_frame;
 // Rev 2 MvOpen has encoded matte outside source rows 19..462 inclusive.
 enum { MovieTop = 19, MovieHeight = 444 };
 static const float movie_scale = 544.0f / MovieHeight;
@@ -717,8 +716,10 @@ void notice_present(void)
     if (menu_active && started != menu_first_draw) menu_warm_texture();
     MARK(swap);
     vita2d_swap_buffers();
-    if (overlap) queued = true;
-    else CHECK(!sceGxmDisplayQueueFinish());
+    if (overlap) {
+        queued = true;
+        queued_geometry = opening_times.reduced_passes != 0;
+    } else CHECK(!sceGxmDisplayQueueFinish());
     if (title_probe && opening_times.background) {
         retire_frame();
         title_measure();

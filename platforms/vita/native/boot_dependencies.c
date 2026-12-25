@@ -769,6 +769,7 @@ static void add_cost(struct OpeningTimes* t)
     t->draw += opening_times.draw;
     t->finish += opening_times.finish;
     t->backdrop_wait += opening_times.backdrop_wait;
+    t->pipelined += opening_times.pipelined;
     t->gpu_wait += opening_times.gpu_wait;
     t->submit += opening_times.submit;
     t->ticks += opening_times.ticks;
@@ -843,8 +844,9 @@ static void live_sample(uint64_t now, unsigned delta)
     }
     if (t.passes) {
         char cpu[224];
-        snprintf(cpu, sizeof(cpu), "TITLE CPU us background=%u bands=%u glow=%u lettering=%u hud=%u passes=%u culled=%u backdrop_wait_us=%u",
-                 t.background, t.bands, t.glow, t.lettering, t.hud, t.passes, t.culled, t.backdrop_wait);
+        snprintf(cpu, sizeof(cpu), "TITLE CPU us background=%u bands=%u glow=%u lettering=%u hud=%u passes=%u culled=%u "
+                 "backdrop_wait_us=%u pipelined=%u gpu_wait_us=%u",
+                 t.background, t.bands, t.glow, t.lettering, t.hud, t.passes, t.culled, t.backdrop_wait, t.pipelined, t.gpu_wait);
         if (periodic) queue_report(line, cpu);
         else report(cpu);
     }
@@ -1009,9 +1011,9 @@ static void live_menu_sample(uint64_t now)
     char line[384];
     snprintf(line, sizeof(line),
              "MENU LIVE kind=%u mixed=%d frames=%u us=%llu peak=%u ticks=%u draw=%u finish=%u "
-             "backdrop_wait_us=%u gpu_wait_us=%u swap=%u passes=%u background=%u reduced=%u probe_us=%u audio_us=%llu",
+             "backdrop_wait_us=%u pipelined=%u gpu_wait_us=%u swap=%u passes=%u background=%u reduced=%u probe_us=%u audio_us=%llu",
              kind, mixed, frames, (unsigned long long)(now-start), peak, t.ticks, t.draw, t.finish,
-             t.backdrop_wait, t.gpu_wait, t.submit, t.passes, t.background_passes, t.reduced_passes,
+             t.backdrop_wait, t.pipelined, t.gpu_wait, t.submit, t.passes, t.background_passes, t.reduced_passes,
              opening_times.probe, (unsigned long long)(costs.audio-audio));
     char sound[224];
     snprintf(sound, sizeof(sound),

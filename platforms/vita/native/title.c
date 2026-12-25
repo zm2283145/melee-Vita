@@ -158,15 +158,17 @@ static struct {
 } pending[317];
 static unsigned pending_count;
 static unsigned image_count;
-static vita2d_texture* backdrop;
+static vita2d_texture *backdrop, *alternate;
 static bool drawing_backdrop;
+static bool second_bank;
 
 void title_release(void)
 {
     CHECK(!drawing_backdrop);
     title_probe = false;
     if (backdrop) vita2d_free_texture(backdrop);
-    backdrop = NULL;
+    if (alternate) vita2d_free_texture(alternate);
+    backdrop = alternate = NULL;
     pending_count = menu_upload_us = 0;
     while (image_count) vita2d_free_texture(images[--image_count].texture);
     model_count = part_count = point_count = 0;
@@ -427,23 +429,34 @@ static void prepare_backdrop(void)
     vita2d_texture_set_filters(backdrop, SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
 }
 
-void title_begin(void)
+void title_begin(bool overlap)
 {
     if (menu_active) prepare_backdrop();
+    if (overlap) {
+        CHECK(backdrop);
+        vita2d_texture* previous = backdrop;
+        backdrop = alternate;
+        alternate = previous;
+        prepare_backdrop();
+        ++opening_times.pipelined;
+    }
     drawing_backdrop = backdrop != NULL;
     if (!drawing_backdrop) {
         vita2d_start_drawing();
         return;
     }
+    // Alternate whole-frame banks. The backdrop fence retires the preceding
+    // frame before its bank comes around again, including the HUD vertices.
+    second_bank = overlap && !second_bank;
+    if (second_bank) CHECK(vita2d_pool_free_space() >= NoticeFrameBytes);
     vita2d_pool_reset();
+    if (second_bank) CHECK(vita2d_pool_malloc(NoticeFrameBytes));
     begin_target(backdrop);
 }
 
 static unsigned resolve_to(vita2d_texture* target)
 {
     vita2d_end_drawing();
-    // The offscreen surface has no display sync object. Finish before sampling
-    // it, and keep both scenes' vertices alive until display retirement.
     uint64_t before = sceKernelGetProcessTimeWide();
     vita2d_wait_rendering_done();
     unsigned wait = sceKernelGetProcessTimeWide() - before;

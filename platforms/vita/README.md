@@ -97,12 +97,12 @@ The guest checks every scaled vertex, line and joint against that map.
 The test links the eight stage choices for the retained save; other picks
 stop with an error rather than substituting a different stage.
 
-The guest loads the selected fog and lights, then stops when the stage's
-first `Ground_GetStageGObj` returns. It checks the scaled joint hierarchy
+The guest loads the selected fog and lights, then runs the stage's first
+object initializer and checks its render registration, scaled joint hierarchy
 and registered map points. Corneria starts with object 7 instead of the
 point tree: the guest checks its three draw objects and uploaded textures,
 including the indexed palette. This is object creation, not a rendered
-stage. Per-object callbacks, later objects, fighter spawning, match ticks
+stage. Scheduled callbacks, later objects, fighter spawning, match ticks
 and return to title are not covered. The item task cannot run in this test.
 `DEMO title` measures title presentation intervals
 after the preload request; `slow30_us` is the longest 30-interval window.

@@ -322,7 +322,7 @@ static HSD_LObj* world_lights;
 
 void notice_fog(HSD_CObj* camera, HSD_Fog* fog)
 {
-    CHECK(camera && fog && fog->type == GX_FOG_LIN && fog->end > fog->start && !fog->fog_adj);
+    CHECK(camera && (!fog || (fog->type == GX_FOG_LIN && fog->end > fog->start && !fog->fog_adj)));
     CHECK(!world_camera || world_camera == camera);
     world_camera = camera;
     world_fog = fog;

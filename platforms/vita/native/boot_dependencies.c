@@ -618,6 +618,8 @@ __attribute__((noreturn)) void test_demo_entry(StartMeleeData* md)
     HSD_GObj* object = stage_info.map_gobjs[id];
     if (!object || !object->proc || !object->user_data || !object->hsd_obj)
         fail("demo first stage object");
+    if (!object->render_cb || object->gx_link != 3 || object->render_priority != 0)
+        fail("demo stage render registration");
     HSD_JObj* root = object->hsd_obj;
     if (!root->child || root->scale.x != param->y || root->scale.y != param->y ||
         root->scale.z != param->y) fail("demo stage scale");

@@ -64,23 +64,21 @@ def demo_preload_sources(root):
         rows = re.findall(r"\{([^{}]*)\}", callbacks[1])
         flags = [row.strip().rstrip(",").split(",")[-1].strip() for row in rows]
         names[match[1]] = len(flags)
-        selectors = ",\n".join(f"    {{ .x10.flags = {flag} }}" for flag in flags)
         source = (source[:match.start(2)] + f"""
     .grkind = {fields[0]}, .callbacks = {fields[1]}, .data1 = {fields[2]}, .on_init = {fields[3]},
     .on_touch_line = {fields[8]}, .on_check_shadow_render = {fields[9]},
 """ + source[match.end(2):])
-        source = source.replace(callbacks[1], "\n" + selectors)
-        # Run on_init until its first Ground_GetStageGObj returns. Per-object
-        # actions and render callbacks are outside this setup-only guest.
+        # Preserve the complete first callback row, including the stage's
+        # own object initializer. Later objects still supply light selectors.
         init = source.index(f"void {fields[3]}(void)\n{{")
         end = source.index("\n}", init)
-        first = re.search(r"\n    (gr\w+)\(\d+\);", source[init:end])
+        first = re.search(r"\n    (gr\w+)\((\d+)\);", source[init:end])
         if not first:
             raise ValueError(f"missing first stage object: {unit}")
         source = source[:init + first.end()] + source[end:]
-        helper = re.search(rf"\b{first[1]}\([^\n]*\)\n\{{", source)
-        start = source.index("gobj = Ground_GetStageGObj(", helper.end())
-        source = source[:source.index(";", start) + 1] + "\n    return gobj;" + source[source.index("\n}", start):]
+        selectors = ",\n".join("    {" + rows[i] + "}" if i == int(first[2])
+                                else f"    {{ .x10.flags = {flag} }}" for i, flag in enumerate(flags))
+        source = source.replace(callbacks[1], "\n" + selectors)
         # RGB565 allocations use complete 4x4 tiles.
         source = re.sub(r"GXGetTexBufferSize\((\w+), (\w+), 4, (?:0|'\\0'), 0\)",
                         r"(((\1 + 3) & ~3) * ((\2 + 3) & ~3) * 2)", source)
@@ -109,7 +107,8 @@ def demo_preload_sources(root):
     return fighters + [Path("src/melee/gr") / f"{unit}.c" for unit in stages] + [Path("src/melee") / name for name in (
         "gr/ground.c", "gr/grdatfiles.c", "gr/grbigblue.c",
         "it/item.c", "it/iteffect.c", "it/it_3F14.c", "it/itspawn.c", "it/it_26B1.c",
-        "gr/grdynamicattr.c", "gr/grmaterial.c", "mp/mpisland.c", "lb/lbcommand.c", "lb/lb_0219.c",
+        "gr/grdynamicattr.c", "gr/grmaterial.c", "gr/grdisplay.c", "gr/granime.c",
+        "mp/mpisland.c", "lb/lbcommand.c", "lb/lb_0219.c", "lb/lbshadow.c",
         "gr/grinishie1.c", "gr/grvenom.c", "mp/mplib.c", "ft/ftcpuattack.c",
         "pl/player.c", "pl/plstale.c", "pl/plbonus.c", "pl/plattack.c", "pl/pl_040D.c", "gm/gm_16A2.c",
         "ft/ftdata.c", "ft/kinds/ftKirby/ftkirby.c", "ef/efasync.c", "lb/lbrefract.c", "lb/lb_00F9.c",
@@ -355,8 +354,8 @@ def direct_notice(root, main):
         ("    Camera_80030730(Ground_801C20D0());", "\n}", """    extern void test_demo_entry(StartMeleeData*) __attribute__((noreturn));
     test_demo_entry(arg0);""")])
     adapt(root / "src/melee/gr/ground.c", [
-        ("        temp_r23 = HSD_JObjLoadJoint(temp_r24);", """        extern void vita_stage_model(UnkArchiveStruct*, HSD_Joint*);
-        vita_stage_model(archive, temp_r24);
+        ("        temp_r23 = HSD_JObjLoadJoint(temp_r24);", """        extern void vita_stage_model(UnkArchiveStruct*, int);
+        vita_stage_model(archive, map_id);
         temp_r23 = HSD_JObjLoadJoint(temp_r24);"""),
         ("        if (stage_datas[stageinfo->grkind]", "        HSD_GObjObject_80390A70(gobj, HSD_GObj_JObjKind, new_var);",
          """        if ((stage_datas[stageinfo->grkind]->callbacks[map_id].x10.flags & 0x20000000u) &&
@@ -373,6 +372,10 @@ def direct_notice(root, main):
         OSPanic(__FILE__, __LINE__, "stage selector count");
     vita_stage_environment(grDatFiles_GetArchive(), stage_data->callbacks);
     Ground_801C1E94();""")])
+    adapt(root / "src/melee/gr/grdisplay.c", [
+        ("HSD_FogSet(0);", "notice_fog(HSD_CObjGetCurrent(), NULL);"),
+        ("HSD_FogSet(GET_FOG(foggobj));", "notice_fog(HSD_CObjGetCurrent(), GET_FOG(foggobj));"),
+        ("            HSD_StateInvalidate(-1);", "            notice_flush_text();")])
     # The test ends before the first scheduled item tick.
     adapt(root / "src/melee/it/itspawn.c", [
         ("    RandomItemSpawner* alloc = &it_804A0E30;\n    it_8026C88C_inline(alloc);",
@@ -421,6 +424,9 @@ def direct_notice(root, main):
          '        OSPanic(__FILE__, __LINE__, "debug title timestamp");'),
         ("        HSD_SetEraseColor(erase_color.r,", "        HSD_CObjEndCurrent();",
          "        notice_clear(erase_color);\n")])
+    adapt(base / "shadow.c", [
+        ("GXGetTexBufferSize(width, height, GX_TF_I4, GX_FALSE, 0)",
+         "((width + 7) / 8) * ((height + 7) / 8) * 32")])
     adapt(base / "fog.c", [
         ("            GXGetViewportv(v);\n            fog->type", '            OSPanic(__FILE__, __LINE__, "missing fog descriptor");\n            fog->type'),
         ("            GXGetViewportv(v);\n            adj->width", '            OSPanic(__FILE__, __LINE__, "missing fog adjustment");\n            adj->width')])

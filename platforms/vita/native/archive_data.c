@@ -515,10 +515,41 @@ static void stage_joints(HSD_Archive* a, struct ModelData* data, HSD_Joint* j)
     }
 }
 
-void vita_stage_model(UnkArchiveStruct* slot, HSD_Joint* root)
+static void stage_material_tracks(HSD_Archive* a, struct ModelData* data,
+                                  HSD_MatAnimJoint* node, unsigned* remaining)
+{
+    for (; node; node = node->next) {
+        require_range(a, node, sizeof(*node));
+        if (!*remaining) OSPanic(__FILE__, __LINE__, "extra stage material joint");
+        --*remaining;
+        for (HSD_MatAnim* mat = node->matanim; mat; mat = mat->next) {
+            require_range(a, mat, sizeof(*mat));
+            if (!data->draws || mat->renderanim)
+                OSPanic(__FILE__, __LINE__, "stage material track");
+            --data->draws;
+            animation_tracks(a, &data->tracks, mat->aobjdesc, false);
+            for (HSD_TexAnim* tex = mat->texanim; tex; tex = tex->next) {
+                require_range(a, tex, sizeof(*tex));
+                swap_words(&tex->id, 1);
+                if (tex->imagetbl || tex->tluttbl || tex->n_imagetbl || tex->n_tluttbl || tex->next)
+                    OSPanic(__FILE__, __LINE__, "unsupported stage texture keys");
+                animation_tracks(a, &data->tracks, tex->aobjdesc, false);
+            }
+        }
+        stage_material_tracks(a, data, node->child, remaining);
+    }
+}
+
+void vita_stage_model(UnkArchiveStruct* slot, int id)
 {
     struct ModelData data = { .stage = true };
-    stage_joints(slot->unk0, &data, root);
+    struct UnkStageDat_x8_t* obj = &slot->unk4->unk8[id];
+    stage_joints(slot->unk0, &data, obj->joint);
+    if (obj->matanims) {
+        require_range(slot->unk0, obj->matanims, sizeof(*obj->matanims));
+        unsigned remaining = data.joints;
+        stage_material_tracks(slot->unk0, &data, obj->matanims[0], &remaining);
+    }
 }
 
 static void title_joints(HSD_Archive* a, struct ModelData* data, HSD_Joint* j,

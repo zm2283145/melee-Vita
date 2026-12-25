@@ -923,6 +923,12 @@ void menu_draw_object(HSD_DObj* object, Mtx view, Mtx model, float sx, float sy,
         sceGxmSetBackDepthWriteEnable(ctx, write);
     }
     for (HSD_TObj* t = mat->tobj; t; t = t->next) HSD_TOBJ_METHOD(t)->make_mtx(t);
+    // A trailing height map embosses the diffuse image; it is not an alpha mask.
+    HSD_TObj* diffuse = mat->tobj;
+    int embossed_diffuse = lottery && diffuse && diffuse->next && !diffuse->next->next &&
+                           tobj_colormap(diffuse) == TEX_COLORMAP_BLEND && diffuse->blending == 1.f &&
+                           tobj_alphamap(diffuse) == TEX_ALPHAMAP_NONE && tobj_bump(diffuse->next) &&
+                           tobj_colormap(diffuse->next) == TEX_COLORMAP_NONE;
     for (HSD_PObj* p = object->pobj; p; p = p->next) {
         unsigned id = 0;
         while (id < model_count && models[id].key != p->display) ++id;
@@ -1031,7 +1037,11 @@ void menu_draw_object(HSD_DObj* object, Mtx view, Mtx model, float sx, float sy,
                 if (lottery && tobj_bump(t)) {
                     bump_uv = v;
                     height = image;
-                    if (t->next) continue;
+                    if (t->next || embossed_diffuse) continue;
+                }
+                if (embossed_diffuse) {
+                    submit(Translucent, projection, v, part, image, ink);
+                    continue;
                 }
                 if (lottery && (tobj_bump(t) || (tobj_colormap(t) == TEX_COLORMAP_BLEND && !t->blending)) && !t->next) {
                     vita2d_color_vertex* vc = vita2d_pool_memalign(n * sizeof(*vc), 16);

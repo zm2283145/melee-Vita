@@ -36,7 +36,12 @@ static OSTime epoch;
 static u32 first_vblank;
 static SceUID disc = -1;
 static const char* disc_path = "ux0:data/GALE01.iso";
+#ifdef DIRECT_NOTICE
+extern bool manual_profile;
+#define card_dir (manual_profile ? "ux0:data/MLNAT0001-test" : "ux0:data/MLNAT0001-card")
+#else
 static const char card_dir[] = "ux0:data/MLNAT0001-card";
+#endif
 static unsigned long reset_code;
 static u32 progressive;
 
@@ -246,7 +251,7 @@ static int preload_worker(SceSize size, void* args)
 void css_read_frame(void)
 {
     preload.resume = 0;
-    if (preload.start || menu_active != SharedMenu) return;
+    if (preload.start) return;
     preload.start = sceKernelCreateSema("DVD start", 0, 0, 1, NULL);
     SceUID thread = sceKernelCreateThread("DVD preload", preload_worker, 0x10000101,
                                           0x10000, 0, 0, NULL);

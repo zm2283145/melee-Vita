@@ -335,6 +335,32 @@ def check_card_frame(frame):
     return None
 
 
+def check_lottery_idle(frame):
+    if len(frame) != 960 * 544 * 4:
+        return "incomplete Lottery scanout"
+
+    def pixels(x, y, w, h):
+        return (frame[i:i+3] for row in range(y, y+h)
+                for i in range(4 * (960 * row + x), 4 * (960 * row + x + w), 4))
+
+    def gold(region):
+        return sum(r > 110 and r > g > 70 and b < 75 for r, g, b in region)
+
+    if gold(pixels(640, 285, 36, 39)) < 400:
+        return "missing gold Lottery coin"
+    if sum(min(rgb) > 150 for rgb in pixels(336, 343, 130, 62)) < 500:
+        return "missing opaque Lottery pedestal"
+    # Stay inside each reel, away from the dark dividers and the bet outline.
+    for i, x in enumerate((704, 735, 766), 1):
+        reel = list(pixels(x, 294, 20, 22))
+        if sum(max(rgb) < 90 for rgb in reel) < 40 or sum(min(rgb) > 150 for rgb in reel) < 40:
+            return f"missing Lottery reel digit {i}"
+    for i, x in enumerate((622, 660), 1):
+        if gold(pixels(x, 196, 38, 40)) < 50:
+            return f"missing Lottery bet digit {i}"
+    return None
+
+
 def check_menu_frame(frame, state):
     # Sample inside the plates, clear of the text, edges and cursor glow.
     def patch(x, y):
@@ -418,8 +444,15 @@ def stage_boot_disc(iso, data):
         ("NtMemAc.usd", 4159, "b6497007b31440bb69152fabea66694e5f8c0c5e0656fc82c10eeabb2984bb9c"),
         ("GmTtAll.usd", 276257, "d9e385cc09fc8783334f897eed2a1bbf241ce6c2c439af9b4cb1f95ba5d24851"),
         ("MnMaAll.usd", 2155311, "6f0e758044170a5110d0602a1a6ff1d1f6599606e02d36fb7732c78800dcdb26"),
+        ("GmEvent.dat", 10820, "701e5498d886af770d3a7b7ff6c4d95954236349ff8a58f8d0f5ca6329d77aeb"),
+        ("TyDatai.usd", 19347, "7e0eaf267000c2734d1ef47e718c923995dfb6cf8ab32ec4e4babc0a84fcca11"),
+        ("TyDataf.dat", 25112, "78abb05e845ccd22855d74edfaeff6d78b8139ff06946fa011085209d43ab7c9"),
+        ("TyMnFigp.usd", 222593, "2ce520de3b11451b3635b65aa769b00c4c14f89481deea58c4aac20b84761d46"),
+        ("TyStand.dat", 84069, "324c392bf12fa238676e242e581e6f55f901fe4dc8ef456e69b1d1a3b23729a8"),
+        ("TyLight.dat", 37745, "17eae4a663733f1686774bb9b30773e21d65631917051a6589c3e7bd18c2084c"),
         ("SdMenu.usd", 87557, "a5990aa3caa1644c96ad7b1443ac543924959ca4d19eaa18e84ad34c0b9c4589"),
         ("SdToy.dat", 37096, "b85848efe459c9f4a6fa2eafbdcb0fbc562d0b9843ac9b378ace9faa37ed3cf4"),
+        ("SdToy.usd", 9866, "36d556204539d68c7f805815425d25f383cc8b7694d06edd6ac60ecb9f2f6aba"),
         ("LbRf.dat", 86, "e8c275128fd0ff3c16f29e672b6df014eefc286c842950e86771175795df5ba8"),
         ("PdPm.dat", 453, "240fc477461bcc20707be84c9cf82a465ed03cd080c6781cd5de6288102d94ea"),
         ("EfCoData.dat", 1334111, "996d78e2c0f4f550f968e2bd8f5e0d18fb8a7525f7e1cb7849a0c836bd7691c0"),
@@ -503,11 +536,12 @@ def run(args, root):
         str(root / "Vita3K.exe"), "--frontend", "sdl",
         "-B", "Vulkan", "-r", "MLNAT0001",
     ]
-    card = data / "MLNAT0001-card"
+    card = data / ("MLNAT0001-test" if args.card_route == "manual" else "MLNAT0001-card")
     if args.card_route == "live-load":
         (data / "melee").mkdir()
         (data / "GALE01.iso").rename(data / "melee" / "GALE01.iso")
-    if args.card_route not in ("opening", "demo", "demo-full", "restart", "live-load", "menu", "menu-live", "menu-css"):
+    menu_routes = ("menu", "menu-live", "menu-css", "manual", "archives", *TROPHY_PROFILES)
+    if args.card_route not in ("opening", "demo", "demo-full", *menu_routes, "live-load", "restart"):
         return launch(args, root, data, command, env, mode, args.card_route)
     if args.card_route != "restart":
         saved = Path(__file__).resolve().parents[3] / "build-vita" / "native" / "opening-card"
@@ -540,7 +574,7 @@ def run(args, root):
         if launch(args, root, data, command, env, mode, route):
             return 1
         after = {p.name: p.read_bytes() for p in card.iterdir()}
-        if route in ("menu", "menu-live", "menu-css") or args.live_menu:
+        if route in menu_routes or args.live_menu:
             # mnMain_Scene_OnEnter marks power time dirty. Only the disposable
             # copy may be updated by the original autosave.
             if before != {p.name: p.read_bytes() for p in saved.iterdir()}:
@@ -578,6 +612,8 @@ def launch(args, root, data, command, env, mode, route):
             image_id = 25 + MENU_IMAGES.index(args.menu_image)
         if route == "menu-css" and args.css_image:
             image_id = 37 if args.css_image == "portraits" else 36
+        if route == "lottery-draw" and args.lottery_images:
+            image_id = 40
         request = bytes([CARD_ROUTES.index(route), image_id, args.cpu3])
         if route == "menu-css":
             request += bytes([CSS_MODES.index(args.css_mode), 2 if args.css_stress else args.css_watch])
@@ -599,6 +635,15 @@ def launch(args, root, data, command, env, mode, route):
                 if any(line.startswith("NATIVE FAIL") for line in lines):
                     reason = "guest"
                     break
+                if route == "manual" and status is None and "LIVE title 600 presentations" in lines:
+                    if ("MANUAL natural opening" not in lines or "LOAD result=0 time_matches=37" not in lines
+                            or "LIVE title natural" not in lines or "LIVE title skip" in lines
+                            or any("opening Start" in line for line in lines)):
+                        reason = "manual opening did not reach the title naturally"
+                        break
+                    print(*lines, sep="\n")
+                    print("NATIVE PASS manual opening waiting for Start")
+                    return 0
                 if route == "menu-live" and status is None and "LIVE title 600 presentations" in lines:
                     if ("CSS live interactive" not in lines or "LOAD result=0 time_matches=37" not in lines
                             or "LIVE opening Start" not in lines or "LIVE title skip" not in lines
@@ -699,7 +744,7 @@ def launch(args, root, data, command, env, mode, route):
                     if route != "capture":
                         reason = None
                         print(*lines, sep="\n")
-                        files = list((data / "MLNAT0001-card").iterdir())
+                        files = list((data / ("MLNAT0001-test" if route == "manual" else "MLNAT0001-card")).iterdir())
                         expected = ("NATIVE PASS card image" if args.card_images else
                                     "NATIVE PASS GM_OPENING_MV GS_MOVIE_OPENING MvOpen title")
                         if route == "corrupt":
@@ -708,8 +753,19 @@ def launch(args, root, data, command, env, mode, route):
                             expected = "NATIVE PASS demo first stage object"
                         if route == "menu" or (route == "live" and args.live_menu):
                             expected = "NATIVE PASS menu image" if image_id else "NATIVE PASS menu navigation"
-                        if route == "menu-css":
+                        if route in ("menu-css", "archives"):
                             expected = "NATIVE PASS character select return"
+                        if route == "archives":
+                            clips = [re.fullmatch(r"ARCHIVES packets=(\d+) requested=(\d+) displayed=(\d+) draws=(\d+)", line)
+                                     for line in lines if line.startswith("ARCHIVES ")]
+                            if (len(clips) != 2 or not all(clips) or [m[1] for m in clips] != ["50280", "3428"]
+                                    or any(not 1 < int(m[3]) <= int(m[2]) < int(m[1]) or int(m[4]) < 2 for m in clips)):
+                                reason = "Archives playback or skip"
+                                break
+                        if route == "lottery-draw":
+                            expected = "NATIVE PASS Lottery images" if image_id else "NATIVE PASS Lottery draw"
+                        elif route in TROPHY_PROFILES:
+                            expected = "NATIVE PASS trophy profile and submenu"
                         if args.movie_image and image_id:
                             expected = "NATIVE PASS movie image"
                         if (status or not lines or lines[-1] != expected
@@ -734,6 +790,18 @@ def launch(args, root, data, command, env, mode, route):
                                                or int(r["fps_x100"]) != int(r["intervals"]) * 100000000 // int(r["us"])
                                                for r in samples)):
                                     raise ValueError("invalid CSS live timing")
+                            if route == "lottery-draw":
+                                for phase, count in (("idle", 120), ("draw", 300)):
+                                    timing = re.search(
+                                        rf"^LOTTERY intervals={count} us=(\d+) worst_us=(\d+) coins=(\d+) owned=(\d+)$",
+                                        "\n".join(lines), re.M)
+                                    if not timing or not 0 < int(timing[2]) <= int(timing[1]):
+                                        raise ValueError(f"missing Lottery {phase} timing")
+                                    if timing.group(3, 4) != (("999", "0") if phase == "idle" else ("998", "1")):
+                                        raise ValueError(f"unexpected Lottery {phase} balance or ownership")
+                                    ms = int(timing[1]) / (1000 * count)
+                                    print(f"Lottery {phase}: {1000/ms:.2f} FPS {ms:.2f} ms, "
+                                          f"worst {int(timing[2])/1000:.2f} ms")
                             if route == "menu-css" and args.css_watch:
                                 costs = [dict(re.findall(r"(\w+)=(\d+)", row)) for row in lines
                                          if row.startswith("CSS COST ")]
@@ -808,6 +876,17 @@ def launch(args, root, data, command, env, mode, route):
                                     ms = int(sample[1]) / (count * 1000)
                                     print(f"{phase}: {1000/ms:.2f} FPS {ms:.2f} ms, worst {int(sample[2])/1000:.2f} ms"
                                           f" at frame {sample[4]}, 30-frame low {30_000_000/int(sample[5]):.2f} FPS")
+                            return 0
+                        if route == "lottery-draw":
+                            for i in range(40, 44):
+                                image = data / f"card-{i}-0.rgba"
+                                reason = check_overlay(image)
+                                if not reason and i == 40:
+                                    reason = check_lottery_idle(image.read_bytes())
+                                if reason:
+                                    break
+                            if reason:
+                                break
                             return 0
                         image = data / f"card-{image_id}-0.rgba"
                         if args.movie_image and image.is_file():
@@ -941,6 +1020,13 @@ def launch(args, root, data, command, env, mode, route):
             if process.poll() is None:
                 process.kill()
             process.wait()
+            if route == "lottery-draw" and args.lottery_images:
+                captures = Path(tempfile.mkdtemp(prefix="lottery-", dir=args.vpk.parent))
+                print("Lottery captures:", captures)
+                for i, phase in enumerate(("idle", "coin", "lever", "reveal"), 40):
+                    frame = data / f"card-{i}-0.rgba"
+                    if frame.is_file() and frame.stat().st_size == 960 * 544 * 4:
+                        save_scanout(captures / f"{phase}.png", frame.read_bytes())
     for log in root.rglob("*.log"):
         messages = log.read_text(errors="replace").splitlines()
         for index, message in enumerate(messages):
@@ -953,13 +1039,15 @@ def launch(args, root, data, command, env, mode, route):
     return 1
 
 
-CARD_ROUTES = ("capture", "yes", "no", "live", "error", "seed", "load", "corrupt", "demo", "demo-full", "menu", "menu-live", "menu-css")
+TROPHY_PROFILES = ("trophy-full", "trophy-coins", "lottery-draw")
+CARD_ROUTES = ("capture", "yes", "no", "live", "error", "seed", "load", "corrupt", "demo", "demo-full",
+               "menu", "menu-live", "menu-css", *TROPHY_PROFILES, "manual", "archives")
 MENU_IMAGES = ("main", "selected", "vs", "special-preview", "special", "single-button", "lightning", "slomo",
                "main-80", "main-100", "main-120")
 CSS_MODES = ("vs", "stamina", "sudden-death", "giant", "tiny", "invisible", "fixed-camera",
              "single-button", "lightning", "slomo", "training", "target-test", "home-run",
              "10-man", "100-man", "3-minute", "15-minute", "endless", "cruel",
-             "classic", "adventure", "all-star")
+             "classic", "adventure", "all-star", "event", "camera-mode")
 MOVIE_IMAGES = ("video", "mark", "model", "slide", "title")
 
 if __name__ == "__main__":
@@ -991,6 +1079,7 @@ if __name__ == "__main__":
     parser.add_argument("--card-images", action="store_true", help="separate untimed Yes/No/error capture run")
     parser.add_argument("--movie-image", choices=MOVIE_IMAGES, help="untimed opening capture")
     parser.add_argument("--menu-image", choices=MENU_IMAGES, help="untimed menu capture")
+    parser.add_argument("--lottery-images", action="store_true")
     parser.add_argument("--css-image", nargs="?", const="cursor", choices=("cursor", "portraits"),
                         help="capture cursor movement or the VS portrait sequence")
     parser.add_argument("--css-mode", choices=CSS_MODES, default="vs")
@@ -1012,6 +1101,8 @@ if __name__ == "__main__":
         parser.error("--movie-image requires opening or yes without --card-images")
     if args.menu_image and args.card_route != "menu":
         parser.error("--menu-image requires --card-route menu")
+    if args.lottery_images and (args.card_route != "lottery-draw" or args.cpu3):
+        parser.error("--lottery-images requires --card-route lottery-draw without --cpu3")
     if (args.css_image or args.css_mode != "vs") and args.card_route != "menu-css":
         parser.error("CSS options require --card-route menu-css")
     if args.css_image == "portraits" and args.css_mode != "vs":

@@ -65,6 +65,7 @@ void vita_prepare_archive(u32* words, size_t size)
 #include "notice.h"
 #include "display_copy.h"
 #include <melee/mn/mncharsel.h>
+#include <melee/ty/types.h>
 #include <psp2/kernel/processmgr.h>
 #include <melee/ef/types.h>
 #include <melee/gr/types.h>
@@ -76,11 +77,13 @@ void vita_prepare_archive(u32* words, size_t size)
 #include <melee/pl/types.h>
 #include <sysdolphin/baselib/psstructs.h>
 #endif
-static void require_range(HSD_Archive* archive, const void* ptr, size_t size)
+#define require_range(a, p, n) require_range_at(a, p, n, __LINE__)
+static void require_range_at(HSD_Archive* archive, const void* ptr, size_t size, int line)
 {
     uintptr_t offset = (uintptr_t) ptr - (uintptr_t) archive->data;
     if (offset % 4 || size > archive->header.data_size || offset > archive->header.data_size - size)
-        OSPanic(__FILE__, __LINE__, "scene descriptor outside archive");
+        OSPanic(__FILE__, line, "scene descriptor offset=%x size=%u archive=%u",
+                (unsigned)offset, (unsigned)size, (unsigned)archive->header.data_size);
 }
 
 static void swap_words(void* data, unsigned count)
@@ -380,6 +383,7 @@ struct ModelData {
     void* tables[163];
     void* weights[140];
     void* palettes[276];
+    void** prize_materials;
     int menu;
     unsigned joints, draws, tracks, images;
     bool stage;
@@ -392,7 +396,9 @@ static void model_image(HSD_Archive* a, struct ModelData* data, HSD_ImageDesc* i
     image->height = __builtin_bswap16(image->height);
     swap_words(&image->format, 4);
     if (++data->images > (data->menu == CharacterSelect ? 1842 : 502) || image->mipmap || !image->width || !image->height ||
-        image->width > 512 || image->height > (data->menu ? 304 : 256))
+        (data->prize_materials ?
+            (image->width > 1024 || image->height > 634 || (unsigned)image->width * image->height > 512 * 512) :
+            (image->width > 512 || image->height > (data->menu == TrophyLottery ? 308 : data->menu ? 304 : 256))))
         OSPanic(__FILE__, __LINE__, "invalid title image");
     unsigned rows = 8;
     unsigned cols = 8;
@@ -402,7 +408,7 @@ static void model_image(HSD_Archive* a, struct ModelData* data, HSD_ImageDesc* i
         break;
     case GX_TF_I4: case GX_TF_CMPR: break;
     case GX_TF_I8: case GX_TF_IA4: rows = 4; break;
-    case GX_TF_IA8: rows = cols = 4; break;
+    case GX_TF_RGB565: case GX_TF_RGB5A3: case GX_TF_RGBA8: case GX_TF_IA8: rows = cols = 4; break;
     case GX_TF_C8:
         if (!data->stage && !data->menu) OSPanic(__FILE__, __LINE__, "indexed title texture");
         rows = 4;
@@ -410,7 +416,7 @@ static void model_image(HSD_Archive* a, struct ModelData* data, HSD_ImageDesc* i
     default: OSPanic(__FILE__, __LINE__, "model texture format");
     }
     require_range(a, image->image_ptr, ((image->width + cols - 1) / cols) *
-                  ((image->height + rows - 1) / rows) * 32);
+                  ((image->height + rows - 1) / rows) * (image->format == GX_TF_RGBA8 ? 64 : 32));
 }
 
 static void light_path(HSD_Archive* a, HSD_Joint* joint)
@@ -465,16 +471,8 @@ static void scene_palette(HSD_Archive* a, struct ModelData* data, HSD_TlutDesc* 
     require_range(a, lut->lut, lut->n_entries * 2);
 }
 
-static void model_draw(HSD_Archive* a, struct ModelData* data, HSD_DObjDesc* d)
+static void scene_material(HSD_Archive* a, struct ModelData* data, HSD_MObjDesc* m)
 {
-    require_range(a, d, sizeof(*d));
-    HSD_MObjDesc* m = d->mobjdesc;
-    HSD_PObjDesc* p = d->pobjdesc;
-    require_range(a, m, sizeof(*m));
-    require_range(a, p, sizeof(*p));
-    if (++data->draws > (data->menu == CharacterSelect ? 409 : data->menu ? 172 : 34) || d->class_name || m->class_name || m->renderdesc ||
-        p->class_name || (!data->menu && (p->next || p->u.joint)))
-        OSPanic(__FILE__, __LINE__, "title draw layout");
     require_range(a, m->mat, sizeof(*m->mat));
     if (m->pedesc) require_range(a, m->pedesc, sizeof(*m->pedesc));
     swap_words(&m->rendermode, 1);
@@ -485,7 +483,9 @@ static void model_draw(HSD_Archive* a, struct ModelData* data, HSD_DObjDesc* d)
         if (t->lod) {
             require_range(a, t->lod, sizeof(*t->lod));
             swap_words(&t->lod->minFilt, 2);
-            if (data->menu != CharacterSelect || t->lod->minFilt != GX_LINEAR || t->lod->LODBias)
+            if ((data->menu != CharacterSelect && data->menu != TrophyLottery) ||
+                (t->lod->minFilt != GX_LINEAR && !(data->prize_materials && t->lod->minFilt == GX_NEAR)) ||
+                t->lod->LODBias)
                 OSPanic(__FILE__, __LINE__, "unexpected texture LOD");
         }
         swap_words(&t->id, 13);
@@ -504,6 +504,24 @@ static void model_draw(HSD_Archive* a, struct ModelData* data, HSD_DObjDesc* d)
                 OSPanic(__FILE__, __LINE__, "stage palette");
         }
     }
+}
+
+enum { MaxPrizeDraws = 293 }; // TyBayone.dat
+
+static void model_draw(HSD_Archive* a, struct ModelData* data, HSD_DObjDesc* d)
+{
+    require_range(a, d, sizeof(*d));
+    HSD_MObjDesc* m = d->mobjdesc;
+    HSD_PObjDesc* p = d->pobjdesc;
+    require_range(a, m, sizeof(*m));
+    require_range(a, p, sizeof(*p));
+    unsigned limit = data->prize_materials ? MaxPrizeDraws :
+                     data->menu == CharacterSelect ? 409 : data->menu ? 183 : 34;
+    if (++data->draws > limit || d->class_name || m->class_name || m->renderdesc ||
+        p->class_name || (!data->menu && (p->next || p->u.joint)))
+        OSPanic(__FILE__, __LINE__, "title draw layout");
+    if (!data->prize_materials || first_reference(data->prize_materials, MaxPrizeDraws, m))
+        scene_material(a, data, m);
     for (; p; p = p->next) scene_polygon(a, data, p);
     if (data->stage)
         for (HSD_TObjDesc* t = m->texdesc; t; t = t->next)
@@ -606,10 +624,11 @@ static void title_joints(HSD_Archive* a, struct ModelData* data, HSD_Joint* j,
     for (; j; j = j->next, anim = anim ? anim->next : NULL,
          mat = mat ? mat->next : NULL, shape = shape ? shape->next : NULL) {
         require_range(a, j, sizeof(*j));
-        if (anim || !css) require_range(a, anim, sizeof(*anim));
-        if (mat || !css) require_range(a, mat, sizeof(*mat));
-        if (shape || !css) require_range(a, shape, sizeof(*shape));
-        if (++data->joints > (css ? 305 : data->menu ? 272 : 37) || (!data->menu && j->mtx) || j->class_name || j->robjdesc || (anim && anim->robj_anim))
+        int optional = css || data->menu == TrophyLottery;
+        if (anim || !optional) require_range(a, anim, sizeof(*anim));
+        if (mat || !optional) require_range(a, mat, sizeof(*mat));
+        if (shape || !optional) require_range(a, shape, sizeof(*shape));
+        if (++data->joints > (css ? 305 : data->menu ? 292 : 37) || (!data->menu && j->mtx) || j->class_name || j->robjdesc || (anim && anim->robj_anim))
             OSPanic(__FILE__, __LINE__, "title hierarchy");
         if (j->mtx) {
             require_range(a, j->mtx, sizeof(Mtx));
@@ -625,7 +644,7 @@ static void title_joints(HSD_Archive* a, struct ModelData* data, HSD_Joint* j,
         HSD_MatAnim* m = mat ? mat->matanim : NULL;
         for (HSD_DObjDesc* d = j->u.dobjdesc; d; d = d->next) {
             model_draw(a, data, d);
-            if (css && !mat) continue;
+            if (optional && !mat) continue;
             require_range(a, m, sizeof(*m));
             if (m->renderanim) OSPanic(__FILE__, __LINE__, "title render animation");
             animation_tracks(a, &data->tracks, m->aobjdesc, false, limit);
@@ -704,6 +723,57 @@ static void css_scene(HSD_Archive* a, struct MnSelectChrDataTable* table)
         OSPanic(__FILE__, __LINE__, "incomplete character select archive");
 }
 
+static void menu_lights(HSD_Archive* a, const char* symbol, unsigned ambient, unsigned count, unsigned type)
+{
+    LightList** lights = HSD_ArchiveGetPublicAddress(a, symbol);
+    require_range(a, lights, (count + 1) * sizeof(*lights));
+    if (lights[count]) OSPanic(__FILE__, __LINE__, "menu light count");
+    for (unsigned i = 0; i < count; ++i) {
+        require_range(a, lights[i], sizeof(*lights[i]));
+        HSD_LightDesc* light = lights[i]->desc;
+        require_range(a, light, sizeof(*light));
+        light->flags = __builtin_bswap16(light->flags);
+        if (light->flags != (i ? type : ambient) || light->attnflags || light->next)
+            OSPanic(__FILE__, __LINE__, "menu lights");
+        if (i) {
+            require_range(a, light->position, sizeof(*light->position));
+            swap_words(&light->position->pos, 3);
+            if ((type & LOBJ_TYPE_MASK) == LOBJ_INFINITE) {
+                require_range(a, light->u.shininess, sizeof(float));
+                swap_words(light->u.shininess, 1);
+            } else {
+                require_range(a, light->u.point, sizeof(*light->u.point));
+                swap_words(light->u.point, 3);
+            }
+        }
+    }
+}
+
+static void lottery_scene(HSD_Archive* a, HSD_CameraDescPerspective* camera)
+{
+    if (a->header.file_size != 222593 || a->header.data_size != 217188)
+        OSPanic(__FILE__, __LINE__, "unexpected Lottery archive");
+    perspective(a, camera);
+    menu_lights(a, "ScMenFigure_scene_lights", 4, 3, 0xE);
+    menu_active = TrophyLottery;
+    struct ModelData data = { .menu = TrophyLottery };
+#define PON_TREE(name) title_joints(a, &data, \
+    HSD_ArchiveGetPublicAddress(a, "ToyFigurePon" name "_Top_joint"), \
+    HSD_ArchiveGetPublicAddress(a, "ToyFigurePon" name "_Top_animjoint"), \
+    HSD_ArchiveGetPublicAddress(a, "ToyFigurePon" name "_Top_matanim_joint"), NULL)
+    PON_TREE("Bet");
+    PON_TREE("Bg");
+    PON_TREE("Coin");
+    PON_TREE("Lever");
+    PON_TREE("Nget");
+    PON_TREE("Nm");
+    PON_TREE("Panel");
+    PON_TREE("Par");
+#undef PON_TREE
+    if (data.joints != 48 || data.draws != 62 || data.images != 53)
+        OSPanic(__FILE__, __LINE__, "incomplete Lottery archive");
+}
+
 static void menu_scene(HSD_Archive* a, HSD_CameraDescPerspective* camera)
 {
     if (a->header.file_size != 2155311 || a->header.data_size != 2100440)
@@ -713,23 +783,7 @@ static void menu_scene(HSD_Archive* a, HSD_CameraDescPerspective* camera)
     require_range(a, fog, sizeof(*fog));
     swap_words(&fog->type, 1);
     swap_words(&fog->start, 2);
-    LightList** lights = HSD_ArchiveGetPublicAddress(a, "ScMenMain_scene_lights");
-    require_range(a, lights, 4 * sizeof(*lights));
-    if (lights[3]) OSPanic(__FILE__, __LINE__, "menu light count");
-    for (int i = 0; i < 3; ++i) {
-        require_range(a, lights[i], sizeof(*lights[i]));
-        HSD_LightDesc* light = lights[i]->desc;
-        require_range(a, light, sizeof(*light));
-        light->flags = __builtin_bswap16(light->flags);
-        if (light->flags != (i ? 0xE : 0x24) || light->attnflags || light->next)
-            OSPanic(__FILE__, __LINE__, "menu lights");
-        if (i) {
-            require_range(a, light->position, sizeof(*light->position));
-            require_range(a, light->u.point, sizeof(*light->u.point));
-            swap_words(&light->position->pos, 3);
-            swap_words(light->u.point, 3);
-        }
-    }
+    menu_lights(a, "ScMenMain_scene_lights", 0x24, 3, 0xE);
     menu_active = SharedMenu;
     struct ModelData data = { .menu = SharedMenu };
 #define MENU_TREE(name) title_joints(a, &data, \
@@ -742,9 +796,15 @@ static void menu_scene(HSD_Archive* a, HSD_CameraDescPerspective* camera)
     MENU_TREE("ConTop");
     MENU_TREE("Cursor");
     MENU_TREE("ConKm");
-#undef MENU_TREE
-    if (data.joints != 272 || data.draws != 172 || data.images != 329)
+    MENU_TREE("ConEv");
+    MENU_TREE("MarkEv");
+    if (data.joints != 287 || data.draws != 181 || data.images != 361)
         OSPanic(__FILE__, __LINE__, "incomplete menu archive");
+    MENU_TREE("ConGa");
+    MENU_TREE("CursorGa");
+#undef MENU_TREE
+    if (data.joints != 292 || data.draws != 183 || data.images != 365)
+        OSPanic(__FILE__, __LINE__, "incomplete Archives models %u", data.images);
 }
 #endif
 
@@ -1048,11 +1108,123 @@ static void stage_archive(HSD_Archive* archive, UnkStageDat* map)
     u32* tex = HSD_ArchiveGetPublicAddress(archive, "map_texg");
     if (cmd || tex) effect_banks(archive, cmd, tex, 30);
 }
+
+static void trophy_metadata(HSD_Archive* a, TrophyData* models)
+{
+    if (a->header.file_size != 19347 || a->header.data_size != 19144)
+        OSPanic(__FILE__, __LINE__, "unexpected trophy metadata revision");
+    TrophyData* variants = HSD_ArchiveGetPublicAddress(a, "tyInitModelDTbl");
+    require_range(a, models, (TY_TROPHY_COUNT + 1) * sizeof(*models));
+    require_range(a, variants, 6 * sizeof(*variants));
+    for (unsigned i = 0; i <= TY_TROPHY_COUNT; ++i) {
+        swap_words(&models[i], 8);
+        if (models[i].id != (i == TY_TROPHY_COUNT ? -1 : (int)i))
+            OSPanic(__FILE__, __LINE__, "unexpected trophy roster");
+    }
+    for (unsigned i = 0; i < 6; ++i) swap_words(&variants[i], 8);
+    if (variants[5].id != -1) OSPanic(__FILE__, __LINE__, "trophy variant terminator");
+
+    const struct { const char* name; unsigned count; } lists[] = {
+        {"tyNoGetUsTbl", 2}, {"tyExpDifferentTbl", 6}, {"tyModelSortTbl", (TY_TROPHY_COUNT + 1) * 6},
+    };
+    for (unsigned i = 0; i < ARRAY_SIZE(lists); ++i) {
+        u16* values = HSD_ArchiveGetPublicAddress(a, lists[i].name);
+        require_range(a, values, lists[i].count * sizeof(*values));
+        for (unsigned j = 0; j < lists[i].count; ++j) values[j] = __builtin_bswap16(values[j]);
+    }
+    // The base display table contains one duplicate ID. Keep the original
+    // order: the display room takes the first match after checking overrides.
+    for (int us = 0; us < 2; ++us) {
+        TyDspEntry* entries = HSD_ArchiveGetPublicAddress(a, us ? "tyDisplayModelUsTbl" : "tyDisplayModelTbl");
+        unsigned count = us ? 5 : TY_TROPHY_COUNT + 2;
+        require_range(a, entries, count * sizeof(*entries));
+        for (unsigned i = 0; i < count; ++i) {
+            swap_words(&entries[i].x00, 1);
+            swap_words(&entries[i].x08, 2);
+        }
+        if (entries[count - 1].x00 != -1) OSPanic(__FILE__, __LINE__, "trophy display terminator");
+    }
+}
+
+static void trophy_files(HSD_Archive* a, ToyModelFile* files)
+{
+    if (a->header.file_size != 25112 || a->header.data_size != 25032)
+        OSPanic(__FILE__, __LINE__, "unexpected trophy filenames revision");
+    for (unsigned us = 0; us < 2; ++us) {
+        unsigned count = us ? 5 : TY_TROPHY_COUNT;
+        if (us) files = HSD_ArchiveGetPublicAddress(a, "tyModelFileUsTbl");
+        require_range(a, files, count * sizeof(*files));
+        for (unsigned i = 0; i < count; ++i) {
+            ToyModelFile* file = &files[i];
+            swap_words(&file->trophy_id, 1);
+            if ((unsigned)file->trophy_id >= TY_TROPHY_COUNT ||
+                !memchr(file->archive_name, 0, sizeof(file->archive_name)) ||
+                !memchr(file->symbol_name, 0, sizeof(file->symbol_name)))
+                OSPanic(__FILE__, __LINE__, "invalid trophy filename entry");
+        }
+    }
+}
 #endif
 
 void vita_notice_camera(HSD_Archive* archive)
 {
 #ifdef DIRECT_NOTICE
+    if (HSD_ArchiveGetPublicAddress(archive, "ScToyLightMaster0_scene_lights")) {
+        if (archive->header.file_size != 37745 || archive->header.data_size != 36244)
+            OSPanic(__FILE__, __LINE__, "unexpected trophy lights revision");
+        menu_lights(archive, "ScToyLightMaster0_scene_lights", 4, 4, 0xD);
+        return;
+    }
+    HSD_Joint* stand = HSD_ArchiveGetPublicAddress(archive, "ToyStandModel_TopN_joint");
+    if (stand) {
+        if (archive->header.file_size != 84069 || archive->header.data_size != 83520)
+            OSPanic(__FILE__, __LINE__, "unexpected trophy stand revision");
+        struct ModelData data = { .menu = TrophyLottery };
+        title_joints(archive, &data, stand, NULL, NULL, NULL);
+        const char* actions[] = {"ToyStandModel_TopN_ACTION_action1_matanim_joint",
+                                 "ToyStandModel_TopN_ACTION_action2_matanim_joint"};
+        for (unsigned i = 0; i < ARRAY_SIZE(actions); ++i) {
+            HSD_MatAnimJoint* mat = HSD_ArchiveGetPublicAddress(archive, actions[i]);
+            for (unsigned j = 0; j < data.joints; ++j) {
+                require_range(archive, mat, sizeof(*mat));
+                if (mat->matanim) {
+                    require_range(archive, mat->matanim, sizeof(*mat->matanim));
+                    animation_tracks(archive, &data.tracks, mat->matanim->aobjdesc, false, 2048);
+                }
+                // Both stand actions end in two sibling joints, not a chain.
+                mat = mat->child ? mat->child : mat->next;
+            }
+            if (mat) OSPanic(__FILE__, __LINE__, "extra trophy stand animation");
+        }
+        if (data.joints != 5 || data.draws != 1 || data.tracks != 2)
+            OSPanic(__FILE__, __LINE__, "incomplete trophy stand");
+        return;
+    }
+    if (menu_active == TrophyLottery && archive->header.nb_public == 1) {
+        const char* name = archive->symbols + archive->public_info[0].symbol;
+        if (!strncmp(name, "Toy", 3) && strstr(name, "_joint")) {
+            void* materials[MaxPrizeDraws] = {0};
+            struct ModelData data = { .menu = TrophyLottery, .prize_materials = materials };
+            title_joints(archive, &data, HSD_ArchiveGetPublicAddress(archive, name), NULL, NULL, NULL);
+            if (!data.joints || !data.draws) OSPanic(__FILE__, __LINE__, "empty trophy model");
+            return;
+        }
+    }
+    TrophyData* models = HSD_ArchiveGetPublicAddress(archive, "tyInitModelTbl");
+    HSD_CameraDescPerspective* figure = HSD_ArchiveGetPublicAddress(archive, "ScMenFigure_cam_int1_camera");
+    if (figure && HSD_ArchiveGetPublicAddress(archive, "ToyFigurePonPanel_Top_joint")) {
+        lottery_scene(archive, figure);
+        return;
+    }
+    if (models) {
+        trophy_metadata(archive, models);
+        return;
+    }
+    ToyModelFile* files = HSD_ArchiveGetPublicAddress(archive, "tyModelFileTbl");
+    if (files) {
+        trophy_files(archive, files);
+        return;
+    }
     it_804D6D20_t* items = HSD_ArchiveGetPublicAddress(archive, "itPublicData");
     if (items) {
         require_range(archive, items, sizeof(*items));

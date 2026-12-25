@@ -27,6 +27,8 @@
 #include "notice.h"
 #include <psp2/kernel/cpu.h>
 #include <psp2/kernel/threadmgr.h>
+#include <melee/gm/gm_1601.h>
+#include <melee/ty/forward.h>
 #include <melee/gm/gmopening.h>
 #include <melee/mn/mnmain.h>
 #include <melee/gr/grdatfiles.h>
@@ -591,6 +593,7 @@ void live_title(void)
 {
     if (live_start) return;
     live_start = presents;
+    if (live_css) css_read_frame();
     report(gm_GetCurrentGameMode() == GM_TITLE ? "LIVE title skip" : "LIVE title natural");
 }
 static uint64_t demo_first, demo_last, demo_worst, demo_window, demo_recent[30];
@@ -1049,6 +1052,118 @@ static void sample_recovery(uint64_t now, unsigned delta, bool leaving)
         }
     }
 }
+bool manual_profile;
+static bool archives_probe, archives_css;
+enum { TrophyFull = 13, TrophyCoins = 14, LotteryDraw = 15 };
+static void capture_scanout(unsigned age, int id);
+
+static void check_lottery_draw(void)
+{
+    if (gm_801623D8() != 9980 || Toy_GetTrophyTotal() != 1) fail("Lottery draw");
+    unsigned owned = 0;
+    for (unsigned i = 0; i < TY_TROPHY_COUNT; ++i) {
+        int copies = Toy_803048C0(i);
+        if (copies != 0 && copies != 1) fail("Lottery duplicate prize");
+        if (!!copies != !!Toy_80304924(i)) fail("Lottery prize flag");
+        owned += copies;
+    }
+    if (owned != 1) fail("Lottery prize count");
+}
+
+static void trophy_profile_presented(uint64_t now)
+{
+    static uint64_t previous, start, worst;
+    static unsigned frames;
+    if (menu_active == TrophyLottery && card_route == LotteryDraw) {
+        if (gm_GetCurrentGameMode() != GM_TOY_LOTTERY) fail("Lottery dispatch");
+        char line[128];
+        ++frames;
+        if (route_capture) {
+            const unsigned targets[] = {120, 201, 228, 330};
+            if (frames == 1) report("LOTTERY first presentation");
+            card_buttons = frames >= 180 && frames < 183 ? SCE_CTRL_CROSS : 0;
+            for (unsigned i = 0; i < ARRAY_SIZE(targets); ++i) {
+                if (frames + 6 >= targets[i] && frames <= targets[i])
+                    capture_scanout(frames + 38 - targets[i], 40 + i);
+                if (frames == targets[i]) {
+                    snprintf(line, sizeof(line), "LOTTERY capture=%u coins=%u owned=%d",
+                             frames, gm_801623D8() / 10u, Toy_GetTrophyTotal());
+                    report(line);
+                }
+            }
+            if (frames == targets[ARRAY_SIZE(targets)-1]) {
+                check_lottery_draw();
+                report("NATIVE PASS Lottery images");
+                sceKernelExitProcess(0);
+            }
+            return;
+        }
+        if (frames == 1) {
+            snprintf(line, sizeof(line), "LOTTERY entry_us=%u", (unsigned)(now - previous));
+            report(line);
+        }
+        if (frames == 60) start = now;
+        if (frames > 60 && now - previous > worst) worst = now - previous;
+        previous = now;
+        card_buttons = frames >= 180 && frames < 183 ? SCE_CTRL_CROSS : 0;
+        if (frames == 180 || frames == 480) {
+            snprintf(line, sizeof(line), "LOTTERY intervals=%u us=%u worst_us=%u coins=%u owned=%d",
+                     frames == 180 ? 120 : 300, (unsigned)(now - start), (unsigned)worst,
+                     gm_801623D8() / 10u, Toy_GetTrophyTotal());
+            report(line);
+            start = now;
+            worst = 0;
+        }
+        if (frames == 480) {
+            check_lottery_draw();
+            report("NATIVE PASS Lottery draw");
+            sceKernelExitProcess(0);
+        }
+        return;
+    }
+    if (!loaded || gm_GetCurrentGameMode() != GM_MENU) fail("trophy profile dispatch");
+    previous = now;
+    ++menu_frames;
+    card_buttons = 0;
+    if (menu_frames == 1) {
+        if (card_route == TrophyFull) {
+            u16* flags = gmMainLib_GetTrophyFlags();
+            // One copy per ID, marked new as on the first award.
+            for (unsigned i = 0; i < TY_TROPHY_COUNT; ++i) flags[i] = 0x8001;
+            *gmMainLib_GetTrophyCount() = TY_TROPHY_COUNT;
+        } else {
+            // The original Lottery divides the stored balance by ten.
+            gm_801623FC(9990);
+        }
+    }
+    unsigned step = menu_frames / 60;
+    if (step >= 2 && step <= 5 && menu_frames % 60 < 3)
+        card_buttons = step == 4 ? SCE_CTRL_CROSS : SCE_CTRL_DOWN;
+    if (card_route == LotteryDraw && menu_frames >= 360 && menu_frames < 363)
+        card_buttons = SCE_CTRL_CROSS;
+    if (menu_frames > 480) fail("Lottery entry timeout");
+    if (menu_frames != 360) return;
+    unsigned owned = 0;
+    for (unsigned i = 0; i < TY_TROPHY_COUNT; ++i) {
+        int copies = Toy_803048C0(i);
+        if (card_route == TrophyFull && (copies != 1 || !Toy_80304924(i)))
+            fail("full trophy profile flags");
+        owned += copies != 0;
+    }
+    unsigned coins = gm_801623D8() / 10u;
+    char line[96];
+    snprintf(line, sizeof(line), "TROPHY profile owned=%u roster=%u coins=%u", owned, TY_TROPHY_COUNT, coins);
+    report(line);
+    if (mn_804A04F0.cur_menu != MENU_KIND_TOY || mn_804A04F0.hovered_selection != SEL_TOY_LOTTERY ||
+        owned != Toy_GetTrophyTotal() || (card_route == TrophyFull ? owned != TY_TROPHY_COUNT :
+                                        (card_route == LotteryDraw ? owned != 0 : owned >= TY_TROPHY_COUNT) ||
+                                        coins != 999))
+        fail("trophy profile or submenu");
+    if (card_route == LotteryDraw) return;
+    report("NATIVE PASS trophy profile and submenu");
+    sceKernelExitProcess(0);
+}
+
 static const unsigned menu_capture_frames[] = {60, 330, 390, 510, 570, 990, 1050, 1110, 80, 100, 120};
 static struct FrameCosts menu_entry_costs;
 static void capture_choice(unsigned age)
@@ -1066,19 +1181,9 @@ static void capture_choice(unsigned age)
         age = 32 + reads++;
         if (card_route == 12 && age == 38) reads = 0;
     } else if (decision != route_capture || choice) return;
-    if (age < 32 || age > 38) return;
-    SceDisplayFrameBuf fb = { .size = sizeof(fb) };
-    if (sceDisplayGetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME) < 0 ||
-        !fb.base || fb.width != 960 || fb.height != 544 || fb.pitch != 960)
-        fail("choice scanout");
-    (void)*(volatile unsigned*)fb.base;
-    if (age != 38) return;
+    capture_scanout(age, route_capture);
+    if (age != 38 || card_route == 12) return;
     char path[64];
-    snprintf(path, sizeof(path), "ux0:data/card-%d-0.rgba", route_capture);
-    FILE* out = fopen(path, "wb");
-    if (!out || fwrite(fb.base, 960 * 544 * 4, 1, out) != 1 || fclose(out))
-        fail("choice capture");
-    if (card_route == 12) return;
     AIReset();
     if (route_capture >= 25) {
         snprintf(path, sizeof(path), "CAPTURE menu=%u selection=%u frame=%u",
@@ -1175,6 +1280,22 @@ static void live_menu_sample(uint64_t now)
     t = (struct OpeningTimes){0};
 }
 
+static void capture_scanout(unsigned age, int id)
+{
+    if (age < 32 || age > 38) return;
+    SceDisplayFrameBuf fb = { .size = sizeof(fb) };
+    if (sceDisplayGetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME) < 0 ||
+        !fb.base || fb.width != 960 || fb.height != 544 || fb.pitch != 960)
+        fail("choice scanout");
+    (void)*(volatile unsigned*)fb.base;
+    if (age != 38) return;
+    char path[64];
+    snprintf(path, sizeof(path), "ux0:data/card-%d-0.rgba", id);
+    FILE* out = fopen(path, "wb");
+    if (!out || fwrite(fb.base, 960 * 544 * 4, 1, out) != 1 || fclose(out))
+        fail("choice capture");
+}
+
 int test_css_right, test_css_vertical;
 unsigned test_css_back_ticks;
 static unsigned css_selection;
@@ -1184,7 +1305,7 @@ static const unsigned css_modes[] = {
     GM_INVISIBLE_VS, GM_CAMERA_VS, GM_SINGLE_BUTTON_VS, GM_LIGHTNING_VS, GM_SLOMO_VS,
     GM_TRAINING, GM_TARGET_TEST, GM_HOME_RUN_CONTEST,
     GM_10MAN_VS, GM_100MAN_VS, GM_3MIN_VS, GM_15MIN_VS, GM_ENDLESS_VS, GM_CRUEL_VS,
-    GM_CLASSIC, GM_ADVENTURE, GM_ALLSTAR,
+    GM_CLASSIC, GM_ADVENTURE, GM_ALLSTAR, GM_EVENT, GM_CAMERA_MODE,
 };
 
 static void css_portraits(unsigned frame, uint64_t now)
@@ -1289,6 +1410,8 @@ static void css_portraits(unsigned frame, uint64_t now)
 static unsigned css_menu_row(void)
 {
     extern unsigned test_multiman_cursor(void);
+    extern unsigned test_event_cursor(void);
+    if (mn_804A04F0.cur_menu == MENU_KIND_EVENT) return test_event_cursor();
     return mn_804A04F0.cur_menu == MENU_KIND_MULTI_VS ? test_multiman_cursor() :
                                                        mn_804A04F0.hovered_selection;
 }
@@ -1312,6 +1435,37 @@ static void css_report(const char* line, const char* detail, uint64_t end, unsig
     }
 }
 
+static void menu_pacing(uint64_t now)
+{
+    static uint64_t previous;
+    static unsigned kind, row, frames, peak, missed, elapsed, motion;
+    unsigned current = mn_804A04F0.cur_menu;
+    unsigned selection = mn_804A04F0.hovered_selection;
+    bool shared = menu_active == SharedMenu;
+    if (previous) {
+        unsigned delta = now - previous;
+        unsigned phase = !shared || current != kind ? 2 :
+                         selection != row || mn_804D6BC8.cooldown ? 1 : 0;
+        if (phase > motion) motion = phase;
+        elapsed += delta;
+        ++frames;
+        if (delta > peak) peak = delta;
+        if (delta > 16666) ++missed;
+        if (elapsed >= 1000000 || phase == 2) {
+            char line[160];
+            snprintf(line, sizeof(line),
+                     "MENU id=%u phase=%s intervals=%u us=%u worst_us=%u over_budget=%u",
+                     kind, motion == 2 ? "transition" : motion ? "navigation" : "idle",
+                     frames, elapsed, peak, missed);
+            css_report(line, "", now, delta, false);
+            elapsed = frames = peak = missed = motion = 0;
+        }
+    }
+    previous = shared ? now : 0;
+    row = selection;
+    kind = current;
+}
+
 static void css_live_sample(uint64_t now)
 {
     extern unsigned css_preview_state(void);
@@ -1321,6 +1475,7 @@ static void css_live_sample(uint64_t now)
     static unsigned last_state, last_dvd, last_card, last_upload;
     static unsigned follow, last_reads, last_worker, last_relay;
     unsigned current = menu_active == CharacterSelect ? css_preview_state() : 0;
+    if (live_css) menu_pacing(now);
     if (live_css && menu_active) css_read_frame();
     char line[160];
     unsigned audio = costs.audio - last_menu_audio, output = costs.output - last_menu_output;
@@ -1411,7 +1566,7 @@ static void css_live_sample(uint64_t now)
         }
         snprintf(line, sizeof(line),
                  "CSS LIVE scene=%s intervals=%u us=%u fps_x100=%u worst_us=%u over20=%u state=%s",
-                 scene == CharacterSelect ? "css" : "menu", frames, (unsigned)(now - start),
+                 scene == CharacterSelect ? "css" : scene == TrophyLottery ? "lottery" : "menu", frames, (unsigned)(now - start),
                  (unsigned)(frames * 100000000ULL / (now - start)), peak, slow,
                  scene == CharacterSelect ? states[state] : "menu");
         struct MenuAudio pcm;
@@ -1437,7 +1592,12 @@ static void css_presented(uint64_t now)
     unsigned mode = css_modes[css_selection];
     unsigned menu = css_selection ? MENU_KIND_SPECIAL : MENU_KIND_VS;
     unsigned selection = css_selection ? css_selection : SEL_VS_MELEE;
-    if (mode >= GM_CLASSIC && mode <= GM_ALLSTAR) {
+    if (mode == GM_CAMERA_MODE) {
+        selection = SEL_SPECIAL_VS_CAMERA;
+    } else if (mode == GM_EVENT) {
+        menu = MENU_KIND_EVENT;
+        selection = 2; // The first two events specify a fighter and skip CSS.
+    } else if (mode >= GM_CLASSIC && mode <= GM_ALLSTAR) {
         menu = MENU_KIND_REG;
         selection = mode - GM_CLASSIC;
     } else if (mode >= GM_10MAN_VS && mode <= GM_CRUEL_VS) {
@@ -1452,6 +1612,18 @@ static void css_presented(uint64_t now)
     }
     card_buttons = 0;
     test_css_right = test_css_vertical = 0;
+    if (mode == GM_CAMERA_MODE && !menu_active) {
+        static unsigned prompt_frames;
+        if (++prompt_frames == 1) {
+            char line[64];
+            snprintf(line, sizeof(line), "CSS GS_CAMERA_VS entry_us=%u", (unsigned)(now - previous));
+            report(line);
+        }
+        if (prompt_frames >= 60 && prompt_frames < 63) card_buttons = SCE_CTRL_CROSS;
+        if (prompt_frames > 180) fail("camera prompt timeout");
+        previous = now;
+        return;
+    }
     if (menu_active == CharacterSelect) {
         if (gm_GetCurrentGameMode() != mode || gm_GetPreviousGameMode() != GM_MENU)
             fail("character select dispatch");
@@ -1508,9 +1680,10 @@ static void css_presented(uint64_t now)
             gmMainLib_8015EDE4();
             report("CSS disposable All-Star unlock");
         }
-        unsigned confirm = css_selection ? 7 + css_selection : 4;
+        unsigned confirm = menu == MENU_KIND_SPECIAL ? 7 + selection : 4;
         if (menu == MENU_KIND_1P) confirm = 4;
         if (menu == MENU_KIND_REG) confirm = 4 + selection;
+        if (menu == MENU_KIND_EVENT) confirm = 5 + selection;
         if (menu == MENU_KIND_STADIUM) confirm = 6 + selection;
         if (menu == MENU_KIND_MULTI_VS) confirm = 9 + selection;
         unsigned step = menu_frames / 60;
@@ -1522,6 +1695,8 @@ static void css_presented(uint64_t now)
                 card_buttons = step == 3 ? SCE_CTRL_UP : SCE_CTRL_CROSS;
             else if (menu == MENU_KIND_REG)
                 card_buttons = step <= 3 || step == confirm ? SCE_CTRL_CROSS : SCE_CTRL_DOWN;
+            else if (menu == MENU_KIND_EVENT)
+                card_buttons = step == 2 || step == 4 || step == confirm ? SCE_CTRL_CROSS : SCE_CTRL_DOWN;
             else if (menu == MENU_KIND_MULTI_VS)
                 card_buttons = step == 2 || step == 5 || step == 8 || step == confirm ? SCE_CTRL_CROSS :
                                step > 8 ? SCE_CTRL_RIGHT : SCE_CTRL_DOWN;
@@ -1886,6 +2061,36 @@ void test_opening(HSD_Archive* archive)
     sceKernelExitProcess(0);
     __builtin_unreachable();
 }
+void archives_closed(unsigned count, unsigned displayed, unsigned draws)
+{
+    char line[128];
+    snprintf(line, sizeof(line), "ARCHIVES packets=%u requested=%u displayed=%u draws=%u",
+             count, movie_packets, displayed, draws);
+    report(line);
+}
+
+static void archives_presented(uint64_t now)
+{
+    static const unsigned buttons[] = {
+        SCE_CTRL_UP, SCE_CTRL_CROSS, SCE_CTRL_DOWN, SCE_CTRL_CROSS,
+        SCE_CTRL_CROSS, SCE_CTRL_CIRCLE, SCE_CTRL_DOWN, SCE_CTRL_CROSS,
+        SCE_CTRL_START, SCE_CTRL_CIRCLE, SCE_CTRL_CIRCLE, SCE_CTRL_DOWN
+    };
+    static unsigned frame, step;
+    card_buttons = 0;
+    if (step == ARRAY_SIZE(buttons)) {
+        if (++frame < 60) return;
+        archives_css = true;
+        archives_probe = false;
+        css_presented(now);
+        return;
+    }
+    if (++frame >= 60 && frame < 63) card_buttons = buttons[step];
+    if (frame == 63) {
+        frame = 0;
+        ++step;
+    }
+}
 #endif
 
 void test_presented(uint64_t now)
@@ -1893,9 +2098,28 @@ void test_presented(uint64_t now)
     ++presents;
 #ifdef DIRECT_NOTICE
     if (card_route) {
+        if (card_route >= 10 && !menu_active && gm_GetCurrentGameMode() == GM_CAMERA_MODE) {
+            if (card_route == 12) {
+                if (css_modes[css_selection] != GM_CAMERA_MODE) fail("unexpected camera prompt");
+                css_presented(now);
+            }
+            return;
+        }
         if (menu_active) {
+            static bool seeded;
+            if (manual_profile && !seeded && gm_GetCurrentGameMode() == GM_MENU) {
+                if (!loaded) fail("manual card not loaded");
+                gm_801623FC(9990);
+                seeded = true;
+                css_report("MANUAL menu coins=999", "", now, 0, false);
+            }
+            if (card_route >= TrophyFull) { trophy_profile_presented(now); return; }
             if ((live_css || card_route == 12) && !route_capture) css_live_sample(now);
-            if (live_css && !css_watch) {
+            if (archives_probe) {
+                archives_presented(now);
+                return;
+            }
+            if (live_css && !css_watch && !archives_css) {
                 if (!menu_frames) {
                     if (recovery.first) sample_recovery(route_last, 0, true);
                     ++visit;
@@ -1905,7 +2129,7 @@ void test_presented(uint64_t now)
                 card_buttons = 0;
                 return;
             }
-            if (card_route == 12 || css_watch) css_presented(now);
+            if (card_route == 12 || css_watch || archives_css) css_presented(now);
             else menu_presented(now);
             return;
         }
@@ -1979,9 +2203,9 @@ void test_presented(uint64_t now)
         }
         if (skip_start && !live_start && presents - skip_start < 2) card_buttons = SCE_CTRL_START;
         if (scripted_menu && live_start && presents - live_start == 600) card_buttons = SCE_CTRL_START;
-        if (css_watch && live_start && presents - live_start == 60) card_buttons = SCE_CTRL_START;
+        if ((css_watch || archives_probe) && live_start && presents - live_start == 60) card_buttons = SCE_CTRL_START;
         if (sweep_done && visit == 1 && !recovery.first) card_buttons = SCE_CTRL_START;
-        if ((card_route == 10 || card_route == 12) && demo_start && demo_frames >= 60 && demo_frames < 62)
+        if ((card_route == 10 || card_route >= 12) && demo_start && demo_frames >= 60 && demo_frames < 62)
             card_buttons = SCE_CTRL_START;
         unsigned press = route_capture ? 48 : 152;
         if (card_route == 2 && decision == 5 && age >= 8 && age < 14)
@@ -2158,18 +2382,23 @@ int main(int argc, char** argv)
             css_watch = watch == 1 || css_stress;
             if (css_selection >= ARRAY_SIZE(css_modes)) fail("CSS mode selection");
         }
-        if (card_route == 12 ? (route_capture != 0 && route_capture != 36 &&
+        if (card_route == LotteryDraw ? (route_capture != 0 && route_capture != 40) :
+            card_route == 12 ? (route_capture != 0 && route_capture != 36 &&
                                !(route_capture == 37 && css_selection == 0)) :
             route_capture != 0 && route_capture != 7 && route_capture != 8 &&
             route_capture != 19 && (route_capture < 20 || route_capture >= 25 + (int)ARRAY_SIZE(menu_capture_frames)))
             fail("card image route");
-        if (card_route < 0 || card_route > 12 || fclose(route)) fail("card route");
+        if ((card_route == TrophyFull || card_route == TrophyCoins) && route_capture) fail("trophy profile capture");
+        if (card_route < 0 || card_route > 17 || fclose(route)) fail("card route");
         // CSS input policy is independent of the live decoder and frame pipeline.
-        if (card_route == 11 || css_watch) {
+        if (card_route == 11 || card_route == 16 || card_route == 17 || css_watch) {
             if (route_capture || css_selection) fail("live CSS route");
-            live_css = scripted_start = true;
+            manual_profile = card_route == 16;
+            archives_probe = card_route == 17;
+            live_css = true;
+            scripted_start = !manual_profile;
             card_route = 3;
-            report(css_watch ? "CSS live watch" : "CSS live interactive");
+            report(manual_profile ? "MANUAL natural opening" : css_watch ? "CSS live watch" : "CSS live interactive");
         }
     }
 #endif

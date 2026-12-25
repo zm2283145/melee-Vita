@@ -137,8 +137,10 @@ def bound_dispatch(root, direct):
         "GM_3MIN_VS": "gmmultiman", "GM_15MIN_VS": "gmmultiman",
         "GM_ENDLESS_VS": "gmmultiman", "GM_CRUEL_VS": "gmmultiman",
         "GM_CLASSIC": "gmclassic", "GM_ADVENTURE": "gmadventure", "GM_ALLSTAR": "gmallstar",
+        "GM_EVENT": "gmevent",
+        "GM_CAMERA_MODE": "gmcameramode",
     }
-    direct_modes = ("GM_OPENING_MV", "GM_TITLE", "GM_MENU", *css_modes)
+    direct_modes = ("GM_OPENING_MV", "GM_TITLE", "GM_MENU", "GM_TOY_LOTTERY", *css_modes)
 
     def project(match):
         fields = re.findall(r"(\w+),", match[1])
@@ -148,7 +150,7 @@ def bound_dispatch(root, direct):
             return "    { %s, %s, .on_init = %s }," % (fields[0], fields[1], fields[4])
         if len(fields) != 5:
             raise ValueError(fields)
-        if direct and fields[0] in ("GS_MOVIE_OPENING", "GS_TITLE", "GS_MENU", "GS_CSS"):
+        if direct and fields[0] in ("GS_MOVIE_OPENING", "GS_TITLE", "GS_MENU", "GS_CAMERA_VS", "GS_CSS", "GS_TOY_LOTTERY"):
             return match[0]
         if direct and fields[0] == "GS_VS":
             return "    { GS_VS, .on_enter = %s }," % fields[2]
@@ -181,11 +183,12 @@ def bound_dispatch(root, direct):
                 states = table[match.end():table_end]
                 # Regular matches set their initial state to 0x70, the last
                 # row in those tables. Preserve that ID and its callbacks.
-                css = [row for row in re.findall(r"^    \{\n.*?^    \},", states, re.M | re.S)
-                       if "GS_CSS," in row]
-                if len(css) != 1:
+                rows_kept = [row for row in re.findall(r"^    \{\n.*?^    \},", states, re.M | re.S)
+                             if "GS_CSS," in row or "GS_CAMERA_VS," in row]
+                if (len(rows_kept) != (2 if name == "gmcameramode" else 1)
+                        or "GS_CSS," not in rows_kept[-1]):
                     raise ValueError(f"unexpected CSS state in {name}")
-                table = table[:match.end()] + "\n" + css[0] + "\n    { -1 }," + table[table_end:]
+                table = table[:match.end()] + "\n" + "\n".join(rows_kept) + "\n    { -1 }," + table[table_end:]
             table = table.replace("extern UNK_T gmClassic_80470708[];", "extern CSSData gmClassic_80470708;")
             if name == "gmclassic":
                 # The original linker places the matchup data directly
@@ -401,6 +404,27 @@ def direct_notice(root, main):
     # The handheld has no selectable component-video cable or fog state.
     adapt(gm / "gm_1A3F.c", [("VIGetDTVStatus() != 0", "NoticeDisplayModes > 1")])
     adapt(gm / "gmcameramode.c", [("GXGetTexBufferSize(640, 480, 4, 0, 0)", "640 * 480 * sizeof(u16)")])
+    ty = root / "src/melee/ty"
+    prize = "((HSD_Archive**) _tyFigupon_804D6EF8)[5]"
+    adapt(ty / "toy.c", [
+        ("                HSD_SetEraseColor(_Toy_803FDDE4", "            }\n        }\n        HSD_GObj_80390ED0",
+         "                notice_clear(_Toy_803FDDE4.values[light_idx].color);\n"),
+        ("        HSD_StateInitDirect(0, 2);", "\n    }\n}",
+         """        HSD_CObjGetViewingMtx(cobj, viewMtx);
+        notice_axis(viewMtx, interest, left, (GXColor){255, 0, 0, 255});
+        notice_axis(viewMtx, interest, up, (GXColor){0, 255, 0, 255});
+        notice_axis(viewMtx, interest, eye, (GXColor){0, 0, 255, 255});""")])
+    for name, color in (("tyfigupon", "0x19, 0x19, 0x33, 0xFF"), ("tylist", "0, 0, 0, 0xFF")):
+        edits = [(f"        HSD_SetEraseColor({color});", "        HSD_GObj_80390ED0(gobj, 7);",
+                  f"        notice_clear((GXColor){{{color}}});\n")]
+        if name == "tyfigupon":
+            edits.append((f"                lbArchive_80016EFC({prize});",
+                          f"                menu_release_prize({prize});\n                lbArchive_80016EFC({prize});"))
+        adapt(ty / f"{name}.c", edits)
+    for name in ("toy", "tyfigupon", "tylist"):
+        path = ty / f"{name}.c"
+        text = path.read_text(encoding="utf-8")
+        path.write_text(text.replace("HSD_FogSet(", "notice_fog(HSD_CObjGetCurrent(), "), encoding="utf-8")
     adapt(gm / "gmvs.c", [
         ("    Camera_80030730(Ground_801C20D0());", "\n}", """    extern void test_demo_entry(StartMeleeData*) __attribute__((noreturn));
     test_demo_entry(arg0);""")])
@@ -487,7 +511,8 @@ def direct_notice(root, main):
          kind == MENU_KIND_REG || kind == MENU_KIND_STADIUM || kind == MENU_KIND_MULTI_VS);
     if (!css && kind != MENU_KIND_MAIN &&
         !(kind == MENU_KIND_VS && selection == SEL_VS_SPECIAL) &&
-        !(kind == MENU_KIND_DATA && selection == SEL_DATA_RECORDS) &&
+        !(kind == MENU_KIND_DATA && (selection == SEL_DATA_RECORDS || selection == SEL_DATA_ARCHIVES)) &&
+        !(kind == MENU_KIND_TOY && selection == SEL_TOY_LOTTERY) &&
         !(kind == MENU_KIND_1P && (selection == SEL_1P_REG || selection == SEL_1P_STADIUM))) {
         inputs_trigger &= ~PAD_CONFIRM;
     }
@@ -495,7 +520,7 @@ def direct_notice(root, main):
         # mn_8022A5D0 writes one cursor per option, not one per cursor part.
         ("    HSD_JObj* spA0[7];", "    HSD_JObj* spA0[ARRAY_SIZE(mn_803EAE68)];"),
         *((call, f'OSPanic(__FILE__, __LINE__, "unlinked screen {call.split("(")[0]}");')
-          for call in leaves if not call.startswith("mnHyaku_")),
+          for call in leaves if not call.startswith(("mnHyaku_", "mnEvent_", "mnGallery_80259868"))),
         ("    HSD_FogSet(gobj->hsd_obj);", "    notice_fog(HSD_CObjGetCurrent(), gobj->hsd_obj);"),
         ("        HSD_SetEraseColor(fog->color.r,", "        HSD_GObj_80390ED0(gobj, 7);",
          "        notice_clear(fog->color);\n")])
@@ -509,10 +534,30 @@ def direct_notice(root, main):
 }
 
 void mnHyaku_8024C68C(HSD_GObj* arg0)""")])
+    adapt(root / "src/melee/mn/mnevent.c", [
+        ("static StaticModelDesc* getMainConEv(void)\n{", """unsigned test_event_cursor(void)
+{
+    if (!mnEvent_804D6C60) OSPanic(__FILE__, __LINE__, "missing event selector");
+    MnEventData* data = mnEvent_GetData();
+    return data->first_event + data->page;
+}
+
+static StaticModelDesc* getMainConEv(void)
+{""")])
+    # GmEvent.dat stores the stage as a big-endian halfword and numbers
+    # bitfields from the high bit. The menu reads only these two packed fields.
+    adapt(gm / "gmevent.c", [
+        ("ev->x48 = (*pp)->evinit->stkind;", "ev->x48 = __builtin_bswap16((*pp)->evinit->stkind);"),
+        ("return (*gm_804D6900)[arg0]->evinit->x1_0;",
+         "return ((const u8*) (*gm_804D6900)[arg0]->evinit)[1] >> 7;")])
     # The SIS encoder consumes Shift-JIS pairs, not UTF-8 source bytes.
-    names = gm / "gm_1601.c"
-    subprocess.run([sys.executable, Path(__file__).resolve().parents[1] / "sjis_literals.py",
-                    names, names], check=True)
+    for names in (gm / "gm_1601.c", root / "src/melee/mn/mnevent.c"):
+        subprocess.run([sys.executable, Path(__file__).resolve().parents[1] / "sjis_literals.py",
+                        names, names], check=True)
+    adapt(base / "sislib.c", [
+        ("        HSD_SisLib_804D1124[font_idx] = sis;",
+         "        HSD_SisLib_804D1124[font_idx] = sis;\n"
+         "        if (sis) notice_font(font_idx, tmp, sis[0]);")])
     sis = base / "hsd_3A64.c"
     source = sis.read_text(encoding="utf-8")
     formatter = "vsnprintf((char*) buffer, -1, fmt, args);"
@@ -606,17 +651,23 @@ void mnCharSel_Scene_OnFrame(void)
          "    if (HSD_CObjSetCurrent(GET_COBJ(gobj))) {\n"),
         ("    HSD_StateInvalidate(-1);\n    HSD_StateSetZMode(1, 3, 1);\n}\n\nvoid HSD_SObjLib_803A55DC",
          "}\n\nvoid HSD_SObjLib_803A55DC")])
+    adapt(root / "src/melee/mn/mngallery.c", [
+        ('"MvHowTo.mth"', '"MvHowto.mth"'),
+        ("            HSD_SetEraseColor(0, 0, 0, 0xFF);", "            HSD_CObjEndCurrent();",
+         "            title_resolve();\n            notice_clear((GXColor){0, 0, 0, 255});\n")])
     adapt(root / "src/melee/lb/lbmthp.c", [
+        ("    MoviePlayer.power = 1;", """    MoviePlayer = (THPDecComp){0};
+    MoviePlayer.power = 1;"""),
         ("        fn_8001F06C(lbMthp_GetDecoder(streamPlayer));",
-         """        if ((frame == 1250 && streamPlayer->unk_80 != 2500) ||
-            (frame == 1644 && streamPlayer->unk_80 != 2894))
+         """        if (streamPlayer->num_frames == 3036 &&
+            ((frame == 1250 && streamPlayer->unk_80 != 2500) ||
+             (frame == 1644 && streamPlayer->unk_80 != 2894)))
             OSPanic(__FILE__, __LINE__, "opening cadence boundary");
         notice_movie_next(frame);
         streamPlayer->unk_78 = frame;"""),
         ("    intr = OSDisableInterrupts();\n    MoviePlayer.unk_90",
-         """    static bool started;
-    if (started) fn_8001F2A4(NULL, NULL);
-    started = true;
+         """    if (MoviePlayer.unk_70) fn_8001F2A4(NULL, NULL);
+    MoviePlayer.unk_70 = 1;
     intr = OSDisableInterrupts();
     MoviePlayer.unk_90"""),
         ("    THPInit();\n    data->file_entrynum", "    data->file_entrynum"),
@@ -668,7 +719,9 @@ void mnCharSel_Scene_OnFrame(void)
         ("        HSD_MObjCompileTev(mobj);", "        notice_material(mobj);"),
         ("    HSD_MOBJ_INFO(&hsdMObj)->setup =", "    HSD_MOBJ_INFO(&hsdMObj)->load =", ""),
         ("    HSD_MOBJ_INFO(&hsdMObj)->make_texp =", "\n}", "")])
-    adapt(base / "tobj.c", [("    HSD_TOBJ_INFO(&hsdTObj)->make_texp = TObjMakeTExp;", "")])
+    adapt(base / "tobj.c", [("    HSD_TOBJ_INFO(&hsdTObj)->make_texp = TObjMakeTExp;", ""),
+                            ("    Quaternion rot;", "    Vec3 rot;"),
+                            ("    HSD_MkRotationMtx(m, (Vec3*) &rot);", "    HSD_MkRotationMtx(m, &rot);")])
     adapt(base / "hsd_3A76.c", [
         ("        if (gobj != NULL) {\n            if (text->x4C", "        // first quad",
          """        if (!gobj) OSPanic(__FILE__, __LINE__, "unsupported non-scene SIS text");
@@ -682,7 +735,7 @@ void mnCharSel_Scene_OnFrame(void)
         ("                                        if (glyph_idx < 0x4000U) {\n                                            GXInitTexObj",
          "                                glyph_draw_done:",
          """                                        if (glyph_idx >= 0x4000U)
-                                            OSPanic(__FILE__, __LINE__, "unsupported external glyph");
+                                            tex_offset = notice_external_glyph(text->font_idx, tex_offset);
                                         notice_glyph(m, text->active_color, tex_offset, glyph_x, -quad_top,
                                             quad_right, -quad_bottom, text->pos_z, uv_left, uv_top, uv_right, uv_bottom);
                                     }
@@ -1141,13 +1194,15 @@ int test_group(int bank, int entry, int first, int count, int bytes)
                     sources.extend(demo_preload_sources(root))
                     sources.extend(Path("src/sysdolphin/baselib") / f"{name}.c"
                                    for name in ("particle", "generator", "psappsrt", "hsd_3A64"))
-                    sources.append(Path("src/melee/lb/lbspdisplay.c"))
+                    sources.extend(map(Path, ("src/melee/lb/lbspdisplay.c", "src/melee/lb/lb_00CE.c")))
                     sources.extend(Path("src/melee/mn") / f"{name}.c" for name in (
-                        "mn_22EC", "mnmain", "mngallery", "mnsnap", "mncharsel", "mnhyaku"))
+                        "mn_22EC", "mnmain", "mngallery", "mnsnap", "mncharsel", "mnhyaku", "mnevent"))
                     sources.extend(Path("src/melee/gm") / f"{name}.c" for name in (
                         "gmmenu", "gmmenumode", "gmopening", "gmtitle", "gmtitlemode", "gm_181A",
                         "gmvsmode", "gm_1B03", "gm_17C0", "gm_17DB", "gm_17E4", "gm_17EB", "gm_18A1",
-                        "gmregcommon"))
+                        "gmregcommon", "gmcamera", "gm_1A33", "gmtoygallery", "gmtoylottery", "gmtoycollection", "gmhowto"))
+                    sources.extend(Path("src/melee") / name for name in (
+                        "ty/tyfigupon.c", "ty/tylist.c", "lb/lbvector.c", "lb/lb_0146.c", "if/textlib.c"))
                 sources.extend(Path("src/melee/gm") / f"{name}.c" for name in (
                     "gm_16F1", "gm_1736", "gm_1884", "gmscdata", "gmscene", "gm_1A36", "gmvsmelee", "gm_1ADD",
                     "gmscmemcard", "gmclassic", "gmadventure", "gmallstar", "gmcameramode",

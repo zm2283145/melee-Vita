@@ -5,6 +5,7 @@
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 #include <stdio.h>
+#include <stdbool.h>
 #include <string.h>
 #include <errno.h>
 #include <sys/stat.h>
@@ -26,8 +27,10 @@ static s32 transferred;
 #ifdef DIRECT_NOTICE
 extern int card_route;
 void card_log(const char* operation, int raw, int result);
-static const char payload[] = "ux0:data/MLNAT0001-card/game.bin";
-static const char directory[] = "ux0:data/MLNAT0001-card/game.dir";
+extern bool manual_profile;
+#define CARD_FILE(name) (manual_profile ? "ux0:data/MLNAT0001-test/" name : "ux0:data/MLNAT0001-card/" name)
+#define payload CARD_FILE("game.bin")
+#define directory CARD_FILE("game.dir")
 static int publish, discovered, invalid;
 extern char filename[];
 
@@ -41,8 +44,8 @@ static int io_error(const char* operation, int raw)
 // first; never open an existing save for initialization or truncate it.
 static SceUID create_slot_file(const char* path)
 {
-    const char* lock = "ux0:data/MLNAT0001-card/creating";
-    const char* temp = "ux0:data/MLNAT0001-card/creating/new";
+    const char* lock = CARD_FILE("creating");
+    const char* temp = CARD_FILE("creating/new");
     int result = sceIoMkdir(lock, 0777);
     if (result < 0) return io_error("reserve", result);
     SceIoStat st;

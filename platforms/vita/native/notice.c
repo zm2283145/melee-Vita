@@ -50,7 +50,15 @@ static Mesh meshes[13];
 static unsigned loaded, materials, objects, glyphs, frames;
 static struct { HSD_ImageDesc* source; unsigned mode; vita2d_texture* image; } textures[16];
 static float scale_x, scale_y;
+static float depth_scale, depth_offset;
 static vita2d_texture* atlas;
+enum { AtlasHeight = 36 * 23, ExtraGlyphs = 80 };
+static struct {
+    const u8* images;
+    unsigned count;
+    unsigned slots[ExtraGlyphs];
+} fonts[5];
+static unsigned extra_used;
 static vita2d_texture_vertex* batch;
 static unsigned used, tint;
 static uint64_t started, panel_time;
@@ -179,24 +187,46 @@ void notice_material(HSD_MObj* m)
     if (!mark_texture && !menu_active) card_material(m);
 }
 
-void notice_init(void)
+static void upload_glyph(unsigned i, const u8* image)
 {
-    unsigned banks = live_css ? CssFrameBanks : card_route == 3 ? 2 : 1;
-    CHECK(vita2d_init_advanced(banks * NoticeFrameBytes));
-    vita2d_set_clear_color(RGBA8(0,0,0,255));
-    atlas = vita2d_create_empty_texture(576, 648);
-    CHECK(atlas && vita2d_texture_get_stride(atlas) == 576 * 4);
     unsigned* pixels = vita2d_texture_get_datap(atlas);
-    for (unsigned i = 0; i < COUNT(HSD_SisLib_FontAtlas); ++i) {
-        for (int y = 0; y < 36; ++y) {
-            for (int x = 0; x < 36; ++x) {
-                unsigned a = intensity(HSD_SisLib_FontAtlas[i].data, 32,
-                                       x < 2 ? 0 : x > 33 ? 31 : x - 2,
-                                       y < 2 ? 0 : y > 33 ? 31 : y - 2);
-                pixels[(i/16*36+y)*576+i%16*36+x] = RGBA8(255,255,255,a);
-            }
+    for (int y = 0; y < 36; ++y) {
+        for (int x = 0; x < 36; ++x) {
+            unsigned a = intensity(image, 32, x < 2 ? 0 : x > 33 ? 31 : x - 2,
+                                   y < 2 ? 0 : y > 33 ? 31 : y - 2);
+            pixels[(i/16*36+y)*576+i%16*36+x] = RGBA8(255,255,255,a);
         }
     }
+}
+
+void notice_font(unsigned font, HSD_Archive* archive, const u8* images)
+{
+    CHECK(font < COUNT(fonts));
+    size_t offset = (uintptr_t)images - (uintptr_t)archive->data;
+    CHECK(offset <= archive->header.data_size);
+    fonts[font] = (typeof(fonts[0])){images, (archive->header.data_size - offset) / sizeof(TextGlyphTexture)};
+}
+
+unsigned notice_external_glyph(unsigned font, unsigned index)
+{
+    CHECK(font < COUNT(fonts) && index < fonts[font].count && index < ExtraGlyphs);
+    unsigned* slot = &fonts[font].slots[index];
+    if (!*slot) {
+        CHECK(extra_used < ExtraGlyphs);
+        *slot = COUNT(HSD_SisLib_FontAtlas) + extra_used++;
+        upload_glyph(*slot, fonts[font].images + index * sizeof(TextGlyphTexture));
+    }
+    return *slot;
+}
+
+void notice_init(void)
+{
+    CHECK(vita2d_init_advanced(3 * 1024 * 1024));
+    vita2d_set_clear_color(RGBA8(0,0,0,255));
+    atlas = vita2d_create_empty_texture(576, AtlasHeight);
+    CHECK(atlas && vita2d_texture_get_stride(atlas) == 576 * 4);
+    for (unsigned i = 0; i < COUNT(HSD_SisLib_FontAtlas); ++i)
+        upload_glyph(i, HSD_SisLib_FontAtlas[i].data);
     vita2d_texture_set_filters(atlas, SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
 }
 
@@ -205,6 +235,9 @@ void notice_camera(Mtx44 p)
     CHECK((p[3][2] == -1 && p[3][3] == 0) || p[3][3] == 1);
     scale_x = 362 * p[0][0];
     scale_y = -272 * p[1][1];
+    // Dolphin perspective depth is [-w, 0]; GXM expects [0, w].
+    depth_scale = p[2][2] - 1.0f;
+    depth_offset = p[2][3];
 }
 
 static void project(Mtx m, Vec3 point, float* x, float* y)
@@ -216,6 +249,19 @@ static void project(Mtx m, Vec3 point, float* x, float* y)
     *y = 272 + scale_y * v.y / -v.z;
 }
 
+static unsigned ink(GXColor c) { return RGBA8(c.r,c.g,c.b,c.a); }
+
+void notice_axis(Mtx view, Vec3 center, Vec3 axis, GXColor color)
+{
+    float x[2], y[2];
+    for (int i = 0; i < 2; ++i) {
+        float s = i ? 3.25f : -3.25f;
+        Vec3 point = {center.x + s * axis.x, center.y + s * axis.y, center.z + s * axis.z};
+        project(view, point, &x[i], &y[i]);
+    }
+    vita2d_draw_line(x[0], y[0], x[1], y[1], ink(color));
+}
+
 static void* vertices(unsigned size)
 {
     void* p = vita2d_pool_memalign(size, 16);
@@ -223,7 +269,6 @@ static void* vertices(unsigned size)
     return p;
 }
 
-static unsigned ink(GXColor c) { return RGBA8(c.r,c.g,c.b,c.a); }
 
 void notice_draw_object(HSD_DObj* d, Mtx view, Mtx model)
 {
@@ -237,7 +282,8 @@ void notice_draw_object(HSD_DObj* d, Mtx view, Mtx model)
     unsigned i = 0;
     while (i < loaded && meshes[i].key != p->display) ++i;
     if (menu_active && i == loaded) {
-        menu_draw_object(d, view, model, scale_x, scale_y, world_lights, world_fog);
+        menu_draw_object(d, view, model, scale_x, scale_y, world_lights, world_fog,
+                         depth_scale, depth_offset);
         return;
     }
     CHECK(i < loaded && !p->next && m->mat);
@@ -313,7 +359,7 @@ void notice_flush_text(void)
 void notice_glyph(Mtx view, GXColor color, unsigned glyph, float l, float t, float r, float b,
                   float z, float u0, float v0, float u1, float v1)
 {
-    CHECK(glyph < COUNT(HSD_SisLib_FontAtlas));
+    CHECK(glyph < COUNT(HSD_SisLib_FontAtlas) + extra_used);
     if (used && (ink(color) != tint || used == 6*128)) notice_flush_text();
     if (!used) {
         batch = vertices(6 * 128 * sizeof(*batch));
@@ -325,7 +371,7 @@ void notice_glyph(Mtx view, GXColor color, unsigned glyph, float l, float t, flo
         project(view, (Vec3){i & 1 ? r : l, i & 2 ? b : t, z}, &v[i].x, &v[i].y);
         v[i].z = 0;
         v[i].u = (x + 32*(i & 1 ? u1 : u0)) / 576;
-        v[i].v = (y + 32*(i & 2 ? v1 : v0)) / 648;
+        v[i].v = (y + 32*(i & 2 ? v1 : v0)) / AtlasHeight;
     }
     v[4] = v[2];
     v[5] = v[1];
@@ -336,18 +382,32 @@ void notice_glyph(Mtx view, GXColor color, unsigned glyph, float l, float t, flo
 // Lighting and fog apply to the world pass, not the movie quad.
 static HSD_CObj* world_camera;
 
+static void world_pass(HSD_CObj* camera)
+{
+    CHECK(camera);
+    if (world_camera && world_camera != camera) {
+        CHECK(menu_active == TrophyLottery);
+        world_fog = NULL;
+        world_lights = NULL;
+    }
+    world_camera = camera;
+}
+
 void notice_fog(HSD_CObj* camera, HSD_Fog* fog)
 {
-    CHECK(camera && (!fog || (fog->type == GX_FOG_LIN && fog->end > fog->start && !fog->fog_adj)));
-    CHECK(!world_camera || world_camera == camera);
-    world_camera = camera;
+    if (!fog) {
+        world_fog = NULL;
+        return;
+    }
+    CHECK(camera && fog && fog->type == GX_FOG_LIN && fog->end > fog->start && !fog->fog_adj);
+    world_pass(camera);
     world_fog = fog;
 }
 
 void notice_lights(HSD_CObj* camera, HSD_LObj* lights)
 {
-    CHECK(camera && lights && (!world_camera || world_camera == camera));
-    world_camera = camera;
+    CHECK(lights);
+    world_pass(camera);
     world_lights = lights;
 }
 
@@ -390,7 +450,16 @@ void notice_begin(void)
 
 void notice_clear(GXColor color)
 {
+    SceGxmContext* ctx = vita2d_get_context();
+    if (menu_active == TrophyLottery) {
+        sceGxmSetFrontDepthFunc(ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+        sceGxmSetBackDepthFunc(ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+        sceGxmSetFrontDepthWriteEnable(ctx, SCE_GXM_DEPTH_WRITE_ENABLED);
+        sceGxmSetBackDepthWriteEnable(ctx, SCE_GXM_DEPTH_WRITE_ENABLED);
+        sceGxmSetViewport(ctx, 480, 480, 272, -272, 1, 0);
+    }
     vita2d_draw_rectangle(0, 0, 960, 544, RGBA8(color.r, color.g, color.b, 255));
+    if (menu_active == TrophyLottery) sceGxmSetViewport(ctx, 480, 480, 272, -272, 0, 1);
 }
 
 // Rev 2 MvOpen has encoded matte outside source rows 19..462 inclusive.
@@ -404,6 +473,7 @@ static unsigned packet_offset, packet_size;
 static tjhandle decoder;
 unsigned movie_packets;
 static unsigned front_packet, displayed_packet;
+static unsigned gallery_draws;
 enum { MovieAhead = 3 };
 struct MovieSlot {
     vita2d_texture* back;
@@ -449,7 +519,9 @@ void notice_movie_load(int entry, void* header)
     CHECK(DVDReadPrio(&movie_file, h, sizeof(h), 0, 1) == sizeof(h));
     CHECK(!memcmp(h, "MTHP", 4));
     for (int i = 2; i < 16; ++i) h[i] = __builtin_bswap32(h[i]);
-    CHECK(h[2] == 2 && h[4] == 640 && h[5] == 480 && h[6] == 30 && h[7] == 3036);
+    CHECK(h[2] == 2 && h[6] == 30 && h[3] <= 65536);
+    CHECK((h[4] == 640 && h[5] == 480 && h[7] == (menu_active ? 3428 : 3036)) ||
+          (menu_active == SharedMenu && h[4] == 448 && h[5] == 336 && h[7] == 50280));
     memcpy(header, h, sizeof(h));
     CHECK(h[8] == sizeof(h) && !movie_frame);
     packet_offset = h[8];
@@ -466,6 +538,7 @@ void notice_movie_load(int entry, void* header)
         movie.slots[i].back = back;
     }
     movie_packets = 0;
+    gallery_draws = 0;
     front_packet = displayed_packet = 0;
     movie.count = h[7];
     movie.stop = false;
@@ -523,7 +596,7 @@ static void decode_packet(struct MovieSlot* slot)
     jpeg[n++] = 0xd9;
     int w, height, sampling, color;
     CHECK(decoder && !tjDecompressHeader3(decoder, jpeg, n, &w, &height, &sampling, &color));
-    CHECK(w == 640 && height == 480);
+    CHECK(w == vita2d_texture_get_width(slot->back) && height == vita2d_texture_get_height(slot->back));
     // Keep JPEG's scanline writes in cached memory, then stream the complete frame to GXM.
     static u8 pixels[640 * 480 * 4] __attribute__((aligned(64)));
     uint64_t prepared = sceKernelGetProcessTimeWide();
@@ -552,7 +625,7 @@ static void decode_packet(struct MovieSlot* slot)
     CHECK(!tjDecompress2(decoder, jpeg, n, pixels, w, w * 4, height, TJPF_RGBA, TJFLAG_STOPONWARNING));
     uint64_t decoded = sceKernelGetProcessTimeWide();
     CHECK(vita2d_texture_get_stride(slot->back) == w * 4);
-    memcpy(vita2d_texture_get_datap(slot->back), pixels, sizeof(pixels));
+    memcpy(vita2d_texture_get_datap(slot->back), pixels, w * height * 4);
     slot->decode = decoded - prepared;
     slot->upload = sceKernelGetProcessTimeWide() - decoded;
 }
@@ -640,7 +713,8 @@ void notice_movie_close(void)
     CHECK(DVDClose(&movie_file) && !tjDestroy(decoder));
     for (unsigned i = 0; i < movie.depth; ++i) vita2d_free_texture(movie.slots[i].back);
     vita2d_free_texture(movie_frame);
-    close_title();
+    if (!menu_active) close_title();
+    else archives_closed(movie.count, displayed_packet, gallery_draws);
     movie_frame = NULL;
 }
 
@@ -651,6 +725,14 @@ void notice_movie(HSD_SObj* s)
     CHECK(movie_frame && s->x40 == 0x10 && !s->x18);
     // Only the dim backdrop crops active pixels.
     sceGxmSetFrontDepthFunc(vita2d_get_context(), SCE_GXM_DEPTH_FUNC_ALWAYS);
+    if (menu_active == SharedMenu) {
+        const float scale = 544.0f / 480;
+        vita2d_draw_texture_scale(movie_frame, 480 + (s->x10 - 320) * scale,
+                                  s->x14 * scale, scale, scale);
+        ++gallery_draws;
+        displayed_packet = front_packet;
+        return;
+    }
     if (s->x10 == 0 && s->x14 == 0 && s->x1C == 1 && s->x20 == 1) {
         // The opaque movie covers the center. Keep one pixel of overlap at each edge.
         float width = (movie_left + 1) / 1.5f;
@@ -689,7 +771,7 @@ void notice_present(void)
         ++opening_times.hidden;
         displayed_packet = front_packet;
     }
-    if (movie_frame) {
+    if (movie_frame && !menu_active) {
         CHECK(world_camera && world_fog);
         CHECK(world_lights);
     }
@@ -716,7 +798,8 @@ void notice_present(void)
     }
     CHARGE(finish, fence);
     uint64_t end_finish = sceKernelGetProcessTimeWide();
-    if (menu_active && started != menu_first_draw) menu_warm_texture();
+    if (menu_active && !(live_css && menu_active == SharedMenu) && started != menu_first_draw)
+        menu_warm_texture();
     MARK(swap);
     vita2d_swap_buffers();
     if (overlap) {
@@ -764,6 +847,8 @@ void notice_finish(void)
     uint64_t before = sceKernelGetProcessTimeWide();
     retire_frame();
     uint64_t drained = sceKernelGetProcessTimeWide();
+    memset(fonts, 0, sizeof(fonts));
+    extra_used = 0;
     if (!movie_frame && mark_texture) close_title();
     if (menu_active) {
         title_release();

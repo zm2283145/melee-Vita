@@ -219,14 +219,42 @@ Readback affects the live overlay in these images. Use the capture-free
 `MENU` log for timing. The original menu autosaves power time to the
 disposable card; the harness checks the retained save stays unchanged.
 
+**CSS-08 interactive hardware test.** Use `10 00 00` (hex) in
+`ux0:data/MLNAT0001.route` and a fresh copy of the seeded `game.bin` and
+`game.dir` in `ux0:data/MLNAT0001-test/`. Keep the previous executable,
+route and any existing test directory for rollback. This route never writes
+the CSS-07 `MLNAT0001-card` profile. It needs the user's Rev 2 ISO separately.
+The intro runs to the title without injected buttons. Start skips it manually;
+press Start at the title to enter Main. The first Main visit sets 999 coins
+without changing trophy ownership. The disposable profile can autosave.
+
+* **Trophies → Lottery:** wait for the machine to settle, then press Cross
+  for a one-coin draw. Circle resets a larger bet to one; press again to exit.
+* **Data → Archives:** Cross plays Special Movie or How to Play. Cross,
+  Circle or Start skips playback. Wait for the return to Archives before
+  selecting the next clip. The original 60 Hz player uses 50,280 ticks for
+  Special Movie and 4,760 ticks for How to Play, followed by the return delay.
+* **VS Mode → Melee:** check cursor movement, fighter selection and return
+  after both movies. Do not advance to stage select.
+
+Keep `ux0:data/MLNAT0001.txt` for comparison. `MENU id=0` is Main and `id=2`
+is VS. A window containing a menu change is a transition, including the
+loading interval. Other windows with a changed selection or cooldown are
+navigation. `over_budget` counts intervals longer than 1/60 second, not
+dropped display frames. Compare idle windows separately from navigation.
+The smoke harness's `--card-route manual` checks natural arrival and 600
+title presentations. `--card-route archives` is a separate automated probe
+that skips both clips after short samples, then enters and leaves VS CSS.
+It does not verify full-length playback or audible synchronization.
+
 `--card-route menu-live` requests Start after 60 movie draws, then leaves
 title and menu input to the player. The smoke harness stops after 600 idle
 title presentations; the hardware build waits for Start. Use the D-pad,
 Cross to confirm and Circle to go back. This build includes the shared
 `mnmain` screens, the Multi-Man selector and character select for VS Melee,
-Special Melee (except Camera Mode), Training, Target Test, Home-Run Contest,
+Special Melee, Training, Target Test, Home-Run Contest,
 all six Multi-Man rows and Regular Match. Fixed Camera is supported.
-All-Star requires an unlocked save. Event Match and Tournament are not linked.
+All-Star requires an unlocked save. Tournament is not linked.
 Use a disposable copy of the seeded 37-match card: the original menu autosaves. For hardware, use
 `MLNAT0001.route` bytes `0B 00 00`. This selects live decoding, buffering
 and presentation without the scripted navigation sweep. Press Start at the title, then move
@@ -244,7 +272,7 @@ intervals and totals draw and backdrop wait times in microseconds. The scripted
 The HUD uses the last 30 draw-start intervals, including scene changes.
 It can show a dip after the slow frames have passed.
 
-On the first live menu presentation the worker starts reading the two US
+At title arrival the live CSS worker starts reading the two US
 character-select archives through a separate handle to the same ISO. Only
 fully prefetched ranges are copied; other requests read from disc as usual.
 `CSS ENTRY` counts cache bytes, audio polling and texture uploads. Its PCM
@@ -359,6 +387,24 @@ Regular Match routes use the original CSS state ID (`0x70`). Only the
 `--css-mode all-star` probe enables All-Star on the disposable card copy;
 live navigation follows the saved unlock status. These probes stop before
 match setup.
+
+`--css-mode event` selects Event 3. The first two events specify the
+fighter and skip character select. `--css-mode camera-mode` logs the
+Camera Mode prompt separately from CSS entry. Both probes check the
+return row after holding Circle.
+
+`--card-route trophy-full` checks one copy of each of the 293 trophies.
+`--card-route trophy-coins` sets the balance to 999 coins. Both use the
+disposable card copy and stop on the Lottery row, before entering the scene.
+
+`--card-route lottery-draw` attempts a one-coin draw from the coin profile.
+Use an empty collection for this probe: it expects 998 coins and one trophy
+after the draw. Add `--lottery-images` for an untimed run. Each run prints
+a separate capture directory beside the VPK so partial runs cannot mix
+old and new frames. The idle check looks for gold coin and bet pixels,
+light and dark pixels in each reel, and an opaque pedestal. Inspect the
+actual numbers, machine and prize text in the images. The capture-free
+run reports the entry delay, 120 idle intervals and 300 draw intervals.
 
 For VS Melee, `--css-image portraits` captures the initial closed slots,
 P1 hovering, P1 selected and P1 cleared. The closed N/A shutters should

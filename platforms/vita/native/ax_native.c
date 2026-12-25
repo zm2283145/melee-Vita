@@ -455,5 +455,18 @@ void vita_audio_poll(void)
     CHARGE(audio, audio);
 }
 
+#ifdef DIRECT_NOTICE
+void vita_audio_refill(void)
+{
+    // One poll produces at most 5 ms. Catch up at a frame boundary, never
+    // inside an interrupt callback or beyond one queue's worth of work.
+    for (unsigned i = 0; i < 1 + vita_audio_lead_us() / 5000; ++i) {
+        unsigned before = frames;
+        vita_audio_poll();
+        if (frames == before) break;
+    }
+}
+#endif
+
 u32 vita_audio_frames(void) { return frames; }
 const s16* vita_audio_last(void) { return last; }

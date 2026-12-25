@@ -1,4 +1,5 @@
 #include "notice.h"
+#include "audio_startup.h"
 #include <sysdolphin/baselib/archive.h>
 #include <sysdolphin/baselib/displayfunc.h>
 #include <sysdolphin/baselib/fog.h>
@@ -426,6 +427,7 @@ static void retire_frame(void)
 
 void notice_begin(void)
 {
+    if (live_lottery()) vita_audio_refill();
     bool pipeline = queued && queued_geometry && !movie_frame && !title_probe;
     if (queued && queued_geometry && !pipeline) {
         uint64_t before = sceKernelGetProcessTimeWide();
@@ -789,7 +791,8 @@ void notice_present(void)
     opening_times.hud = end_draw - panel;
     MARK(fence);
     vita2d_end_drawing();
-    bool overlap = card_route == 3 && (movie_frame || mark_texture || menu_active);
+    bool overlap = (card_route == 3 && (movie_frame || mark_texture || menu_active)) || live_lottery();
+    if (live_lottery()) vita_audio_refill();
     if (!overlap) vita2d_wait_rendering_done();
     else if (title_probe && opening_times.layers) {
         uint64_t probe = sceKernelGetProcessTimeWide();
@@ -804,7 +807,7 @@ void notice_present(void)
     vita2d_swap_buffers();
     if (overlap) {
         queued = true;
-        queued_geometry = menu_active == CharacterSelect || opening_times.reduced_passes != 0;
+        queued_geometry = menu_active == CharacterSelect || live_lottery() || opening_times.reduced_passes != 0;
     } else CHECK(!sceGxmDisplayQueueFinish());
     if (title_return.start && !menu_active && opening_times.layers) {
         uint64_t before = sceKernelGetProcessTimeWide();

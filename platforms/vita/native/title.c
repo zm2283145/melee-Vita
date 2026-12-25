@@ -245,6 +245,7 @@ void menu_release_prize(HSD_Archive* archive)
     model_count -= end - first;
     part_count -= removed_parts;
     point_count -= removed_points;
+    lottery_prize_active = false;
 }
 
 void title_release(void)
@@ -265,6 +266,7 @@ void title_release(void)
     }
     while (image_count) vita2d_free_texture(images[--image_count].texture);
     model_count = part_count = point_count = 0;
+    lottery_prize_active = false;
     memset(models, 0, sizeof(models));
 }
 
@@ -564,19 +566,30 @@ static void prepare_backdrop(void)
 
 void title_begin(bool overlap, bool standalone)
 {
-    if (menu_active == CharacterSelect) {
-        // CSS has no reduced meshes. Clear the display target directly instead
-        // of fencing and upscaling a black texture before the first draw.
+    if (menu_active == CharacterSelect || menu_active == TrophyLottery) {
+        // Neither scene has reduced meshes. Large prizes can use the entire
+        // pool, so retire GPU reads (not scanout) before reusing it.
         static unsigned bank;
-        if (overlap) {
+        static bool full_pool;
+        if (overlap && menu_active == TrophyLottery && lottery_prize_active) {
+            uint64_t before = sceKernelGetProcessTimeWide();
+            vita2d_wait_rendering_done();
+            opening_times.gpu_wait = sceKernelGetProcessTimeWide() - before;
+            opening_times.finish += opening_times.gpu_wait;
+            bank = 0;
+        } else if (overlap && full_pool) {
+            // menu_release_prize already fenced the last full-pool frame.
+            bank = 0;
+        } else if (overlap) {
             // Vita2D queues at most two pending swaps. The third swap retires
             // the oldest frame before its vertex bank is reused.
-            CHECK(live_css && vita2d_pool_free_space() >= (CssFrameBanks - bank - 1) * NoticeFrameBytes);
+            CHECK((live_css || live_lottery()) && vita2d_pool_free_space() >= (CssFrameBanks - bank - 1) * NoticeFrameBytes);
             bank = (bank + 1) % CssFrameBanks;
             ++opening_times.pipelined;
         } else {
             bank = 0;
         }
+        full_pool = menu_active == TrophyLottery && lottery_prize_active;
         vita2d_pool_reset();
         if (bank) CHECK(vita2d_pool_malloc(bank * NoticeFrameBytes));
         begin_target(NULL);

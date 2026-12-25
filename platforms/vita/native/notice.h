@@ -47,6 +47,13 @@ void title_draw_object(HSD_DObj* object, Mtx model, float sx, float sy);
 extern unsigned title_draws, background_draws;
 extern int menu_active;
 enum { SharedMenu = 1, CharacterSelect = 2, TrophyLottery = 3 };
+extern bool lottery_timing;
+static inline bool live_lottery(void)
+{
+    return menu_active == TrophyLottery && (card_route == 3 || lottery_timing);
+}
+extern bool lottery_prize_active;
+int lottery_prize(int id);
 void css_drain_reads(void);
 void css_read_frame(void);
 extern unsigned css_cache_bytes;

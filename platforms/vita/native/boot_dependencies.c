@@ -1053,9 +1053,23 @@ static void sample_recovery(uint64_t now, unsigned delta, bool leaving)
     }
 }
 bool manual_profile;
+bool lottery_timing;
 static bool archives_probe, archives_css;
 enum { TrophyFull = 13, TrophyCoins = 14, LotteryDraw = 15 };
 static void capture_scanout(unsigned age, int id);
+
+bool lottery_prize_active;
+
+int lottery_prize(int id)
+{
+    lottery_prize_active = true;
+    if (card_route == LotteryDraw && route_capture == 40) id = 114; // Crate
+    char line[80];
+    snprintf(line, sizeof(line), "LOTTERY prize=%d previous_copies=%d", id, Toy_803048C0(id));
+    if (card_route == LotteryDraw) report(line);
+    else queue_report(line, "", 0, 0);
+    return id;
+}
 
 static void check_lottery_draw(void)
 {
@@ -1079,7 +1093,12 @@ static void trophy_profile_presented(uint64_t now)
         char line[128];
         ++frames;
         if (route_capture) {
-            const unsigned targets[] = {120, 201, 228, 330};
+            static unsigned reveal;
+            // Readbacks can advance several scene ticks per presentation.
+            // Leave the falling prize ten ticks to land before sampling it.
+            if (lottery_prize_active && !reveal) reveal = frames + 12;
+            if (frames > 480) fail("Lottery reveal timeout");
+            const unsigned targets[] = {120, 186, 194, reveal};
             if (frames == 1) report("LOTTERY first presentation");
             card_buttons = frames >= 180 && frames < 183 ? SCE_CTRL_CROSS : 0;
             for (unsigned i = 0; i < ARRAY_SIZE(targets); ++i) {
@@ -1092,6 +1111,7 @@ static void trophy_profile_presented(uint64_t now)
                 }
             }
             if (frames == targets[ARRAY_SIZE(targets)-1]) {
+                if (!lottery_prize_active) fail("Lottery prize released before capture");
                 check_lottery_draw();
                 report("NATIVE PASS Lottery images");
                 sceKernelExitProcess(0);
@@ -1102,11 +1122,31 @@ static void trophy_profile_presented(uint64_t now)
             snprintf(line, sizeof(line), "LOTTERY entry_us=%u", (unsigned)(now - previous));
             report(line);
         }
-        if (frames == 60) start = now;
+        static unsigned pipelined, draw, waits, passes;
+        if (frames == 60) {
+            struct MenuAudio warmup;
+            vita_menu_audio_sample(&warmup);
+            start = now;
+        }
+        if (frames > 60) {
+            pipelined += opening_times.pipelined;
+            draw += opening_times.draw;
+            waits += opening_times.gpu_wait;
+            passes += opening_times.passes;
+        }
         if (frames > 60 && now - previous > worst) worst = now - previous;
         previous = now;
         card_buttons = frames >= 180 && frames < 183 ? SCE_CTRL_CROSS : 0;
         if (frames == 180 || frames == 480) {
+            struct MenuAudio pcm;
+            vita_menu_audio_sample(&pcm);
+            snprintf(line, sizeof(line), "LOTTERY PCM blocks=%u silent=%u starved=%u late=%u max_gap_us=%u",
+                     pcm.blocks, pcm.silent, pcm.starved, pcm.late, pcm.max_gap_us);
+            report(line);
+            snprintf(line, sizeof(line), "LOTTERY GXM pipelined=%u draw_us=%u gpu_wait_us=%u passes=%u",
+                     pipelined, draw, waits, passes);
+            report(line);
+            pipelined = draw = waits = passes = 0;
             snprintf(line, sizeof(line), "LOTTERY intervals=%u us=%u worst_us=%u coins=%u owned=%d",
                      frames == 180 ? 120 : 300, (unsigned)(now - start), (unsigned)worst,
                      gm_801623D8() / 10u, Toy_GetTrophyTotal());
@@ -1146,6 +1186,11 @@ static void trophy_profile_presented(uint64_t now)
     unsigned owned = 0;
     for (unsigned i = 0; i < TY_TROPHY_COUNT; ++i) {
         int copies = Toy_803048C0(i);
+        if (card_route == TrophyCoins && copies) {
+            char item[64];
+            snprintf(item, sizeof(item), "TROPHY saved_id=%u copies=%d", i, copies);
+            report(item);
+        }
         if (card_route == TrophyFull && (copies != 1 || !Toy_80304924(i)))
             fail("full trophy profile flags");
         owned += copies != 0;
@@ -2390,6 +2435,7 @@ int main(int argc, char** argv)
             fail("card image route");
         if ((card_route == TrophyFull || card_route == TrophyCoins) && route_capture) fail("trophy profile capture");
         if (card_route < 0 || card_route > 17 || fclose(route)) fail("card route");
+        lottery_timing = card_route == LotteryDraw && !route_capture;
         // CSS input policy is independent of the live decoder and frame pipeline.
         if (card_route == 11 || card_route == 16 || card_route == 17 || css_watch) {
             if (route_capture || css_selection) fail("live CSS route");

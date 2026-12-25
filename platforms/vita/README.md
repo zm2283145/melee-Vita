@@ -396,15 +396,19 @@ return row after holding Circle.
 `--card-route trophy-full` checks one copy of each of the 293 trophies.
 `--card-route trophy-coins` sets the balance to 999 coins. Both use the
 disposable card copy and stop on the Lottery row, before entering the scene.
+With `trophy-coins`, `--trophy-card PATH` copies a test save directory
+containing `game.bin` and `game.dir` and reports owned IDs and copy counts.
 
 `--card-route lottery-draw` attempts a one-coin draw from the coin profile.
 Use an empty collection for this probe: it expects 998 coins and one trophy
-after the draw. Add `--lottery-images` for an untimed run. Each run prints
+after the draw. Add `--lottery-images` for an untimed Crate (ID 114) reveal.
+Only this capture route overrides prize selection. Each image run prints
 a separate capture directory beside the VPK so partial runs cannot mix
 old and new frames. The idle check looks for gold coin and bet pixels,
 light and dark pixels in each reel, and an opaque pedestal. Inspect the
 actual numbers, machine and prize text in the images. The capture-free
-run reports the entry delay, 120 idle intervals and 300 draw intervals.
+run reports the entry delay, 120 idle intervals and 300 draw intervals,
+with PCM output, starvation and GPU wait counters for each window.
 
 For VS Melee, `--css-image portraits` captures the initial closed slots,
 P1 hovering, P1 selected and P1 cleared. The closed N/A shutters should

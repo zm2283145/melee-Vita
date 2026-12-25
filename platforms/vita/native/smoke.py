@@ -544,8 +544,10 @@ def run(args, root):
     if args.card_route not in ("opening", "demo", "demo-full", *menu_routes, "live-load", "restart"):
         return launch(args, root, data, command, env, mode, args.card_route)
     if args.card_route != "restart":
-        saved = Path(__file__).resolve().parents[3] / "build-vita" / "native" / "opening-card"
+        saved = args.trophy_card or Path(__file__).resolve().parents[3] / "build-vita" / "native" / "opening-card"
         if not os.path.lexists(saved):
+            if args.trophy_card:
+                raise ValueError(f"missing trophy card snapshot: {saved}")
             if launch(args, root, data, command, env, mode, "seed"):
                 return 1
             saved.parent.mkdir(parents=True, exist_ok=True)
@@ -763,6 +765,14 @@ def launch(args, root, data, command, env, mode, route):
                                 reason = "Archives playback or skip"
                                 break
                         if route == "lottery-draw":
+                            if not image_id:
+                                audio = [dict(re.findall(r"(\w+)=(\d+)", row)) for row in lines
+                                         if row.startswith("LOTTERY PCM ")]
+                                if len(audio) != 2 or any(int(r["blocks"]) <= int(r["silent"]) for r in audio):
+                                    raise ValueError("missing active Lottery PCM")
+                            prizes = [m[1] for row in lines if (m := re.match(r"LOTTERY prize=(\d+) ", row))]
+                            if len(prizes) != 1 or (image_id and prizes != ["114"]):
+                                raise ValueError("missing or unexpected Lottery prize ID")
                             expected = "NATIVE PASS Lottery images" if image_id else "NATIVE PASS Lottery draw"
                         elif route in TROPHY_PROFILES:
                             expected = "NATIVE PASS trophy profile and submenu"
@@ -1080,6 +1090,7 @@ if __name__ == "__main__":
     parser.add_argument("--movie-image", choices=MOVIE_IMAGES, help="untimed opening capture")
     parser.add_argument("--menu-image", choices=MENU_IMAGES, help="untimed menu capture")
     parser.add_argument("--lottery-images", action="store_true")
+    parser.add_argument("--trophy-card", type=Path, help="copy an existing test card for the trophy-coins probe")
     parser.add_argument("--css-image", nargs="?", const="cursor", choices=("cursor", "portraits"),
                         help="capture cursor movement or the VS portrait sequence")
     parser.add_argument("--css-mode", choices=CSS_MODES, default="vs")
@@ -1103,6 +1114,8 @@ if __name__ == "__main__":
         parser.error("--menu-image requires --card-route menu")
     if args.lottery_images and (args.card_route != "lottery-draw" or args.cpu3):
         parser.error("--lottery-images requires --card-route lottery-draw without --cpu3")
+    if args.trophy_card and args.card_route != "trophy-coins":
+        parser.error("--trophy-card requires --card-route trophy-coins")
     if (args.css_image or args.css_mode != "vs") and args.card_route != "menu-css":
         parser.error("CSS options require --card-route menu-css")
     if args.css_image == "portraits" and args.css_mode != "vs":

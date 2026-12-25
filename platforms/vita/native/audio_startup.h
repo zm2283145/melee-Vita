@@ -19,6 +19,7 @@ struct MenuAudio {
 };
 void vita_menu_audio_sample(struct MenuAudio* sample);
 unsigned vita_audio_lead_us(void);
+void vita_audio_refill(void);
 #endif
 extern int vita_cpu3, vita_pcm_mask, vita_pcm_set, vita_pcm_read;
 int vita_audio_full(void);

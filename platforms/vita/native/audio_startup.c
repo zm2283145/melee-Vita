@@ -156,7 +156,7 @@ int vita_audio_full(void)
 {
     unsigned limit = 4;
 #ifdef DIRECT_NOTICE
-    if (menu_active && card_route == 3) limit = QueueSize;
+    if ((menu_active && card_route == 3) || live_lottery()) limit = QueueSize;
 #endif
     return __atomic_load_n(&output.queued, __ATOMIC_ACQUIRE) >= limit;
 }
@@ -166,7 +166,7 @@ static struct MenuAudio menu_pcm;
 
 unsigned vita_audio_lead_us(void)
 {
-    return menu_active && card_route == 3 ? (QueueSize - 1) * 10000 : 0;
+    return ((menu_active && card_route == 3) || live_lottery()) ? (QueueSize - 1) * 10000 : 0;
 }
 
 void vita_menu_audio_sample(struct MenuAudio* sample)
@@ -292,7 +292,7 @@ static void enqueue(const s16* samples)
     if (samples) {
 #ifdef DIRECT_NOTICE
         output.slots[i].movie = movie_draws != 0;
-        output.slots[i].menu = menu_active && card_route == 3;
+        output.slots[i].menu = (menu_active && card_route == 3) || live_lottery();
 #endif
         memcpy(output.slots[i].pcm, samples, sizeof(output.slots[i].pcm));
         __atomic_add_fetch(&output.queued, 1, __ATOMIC_RELEASE);

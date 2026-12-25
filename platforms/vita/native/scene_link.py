@@ -418,6 +418,8 @@ def direct_notice(root, main):
         edits = [(f"        HSD_SetEraseColor({color});", "        HSD_GObj_80390ED0(gobj, 7);",
                   f"        notice_clear((GXColor){{{color}}});\n")]
         if name == "tyfigupon":
+            edits.append(("data->x20 = Toy_80305058(0x63, 3, 0, pct);",
+                          "data->x20 = lottery_prize(Toy_80305058(0x63, 3, 0, pct));"))
             edits.append((f"                lbArchive_80016EFC({prize});",
                           f"                menu_release_prize({prize});\n                lbArchive_80016EFC({prize});"))
         adapt(ty / f"{name}.c", edits)

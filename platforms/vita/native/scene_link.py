@@ -192,10 +192,15 @@ def bound_dispatch(root, direct):
     }
 """ + source[model:preload] + """
     if (lbMthp_8001F604() && !gm_804D67DC && gm_804D67D0) {
+        if (card_route == 3) {
+            live_title();
+            return;
+        }
         extern void test_opening(HSD_Archive*);
         test_opening(opening_title);
     }
-""" + source[preload:menu].replace("        gm_PreloadTitleDemo();", """        gm_PreloadTitleDemo();
+""" + source[preload:menu].replace("        if (gm_GetButtonsTriggered(PAD_MAX_CONTROLLERS) & HSD_PAD_START)",
+                                   "        if (card_route != 3 && (gm_GetButtonsTriggered(PAD_MAX_CONTROLLERS) & HSD_PAD_START))").replace("        gm_PreloadTitleDemo();", """        gm_PreloadTitleDemo();
         extern void test_demo_preload(void);
         test_demo_preload();""") + """
             OSPanic(__FILE__, __LINE__, "menu not linked");
@@ -258,12 +263,12 @@ def bound_dispatch(root, direct):
             if (!lb_8001C8BC()) {""", """    case 6: {
         static int creating;
         if (creating || !gm_801AF0D4()) {
-            extern void test_save_time(int);
-            if (!creating) test_save_time(0);
+            extern void test_save_time(int, int);
+            if (!creating) test_save_time(0, 0);
             int result = creating ? lbCardNew_CompleteNextTask() : lb_8001C8BC();
             creating = result == LbCardResult_Busy;
             if (creating) break;
-            test_save_time(1);
+            test_save_time(1, result);
             if (!result) {""")
         text = text.replace("    case 7:\n        if (!gm_801AF0D4()", "    }\n    case 7:\n        if (!gm_801AF0D4()")
         text = text.replace("    switch (enter_data.decision) {", """    extern void test_decision(int, int);
@@ -417,9 +422,14 @@ def direct_notice(root, main):
         ("    s64 prio8_a;", "\n}",
          '    OSPanic(__FILE__, __LINE__, "VS camera draw before match initialization");')])
     adapt(gm / "gmtitle.c", [
-        ("    gm_PreloadTitleDemo();", """    gm_PreloadTitleDemo();
-    extern void test_demo_preload(void);
-    test_demo_preload();"""),
+        ("    gm_PreloadTitleDemo();", """    if (card_route == 3) {
+        live_title();
+    } else {
+        gm_PreloadTitleDemo();
+        extern void test_demo_preload(void);
+        test_demo_preload();
+    }"""),
+        ("    if (countdown_timer != 0) {", "    if (card_route == 3) return;\n    if (countdown_timer != 0) {"),
         ("        HSD_SisLib_803A611C(", "\n    }",
          '        OSPanic(__FILE__, __LINE__, "debug title timestamp");'),
         ("        HSD_SetEraseColor(erase_color.r,", "        HSD_CObjEndCurrent();",
@@ -476,6 +486,8 @@ def direct_notice(root, main):
     adapt(base / "initialize.c", [
         ("    HSD_OSInit();", "    HSD_DVDInit();", "    HSD_OSInit();\n    notice_init();\n")])
     adapt(gm / "gmscene.c", [
+        ("        for (i = 0; i < pad_queue_count; i++) {",
+         "        opening_times.ticks = pad_queue_count;\n        for (i = 0; i < pad_queue_count; i++) {"),
         ("        GXInvalidateVtxCache();", "        HSD_GObj_80390FC0();", "        notice_begin();\n"),
         ("        HSD_VICopyXFBAsync(HSD_RP_SCREEN);", "        notice_present();"),
         ("    HSD_VIWaitXFBFlush();", "    notice_finish();"),
@@ -988,6 +1000,9 @@ int main(int argc, char** argv)
                                   "libs/dolphin/src/dolphin/pad/PadClamp.c")))
 
         if direct:
+            for name in ("jpeg_hw.c", "jpeg_hw.h"):
+                shutil.copyfile(native.parent / "game" / name, root / name)
+            sources.append(Path("jpeg_hw.c"))
             sources = [p for p in sources if p.name not in ("gx_startup.c", "gx_draw.c", "display_copy.c")]
             for name in ("texture_decoder.c", "texture_decoder.h"):
                 shutil.copyfile(native.parent / name, root / name)
@@ -1019,7 +1034,7 @@ int main(int argc, char** argv)
                 "-lSceDisplay_stub", "-lSceCtrl_stub", "-lSceIofilemgr_stub", "-lSceGxm_stub",
                 "-lSceAudio_stub", "-lSceAppMgr_stub", "-lSceCommonDialog_stub"]
         if direct:
-            libs.insert(0, "-lturbojpeg")
+            libs[:0] = ["-lturbojpeg", "-lSceJpeg_stub"]
         link = [gcc, "-fno-short-enums", "-Wl,--gc-sections", "-Wl,-q",
                 "-Wl,-z,max-page-size=4096", "-Wl,-z,nocopyreloc"]
         if test:

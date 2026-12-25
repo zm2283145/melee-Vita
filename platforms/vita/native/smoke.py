@@ -446,7 +446,10 @@ def run(args, root):
         "-B", "Vulkan", "-r", "MLNAT0001",
     ]
     card = data / "MLNAT0001-card"
-    if args.card_route not in ("opening", "demo", "demo-full", "restart"):
+    if args.card_route == "live-load":
+        (data / "melee").mkdir()
+        (data / "GALE01.iso").rename(data / "melee" / "GALE01.iso")
+    if args.card_route not in ("opening", "demo", "demo-full", "restart", "live-load"):
         return launch(args, root, data, command, env, mode, args.card_route)
     if args.card_route != "restart":
         saved = Path(__file__).resolve().parents[3] / "build-vita" / "native" / "opening-card"
@@ -464,7 +467,7 @@ def run(args, root):
                     or any(p.is_symlink() or not p.is_file() for p in saved.iterdir())):
                 raise ValueError(f"invalid isolated opening save; left unchanged: {saved}")
             shutil.copytree(saved, card)
-        routes = ("load" if args.card_route == "opening" else args.card_route,)
+        routes = ({"opening": "load", "live-load": "live"}.get(args.card_route, args.card_route),)
     else:
         if launch(args, root, data, command, env, mode, "seed"):
             return 1
@@ -508,6 +511,17 @@ def launch(args, root, data, command, env, mode, route):
                 if any(line.startswith("NATIVE FAIL") for line in lines):
                     reason = "guest"
                     break
+                if route == "live" and status is None and "LIVE title 600 presentations" in lines:
+                    print(*lines, sep="\n")
+                    if args.card_route == "live-load" and (
+                        "LOAD result=0 time_matches=37" not in lines or
+                        "LIVE title natural" not in lines or
+                        not any(line.startswith("LIVE codec=") for line in lines) or
+                        any(line.startswith("CARD decision=5 ") for line in lines)
+                    ):
+                        reason = "live save or opening route"
+                        break
+                    return 0
                 if status is not None:
                     if route != "capture":
                         reason = None
@@ -680,7 +694,7 @@ if __name__ == "__main__":
     parser.add_argument("--interactive", type=int, nargs="?", const=30, metavar="SECONDS",
                         help="show guest FPS and frame time for 1-255 seconds (default 30)")
     parser.add_argument("--timeout", type=int)
-    parser.add_argument("--card-route", choices=(*CARD_ROUTES[:5], "restart", "opening", "demo", "demo-full"),
+    parser.add_argument("--card-route", choices=(*CARD_ROUTES[:5], "restart", "opening", "demo", "demo-full", "live-load"),
                         help="direct dispatch defaults to opening with a reusable isolated test save")
     parser.add_argument("--card-images", action="store_true", help="separate untimed Yes/No/error capture run")
     parser.add_argument("--movie-image", choices=MOVIE_IMAGES, help="untimed opening capture")

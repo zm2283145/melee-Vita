@@ -6,6 +6,8 @@
 
 void notice_init(void);
 extern int card_route;
+void live_title(void);
+void card_log(const char* operation, int raw, int result);
 void notice_black(void);
 void notice_movie(HSD_SObj* sprite);
 extern unsigned movie_draws;
@@ -38,4 +40,13 @@ void notice_glyph(Mtx view, GXColor color, unsigned glyph, float l, float t, flo
                   float z, float u0, float v0, float u1, float v1);
 void notice_flush_text(void);
 void notice_present(void);
+struct OpeningTimes {
+    uint64_t begin;
+    unsigned read, prepare, decode, upload, wait, draw, finish, submit;
+    unsigned ticks, packets, skipped, cpu;
+    unsigned background, bands, glow, lettering, hud, passes, culled;
+    unsigned probe, layers;
+};
+void opening_codec(int stage, int code);
+extern struct OpeningTimes opening_times;
 void notice_finish(void);

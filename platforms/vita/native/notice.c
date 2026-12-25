@@ -13,8 +13,11 @@
 #include <dolphin/os.h>
 #include <dolphin/dvd.h>
 #include <turbojpeg.h>
+#include "jpeg_hw.h"
 #include <dolphin/vi.h>
 #include <psp2/display.h>
+#include <psp2/kernel/threadmgr.h>
+#include <psp2/kernel/cpu.h>
 #include <vita2d.h>
 #include <string.h>
 #include "display_copy.h"
@@ -48,6 +51,7 @@ static vita2d_texture* atlas;
 static vita2d_texture_vertex* batch;
 static unsigned used, tint;
 static uint64_t started, panel_time;
+struct OpeningTimes opening_times;
 
 static unsigned word(const u8* p) { return p[0] * 256 + p[1]; }
 
@@ -335,8 +339,24 @@ void notice_lights(HSD_CObj* camera, HSD_LObj* lights)
     world_lights = lights;
 }
 
+static void live_movie_update(void);
+static bool queued;
+
+static void retire_frame(void)
+{
+    if (!queued) return;
+    uint64_t before = sceKernelGetProcessTimeWide();
+    CHECK(!sceGxmDisplayQueueFinish());
+    opening_times.finish += sceKernelGetProcessTimeWide() - before;
+    queued = false;
+}
+
 void notice_begin(void)
 {
+    // The display callback waits on this scene's render sync object. Retire it
+    // before recycling the Vita2D pool or returning any movie image to the worker.
+    retire_frame();
+    if (card_route == 3) live_movie_update();
     world_camera = NULL;
     world_fog = NULL;
     world_lights = NULL;
@@ -362,6 +382,20 @@ static DVDFileInfo movie_file;
 static unsigned packet_offset, packet_size;
 static tjhandle decoder;
 unsigned movie_packets;
+enum { MovieAhead = 3 };
+struct MovieSlot {
+    vita2d_texture* back;
+    unsigned read, prepare, decode, upload, cpu;
+    unsigned target, next, skipped;
+};
+static struct {
+    struct MovieSlot slots[MovieAhead];
+    SceUID thread, request, ready;
+    unsigned count, depth, head, available, wanted;
+    struct melee_vita_opening_jpeg_hw* hw;
+    bool stop;
+} movie;
+static int movie_worker(SceSize size, void* args);
 
 void notice_mark_load(HSD_ImageDesc* image)
 {
@@ -402,16 +436,45 @@ void notice_movie_load(int entry, void* header)
     movie_frame = vita2d_create_empty_texture(h[4], h[5]);
     CHECK(decoder && movie_frame);
     vita2d_texture_set_filters(movie_frame, SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
+    movie.depth = card_route == 3 ? MovieAhead : 1;
+    for (unsigned i = 0; i < movie.depth; ++i) {
+        vita2d_texture* back = vita2d_create_empty_texture(h[4], h[5]);
+        CHECK(back);
+        vita2d_texture_set_filters(back, SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
+        movie.slots[i].back = back;
+    }
+    movie_packets = 0;
+    movie.count = h[7];
+    movie.stop = false;
+    movie.head = movie.available = movie.wanted = 0;
+    movie.request = sceKernelCreateSema("Movie request", 0, movie.depth, movie.depth + 1, NULL);
+    movie.ready = sceKernelCreateSema("Movie ready", 0, 0, movie.depth, NULL);
+    movie.thread = sceKernelCreateThread("Movie JPEG", movie_worker, 0x10000100, 0x10000, 0, 0, NULL);
+    CHECK(movie.request >= 0 && movie.ready >= 0 && movie.thread >= 0 &&
+          !sceKernelStartThread(movie.thread, 0, NULL));
     notice_movie_next(0);
 }
 
-void notice_movie_next(unsigned index)
+static void decode_packet(struct MovieSlot* slot)
 {
     static u8 packet[65536], jpeg[2 * sizeof(packet)];
+    uint64_t before = sceKernelGetProcessTimeWide();
+    slot->skipped = slot->target - slot->next;
+    while (slot->next < slot->target) {
+        CHECK(packet_offset <= movie_file.length && packet_size >= 12 &&
+              packet_size <= sizeof(packet) && packet_size <= movie_file.length - packet_offset);
+        CHECK(DVDReadPrio(&movie_file, packet, 4, packet_offset, 1) == 4);
+        packet_offset += packet_size;
+        packet_size = word(packet) << 16 | word(packet + 2);
+        ++slot->next;
+    }
+    ++slot->next;
     unsigned size = packet_size;
-    CHECK(index == movie_packets && packet_offset <= movie_file.length && size >= 12 &&
+    CHECK(packet_offset <= movie_file.length && size >= 12 &&
           size <= sizeof(packet) && size <= movie_file.length - packet_offset);
     CHECK(DVDReadPrio(&movie_file, packet, size, packet_offset, 1) == (long)size);
+    uint64_t read = sceKernelGetProcessTimeWide();
+    slot->read = read - before;
     packet_offset += size;
     packet_size = word(packet) << 16 | word(packet + 2);
     // MTH prefixes the JPEG with the next packet size and omits byte
@@ -438,13 +501,99 @@ void notice_movie_next(unsigned index)
     int w, height, sampling, color;
     CHECK(decoder && !tjDecompressHeader3(decoder, jpeg, n, &w, &height, &sampling, &color));
     CHECK(w == 640 && height == 480);
-    CHECK(movie_frame && !tjDecompress2(decoder, jpeg, n, vita2d_texture_get_datap(movie_frame),
-          w, vita2d_texture_get_stride(movie_frame), height, TJPF_RGBA, TJFLAG_STOPONWARNING));
+    // Keep JPEG's scanline writes in cached memory, then stream the complete frame to GXM.
+    static u8 pixels[640 * 480 * 4] __attribute__((aligned(64)));
+    uint64_t prepared = sceKernelGetProcessTimeWide();
+    slot->prepare = prepared - read;
+    if (card_route == 3) {
+        slot->cpu = sceKernelGetCpuId();
+        struct melee_vita_opening_jpeg_hw_error error;
+        if (!slot->target) {
+            movie.hw = melee_vita_opening_jpeg_hw_create(jpeg, n, sizeof(jpeg), false, NULL, &error);
+            if (!movie.hw) opening_codec(error.stage, error.code);
+        }
+        if (movie.hw) {
+            struct melee_vita_opening_jpeg_hw_timing timing;
+            if (melee_vita_opening_jpeg_hw_decode(movie.hw, jpeg, n, slot->back, &timing, &error)) {
+                if (!slot->target) opening_codec(0, 0);
+                slot->prepare += timing.copy_us;
+                slot->decode = timing.decode_us;
+                slot->upload = timing.csc_us;
+                return;
+            }
+            opening_codec(error.stage, error.code);
+            melee_vita_opening_jpeg_hw_destroy(movie.hw);
+            movie.hw = NULL;
+        }
+    }
+    CHECK(!tjDecompress2(decoder, jpeg, n, pixels, w, w * 4, height, TJPF_RGBA, TJFLAG_STOPONWARNING));
+    uint64_t decoded = sceKernelGetProcessTimeWide();
+    CHECK(vita2d_texture_get_stride(slot->back) == w * 4);
+    memcpy(vita2d_texture_get_datap(slot->back), pixels, sizeof(pixels));
+    slot->decode = decoded - prepared;
+    slot->upload = sceKernelGetProcessTimeWide() - decoded;
+}
+
+static int movie_worker(SceSize size, void* args)
+{
+    unsigned next = 0;
+    for (unsigned tail = 0; next < movie.count; tail = (tail + 1) % movie.depth) {
+        CHECK(!sceKernelWaitSema(movie.request, 1, NULL));
+        if (__atomic_load_n(&movie.stop, __ATOMIC_ACQUIRE)) break;
+        struct MovieSlot* slot = &movie.slots[tail];
+        unsigned wanted = __atomic_load_n(&movie.wanted, __ATOMIC_ACQUIRE);
+        slot->next = next;
+        slot->target = wanted > next ? wanted : next;
+        decode_packet(slot);
+        next = slot->next;
+        __atomic_add_fetch(&movie.available, 1, __ATOMIC_RELEASE);
+        CHECK(!sceKernelSignalSema(movie.ready, 1));
+    }
+    return 0;
+}
+
+static void consume_movie(void)
+{
+    uint64_t before = sceKernelGetProcessTimeWide();
+    CHECK(!sceKernelWaitSema(movie.ready, 1, NULL));
+    __atomic_sub_fetch(&movie.available, 1, __ATOMIC_ACQUIRE);
+    struct MovieSlot* slot = &movie.slots[movie.head];
+    CHECK(slot->target < movie_packets);
+    opening_times.wait += sceKernelGetProcessTimeWide() - before;
+    opening_times.read += slot->read;
+    opening_times.prepare += slot->prepare;
+    opening_times.decode += slot->decode;
+    opening_times.upload += slot->upload;
+    opening_times.cpu = slot->cpu;
+    ++opening_times.packets;
+    opening_times.skipped += slot->skipped;
+    // The previous presentation has fenced GXM. Only the game advances the front buffer.
+    vita2d_texture* old = movie_frame;
+    movie_frame = slot->back;
+    slot->back = old;
+    movie.head = (movie.head + 1) % movie.depth;
+    CHECK(!sceKernelSignalSema(movie.request, 1));
+}
+
+static void live_movie_update(void)
+{
+    if (!movie_frame || !movie_packets) return;
+    __atomic_store_n(&movie.wanted, movie_packets - 1, __ATOMIC_RELEASE);
+    unsigned ready = __atomic_load_n(&movie.available, __ATOMIC_ACQUIRE);
+    while (ready-- && movie.slots[movie.head].target < movie_packets) consume_movie();
+}
+
+void notice_movie_next(unsigned index)
+{
+    CHECK(index == movie_packets && index < movie.count);
     ++movie_packets;
+    if (card_route == 3 && index) return;
+    consume_movie();
 }
 
 static void close_title(void)
 {
+    retire_frame();
     vita2d_free_texture(mark_texture);
     title_release();
     mark_texture = NULL;
@@ -452,8 +601,19 @@ static void close_title(void)
 
 void notice_movie_close(void)
 {
+    // Start can leave a prefetched packet in flight.
+    __atomic_store_n(&movie.stop, true, __ATOMIC_RELEASE);
+    int status;
+    CHECK(!sceKernelSignalSema(movie.request, 1) &&
+          !sceKernelWaitThreadEnd(movie.thread, &status, NULL) && !status &&
+          !sceKernelDeleteThread(movie.thread) && !sceKernelDeleteSema(movie.request) &&
+          !sceKernelDeleteSema(movie.ready));
+    retire_frame();
     vita2d_wait_rendering_done();
+    if (movie.hw) melee_vita_opening_jpeg_hw_destroy(movie.hw);
+    movie.hw = NULL;
     CHECK(DVDClose(&movie_file) && !tjDestroy(decoder));
+    for (unsigned i = 0; i < movie.depth; ++i) vita2d_free_texture(movie.slots[i].back);
     vita2d_free_texture(movie_frame);
     close_title();
     movie_frame = NULL;
@@ -466,7 +626,17 @@ void notice_movie(HSD_SObj* s)
     CHECK(movie_frame && s->x40 == 0x10 && !s->x18);
     // Only the dim backdrop crops active pixels.
     sceGxmSetFrontDepthFunc(vita2d_get_context(), SCE_GXM_DEPTH_FUNC_ALWAYS);
-    vita2d_draw_texture_tint_scale(movie_frame, 0, -88, 1.5f, 1.5f, RGBA8(80,80,80,255));
+    if (s->x10 == 0 && s->x14 == 0 && s->x1C == 1 && s->x20 == 1) {
+        // The opaque movie covers the center. Keep one pixel of overlap at each edge.
+        float width = (movie_left + 1) / 1.5f;
+        for (int i = 0; i < 2; ++i) {
+            float x = i ? 640 - width : 0;
+            vita2d_draw_texture_tint_part_scale(movie_frame, x*1.5f, -88, x, 0, width, 480,
+                                               1.5f, 1.5f, RGBA8(80,80,80,255));
+        }
+    } else {
+        vita2d_draw_texture_tint_scale(movie_frame, 0, -88, 1.5f, 1.5f, RGBA8(80,80,80,255));
+    }
     vita2d_draw_texture_part_scale(movie_frame, movie_left + s->x10 * movie_scale, s->x14 * movie_scale,
                                    0, MovieTop, 640, MovieHeight, s->x1C * movie_scale, s->x20 * movie_scale);
     ++movie_draws;
@@ -494,19 +664,37 @@ void notice_present(void)
     if (card_route || frames < 272) panel_time = started;
     // vita2d texture quads otherwise occlude the z=0 HUD despite submission order.
     sceGxmSetFrontDepthFunc(vita2d_get_context(), SCE_GXM_DEPTH_FUNC_ALWAYS);
+    if (card_route == 3) sceGxmPushUserMarker(vita2d_get_context(), "HUD");
     CHECK(!draw_overlay(panel_time));
+    if (card_route == 3) sceGxmPopUserMarker(vita2d_get_context());
     CHARGE(overlay, panel);
+    uint64_t end_draw = sceKernelGetProcessTimeWide();
+    opening_times.hud = end_draw - panel;
     MARK(fence);
     vita2d_end_drawing();
-    vita2d_wait_rendering_done();
+    bool overlap = card_route == 3 && (movie_frame || mark_texture);
+    if (!overlap) vita2d_wait_rendering_done();
+    else if (opening_times.layers && frames % 180 == 0) {
+        uint64_t probe = sceKernelGetProcessTimeWide();
+        vita2d_wait_rendering_done();
+        opening_times.probe = sceKernelGetProcessTimeWide() - probe;
+    }
     CHARGE(finish, fence);
+    uint64_t end_finish = sceKernelGetProcessTimeWide();
     MARK(swap);
     vita2d_swap_buffers();
-    CHECK(!sceGxmDisplayQueueFinish());
+    if (overlap) queued = true;
+    else CHECK(!sceGxmDisplayQueueFinish());
     CHARGE(submit, swap);
     ++frames;
     if (card_route || frames <= 272) {
-        test_presented(sceKernelGetProcessTimeWide());
+        uint64_t now = sceKernelGetProcessTimeWide();
+        opening_times.begin = started;
+        opening_times.draw = end_draw - started;
+        opening_times.finish += end_finish - end_draw;
+        opening_times.submit = now - end_finish;
+        test_presented(now);
+        opening_times = (struct OpeningTimes){0};
     } else {
         // Prime emulator readback only after the timed frames.
         SceDisplayFrameBuf fb = { .size = sizeof(fb) };
@@ -517,6 +705,7 @@ void notice_present(void)
 
 void notice_finish(void)
 {
+    retire_frame();
     if (!movie_frame && mark_texture) close_title();
     if (!card_route) CHECK(frames == 278 && objects && glyphs && loaded == 13);
 }

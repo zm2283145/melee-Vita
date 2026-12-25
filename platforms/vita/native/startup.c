@@ -268,6 +268,9 @@ void DVDInit(void)
     if (disc >= 0) return;
     OSBootInfo* info = (OSBootInfo*) vita_mem1;
     disc = sceIoOpen("ux0:data/GALE01.iso", SCE_O_RDONLY, 0);
+    // sceIoOpen returns a Vita errno code, not libc's -1.
+    if ((u32)disc == 0x80010002u)
+        disc = sceIoOpen("ux0:data/melee/GALE01.iso", SCE_O_RDONLY, 0);
     u32 header[3];
     if (disc < 0 || sceIoLseek(disc, 0, SCE_SEEK_END) != DiscSize ||
         sceIoPread(disc, &info->DVDDiskID, 32, 0) != 32 ||

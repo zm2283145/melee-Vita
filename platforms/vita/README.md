@@ -33,6 +33,11 @@ profile without scripted input, checks the restored counter and verifies
 both files stayed unchanged. If the save is invalid, the test fails without
 replacing it. Other routes use disposable cards.
 
+The direct executable opens `ux0:data/GALE01.iso` read-only. Only a missing
+file triggers a second attempt at `ux0:data/melee/GALE01.iso`. The live
+route (`03 00 00` in `ux0:data/MLNAT0001.route`) uses the controller,
+`ux0:data/MLNAT0001-card` and the FPS overlay without capture or CPU3.
+
 Use `--card-route capture` for the empty-card prompt test described below.
 The original dispatcher selects `GM_BOOT` on the NTSC interlaced VI path.
 The progressive preference is process-local. The guest checks mode defaults,
@@ -50,8 +55,12 @@ lines of text, both choices, selection, border and overlay in `dispatch\card.png
 
 Append `--card-route live` to the direct `--boot-dispatch` smoke command
 for Vita input (left/right, Cross or Start to confirm; Circle is not cancel).
-The harness timeout defaults to 90 seconds; the guest itself has no frame
-limit on this path. `--card-route yes`, `no` and `error` replay buttons
+The live guest holds the animated title after natural playback or the
+original Start skip, without entering the unfinished demo or menu. The
+harness stops after 600 title presentations (150-second timeout). Use
+`--card-route live-load` for the same guest with the isolated retained card
+and the ISO under `ux0:data/melee`. It requires natural playback.
+`--card-route yes`, `no` and `error` replay buttons
 before PAD mapping. No declines creation, retries from the warning, then
 continues without saving. Error opens a missing file without create flags.
 `--card-images` stops at the corresponding message for a separate still;
@@ -64,6 +73,10 @@ Creation keeps the original LB task order but polls a busy task on the next
 update instead of spinning. A worker prepares the isolated file. The game
 thread owns callbacks, sector writes and close before confirmation. One
 descriptor per mounted slot avoids reopening and seeking for each sector.
+Direct dispatch reserves a private `creating` directory and renames a new
+file into an absent slot. Physical `ux0` rejected exclusive file creation
+with `0x80010016`. Existing files and stale reservations are not replaced.
+Live decisions and raw storage errors go directly to `ux0:data/MLNAT0001.txt`.
 `--card-route restart` uses three Vita3K processes in one disposable profile.
 The first seeds 37 time matches before normal creation. The second must load
 that value without the creation prompt. The third reads a zeroed payload and
@@ -73,7 +86,29 @@ never uses the reusable opening save.
 The direct routes run `bootOnLeave`, opening preload, fog, light, camera and
 movie sprite setup, and the opening music request. The bounded guest advances
 the original rate table once per game tick and decodes sequential `MvOpen.mth`
-packets with VitaSDK TurboJPEG. HSD schedules the movie and `TitleMark` draws.
+packets with VitaSDK TurboJPEG. A worker decodes one packet ahead on strict
+routes and up to three on live runs. Only the original rate table advances
+the displayed frame.
+HSD schedules the movie and `TitleMark` draws.
+Live playback tries full-size SceJpeg and logs any fallback to TurboJPEG.
+It keeps displaying the last ready texture if decoding falls behind and
+walks past superseded packets without decompressing them. `LIVE` records
+window totals every three seconds: phases 1–4 are movie, slide, background
+and held title. `ticks` and `batch` count game updates and the largest
+batch; `packets` and `skipped` count consumed images and bypassed packets.
+`upload` includes color conversion on SceJpeg. The CPU fields are sample
+IDs, not utilization. Exclude `mixed=1` windows at phase or layer changes.
+Strict non-live tests still decode every packet.
+
+On live runs, game updates overlap the previous render. The next scene
+waits for the queued display callback before Vita2D resets its vertex pool
+or the movie worker gets the old front texture back. `finish` includes
+that retirement wait and can include vblank; it is not a GPU timer.
+`probe_us` samples the remaining whole-scene GXM wait after submission
+every 180 frames with title geometry. `TITLE CPU` reports submission time
+in microseconds, not fragment time. GXM markers identify the background,
+bands, glow, lettering and HUD for a GPU profiler. Capture runs still
+finish rendering and presentation before reading the framebuffer.
 At tick 950 the guest checks the 31 joints and 29 draw descriptors created
 by `gmTitle_801A12C4`. This early overlay is removed at tick 974. The test
 checks both rate changes (packets 1250 and 1644), then the original slide
@@ -116,7 +151,11 @@ bands and backplate fill 960x544 without stretching the logo or text. This
 is a scene-specific material path, not a general renderer or a pixel match.
 
 `ROUTE` includes the transition (`first_movie_interval_us`). `MOVIE` measures
-presentation intervals separately. `AUDIO` counts successful 10 ms stereo
+presentation intervals separately. `PACE` reports each phase's longest
+30-interval presentation and HUD windows in microseconds (zero if too short).
+`COST` reports averages per presentation and the breakdown at the longest
+interval. Worker read/decode costs overlap rendering; only `wait` measures
+time blocked on the next packet. `AUDIO` counts successful 10 ms stereo
 outputs during the movie, not host speaker playback. `STREAM` counts individual
 channel transitions. For untimed captures use `--movie-image video` or
 `--movie-image mark`, `model`, `slide` or `title`. The last capture checks

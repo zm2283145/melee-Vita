@@ -8,6 +8,7 @@
 #include <sysdolphin/baselib/tobj.h>
 #include <dolphin/os.h>
 #include <string.h>
+#include <psp2/kernel/processmgr.h>
 #include <vita2d.h>
 
 #define CHECK(x) do { if (!(x)) OSPanic(__FILE__, __LINE__, #x); } while (0)
@@ -272,12 +273,28 @@ static void submit(int pass, const float* projection, const void* data, unsigned
         CHECK(!sceGxmSetUniformDataF(buffer, tint, 0, 4, rgba));
     }
     CHECK(!sceGxmSetVertexStream(ctx, 0, data));
+    ++opening_times.passes;
     CHECK(!sceGxmDraw(ctx, parts[part].type, SCE_GXM_INDEX_FORMAT_U16,
                       vita2d_get_linear_indices(), parts[part].count));
 }
 
+// Reject a whole strip only if every vertex lies outside the same clip plane.
+static bool outside(const Point* points, unsigned count, const float* m)
+{
+    unsigned planes = 15;
+    for (unsigned i = 0; i < count && planes; ++i) {
+        Vec3 v = points[i].pos;
+        float w = m[3]*v.x + m[7]*v.y + m[11]*v.z + m[15];
+        float x = m[0]*v.x + m[4]*v.y + m[8]*v.z + m[12];
+        float y = m[1]*v.x + m[5]*v.y + m[9]*v.z + m[13];
+        planes &= (x < -w) | ((x > w) << 1) | ((y < -w) << 2) | ((y > w) << 3);
+    }
+    return planes != 0;
+}
+
 void title_draw_object(HSD_DObj* object, Mtx m, float sx, float sy)
 {
+    uint64_t begin = card_route == 3 ? sceKernelGetProcessTimeWide() : 0;
     unsigned id = 0;
     while (id < model_count && models[id].key != object->pobj->display) ++id;
     CHECK(id < model_count);
@@ -300,6 +317,9 @@ void title_draw_object(HSD_DObj* object, Mtx m, float sx, float sy)
     // Only the backplate and curved strips need widescreen overscan. The logo,
     // prompt, credits and their animated transforms retain the camera aspect.
     int band = id == LowerBand || id == UpperBand;
+    if (card_route == 3)
+        sceGxmPushUserMarker(vita2d_get_context(), model->background ? "Background" :
+                             band ? "Bands" : additive ? "Glow" : "Lettering");
     if (band || id == Backplate) sx *= 960.0f / 724;
     float projection[16];
     for (int i = 0; i < 4; ++i) {
@@ -325,10 +345,15 @@ void title_draw_object(HSD_DObj* object, Mtx m, float sx, float sy)
     }
     sceGxmSetCullMode(vita2d_get_context(), SCE_GXM_CULL_CCW);
     sceGxmSetFrontDepthFunc(vita2d_get_context(), SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetFrontDepthWriteEnable(vita2d_get_context(), SCE_GXM_DEPTH_WRITE_DISABLED);
     for (HSD_TObj* t = tex; t; t = t->next) HSD_TOBJ_METHOD(t)->make_mtx(t);
     for (unsigned part = model->first; part < model->first + model->count; ++part) {
         unsigned n = parts[part].count;
         Point* p = points + parts[part].first;
+        if (model->background && outside(p, n, projection)) {
+            ++opening_times.culled;
+            continue;
+        }
         for (HSD_TObj* t = colors ? NULL : tex; t; t = t->next) {
             vita2d_texture_vertex* v = vita2d_pool_memalign(n * sizeof(*v), 16);
             CHECK(v && (t->src == GX_TG_TEX0 || t->src == GX_TG_TEX1));
@@ -369,6 +394,16 @@ void title_draw_object(HSD_DObj* object, Mtx m, float sx, float sy)
         }
     }
     sceGxmSetCullMode(vita2d_get_context(), SCE_GXM_CULL_NONE);
+    sceGxmSetFrontDepthWriteEnable(vita2d_get_context(), SCE_GXM_DEPTH_WRITE_ENABLED);
+    if (card_route == 3) {
+        sceGxmPopUserMarker(vita2d_get_context());
+        opening_times.layers |= model->background ? 1 : band ? 2 : additive ? 4 : 8;
+        unsigned elapsed = sceKernelGetProcessTimeWide() - begin;
+        if (model->background) opening_times.background += elapsed;
+        else if (band) opening_times.bands += elapsed;
+        else if (additive) opening_times.glow += elapsed;
+        else opening_times.lettering += elapsed;
+    }
     if (model->background) ++background_draws;
     else ++title_draws;
 }

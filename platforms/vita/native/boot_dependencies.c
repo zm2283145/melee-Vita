@@ -25,6 +25,7 @@
 #include <sysdolphin/baselib/synth.h>
 #ifdef DIRECT_NOTICE
 #include "notice.h"
+#include <psp2/kernel/cpu.h>
 #include <melee/gm/gmopening.h>
 #include <melee/gr/grdatfiles.h>
 #include <melee/gr/ground.h>
@@ -483,6 +484,22 @@ static int route_capture;
 unsigned card_buttons;
 static struct GameCache demo_cache;
 static unsigned demo_start;
+static unsigned live_start;
+
+void opening_codec(int stage, int code)
+{
+    char line[120];
+    snprintf(line, sizeof(line), "LIVE codec=%s stage=%d raw=%08x",
+             stage ? "TurboJPEG fallback" : "SceJpeg", stage, (unsigned)code);
+    report(line);
+}
+
+void live_title(void)
+{
+    if (live_start) return;
+    live_start = presents;
+    report(gm_GetCurrentGameMode() == GM_TITLE ? "LIVE title skip" : "LIVE title natural");
+}
 static uint64_t demo_first, demo_last, demo_worst, demo_window, demo_recent[30];
 static unsigned demo_frames;
 const PreloadCache* test_demo_cache(void);
@@ -671,7 +688,107 @@ static int decision = -1, choice = -1;
 static unsigned since, visited, confirmations;
 static uint64_t route_first, route_last, route_max;
 static uint64_t movie_interval, movie_first, movie_last, movie_max;
-static struct { unsigned count; uint64_t us, max; } phases[3];
+enum { OpeningMovie, OpeningModel, OpeningSlide, OpeningBackground, OpeningPhaseCount };
+static struct OpeningProfile {
+    uint64_t us;
+    unsigned count, slow, peak, peak_tick, window, end_tick, hud_window;
+    struct OpeningTimes total, worst;
+} profile[OpeningPhaseCount];
+
+static void add_cost(struct OpeningTimes* t)
+{
+    t->read += opening_times.read;
+    t->prepare += opening_times.prepare;
+    t->decode += opening_times.decode;
+    t->upload += opening_times.upload;
+    t->wait += opening_times.wait;
+    t->draw += opening_times.draw;
+    t->finish += opening_times.finish;
+    t->submit += opening_times.submit;
+    t->ticks += opening_times.ticks;
+    t->packets += opening_times.packets;
+    t->skipped += opening_times.skipped;
+    t->background += opening_times.background;
+    t->bands += opening_times.bands;
+    t->glow += opening_times.glow;
+    t->lettering += opening_times.lettering;
+    t->hud += opening_times.hud;
+    t->passes += opening_times.passes;
+    t->culled += opening_times.culled;
+    if (opening_times.packets) t->cpu = opening_times.cpu;
+}
+
+static void live_sample(uint64_t now, unsigned delta)
+{
+    static struct OpeningTimes t;
+    static uint64_t start, audio;
+    static unsigned frames, peak, batch, previous, previous_audio, layers;
+    unsigned phase = live_start ? 4 : background_draws ? 3 : gm_804D67EC >= 5130 ? 2 : 1;
+    bool mixed = phase != previous || layers != opening_times.layers;
+    if (!start) {
+        start = now - delta;
+        audio = costs.audio;
+    }
+    add_cost(&t);
+    ++frames;
+    if (delta > peak) peak = delta;
+    if (opening_times.ticks > batch) batch = opening_times.ticks;
+    if (!mixed && now - start < 3000000 && !opening_times.probe) return;
+    char line[384];
+    unsigned blocks = vita_audio_frames();
+    snprintf(line, sizeof(line),
+             "LIVE phase=%u tick=%u frames=%u us=%llu peak=%u ticks=%u batch=%u packets=%u skipped=%u "
+             "read=%u prep=%u jpeg=%u upload=%u wait=%u draw=%u finish=%u swap=%u "
+             "audio_us=%llu audio_frames=%u cpu_main=%d cpu_jpeg=%u mixed=%d layers=%x probe_us=%u",
+             phase, gm_804D67EC, frames, (unsigned long long)(now-start), peak, t.ticks, batch,
+             t.packets, t.skipped, t.read, t.prepare, t.decode, t.upload, t.wait, t.draw, t.finish, t.submit,
+             (unsigned long long)(costs.audio-audio), blocks-previous_audio, sceKernelGetCpuId(), t.cpu,
+             mixed, opening_times.layers, opening_times.probe);
+    report(line);
+    if (t.passes) {
+        snprintf(line, sizeof(line), "TITLE CPU us background=%u bands=%u glow=%u lettering=%u hud=%u passes=%u culled=%u",
+                 t.background, t.bands, t.glow, t.lettering, t.hud, t.passes, t.culled);
+        report(line);
+    }
+    previous = phase;
+    layers = opening_times.layers;
+    previous_audio = blocks;
+    start = now;
+    audio = costs.audio;
+    frames = peak = batch = 0;
+    t = (struct OpeningTimes){0};
+}
+
+static void opening_sample(uint64_t now, unsigned delta)
+{
+    static uint64_t shown[30], hud[30];
+    static unsigned index, previous = OpeningPhaseCount, run;
+    unsigned phase = background_draws ? OpeningBackground : gm_804D67EC >= 5130 ? OpeningSlide :
+                     gm_804D67EC >= 950 && gm_804D67EC < 974 ? OpeningModel : OpeningMovie;
+    if (previous != phase) run = 0;
+    previous = phase;
+    struct OpeningProfile* p = &profile[phase];
+    p->us += delta;
+    ++p->count;
+    p->slow += delta > 20000;
+    add_cost(&p->total);
+    if (delta > p->peak) {
+        p->peak = delta;
+        p->peak_tick = gm_804D67EC;
+        p->worst = opening_times;
+    }
+    if (run++ >= 30) {
+        if (now - shown[index] > p->window) {
+            p->window = now - shown[index];
+            p->end_tick = gm_804D67EC;
+        }
+        if (opening_times.begin - hud[index] > p->hud_window)
+            p->hud_window = opening_times.begin - hud[index];
+    }
+    shown[index] = now;
+    hud[index] = opening_times.begin;
+    index = (index + 1) % 30;
+}
 static unsigned route_slow, route_peak;
 static uint64_t recent[30], slow_window;
 static unsigned window_end;
@@ -703,10 +820,18 @@ void test_load_result(int result)
     }
 }
 
-void test_save_time(int done)
+void card_log(const char* operation, int raw, int result)
+{
+    char line[128];
+    snprintf(line, sizeof(line), "CARD %s raw=%08x result=%d", operation, (unsigned)raw, result);
+    report(line);
+}
+
+void test_save_time(int done, int result)
 {
     if (done) {
         save_end = sceKernelGetProcessTimeWide();
+        if (card_route == 3 || result) card_log("save LB", result, result);
     } else {
         save_prev = route_last;
         save_start = sceKernelGetProcessTimeWide();
@@ -753,6 +878,7 @@ void test_decision(int next, int selected)
                  "CARD decision=%d choice=%d frame=%u previous=%d:%d intervals=%u us=%llu max_us=%llu over20=%u",
                  next, selected, presents, decision, choice, presents > since + 32 ? presents - since - 32 : 0,
                  (unsigned long long)(last-first), (unsigned long long)longest, over20);
+        if (card_route == 3) report(route_events[event_count-1]);
     }
     if (next < 0 || next > 20) fail("card decision");
     if (card_route == 7 && next == 3) {
@@ -823,12 +949,24 @@ void test_opening(HSD_Archive* archive)
              movie_packets, mark_draws, movie_draws - 1, (unsigned long long)(movie_last - movie_first),
              (unsigned long long)movie_max);
     report(line);
-    const char* names[] = {"MODEL", "SLIDE", "BACKGROUND"};
-    for (unsigned i = 0; i < 3; ++i) {
-        snprintf(line, sizeof(line), "%s intervals=%u us=%llu max_us=%llu", names[i],
-                 phases[i].count, (unsigned long long)phases[i].us, (unsigned long long)phases[i].max);
+    const char* names[] = {"MOVIE", "MODEL", "SLIDE", "BACKGROUND"};
+    for (unsigned i = 0; i < OpeningPhaseCount; ++i) {
+        struct OpeningProfile* p = &profile[i];
+        if (!p->count) fail("missing opening phase");
+        const char* name = names[i];
+        if (i != OpeningMovie) {
+            snprintf(line, sizeof(line), "%s intervals=%u us=%llu max_us=%u", name,
+                     p->count, (unsigned long long)p->us, p->peak);
+            report(line);
+        }
+        snprintf(line, sizeof(line), "PACE %s n=%u over20=%u peak=%u tick=%u slow30=%u end=%u hud30=%u",
+                 name, p->count, p->slow, p->peak, p->peak_tick, p->window, p->end_tick, p->hud_window);
         report(line);
-        if (!phases[i].count) fail("missing opening phase");
+        struct OpeningTimes t = p->total, w = p->worst;
+        snprintf(line, sizeof(line), "COST %s read/decode/wait/draw/finish/swap avg=%u/%u/%u/%u/%u/%u peak_frame=%u/%u/%u/%u/%u/%u",
+                 name, t.read/p->count, (t.prepare+t.decode+t.upload)/p->count, t.wait/p->count, t.draw/p->count,
+                 t.finish/p->count, t.submit/p->count, w.read, w.prepare+w.decode+w.upload, w.wait, w.draw, w.finish, w.submit);
+        report(line);
     }
     snprintf(line, sizeof(line), "AUDIO blocks=%u nonzero=%u silence_max=%u gap_us=%u span_us=%llu tail_us=%llu",
              movie_audio.blocks, movie_audio.nonzero, movie_audio.longest_silence, movie_audio.max_gap_us,
@@ -894,6 +1032,11 @@ void test_presented(uint64_t now)
             if (now <= route_last) fail("route presentation clock");
             uint64_t delta = now - route_last;
             static unsigned last_draws;
+            if (card_route == 3 && (movie_draws || live_start)) {
+                live_sample(now, delta);
+                if (live_start && presents - live_start == 600 && title_draws && background_draws)
+                    report("LIVE title 600 presentations");
+            } else if (last_draws && !demo_start) opening_sample(now, delta);
             if (movie_draws != last_draws) {
                 if (!last_draws) {
                     movie_interval = delta;
@@ -901,12 +1044,6 @@ void test_presented(uint64_t now)
                 } else if (delta > movie_max) movie_max = delta;
                 movie_last = now;
                 last_draws = movie_draws;
-            }
-            if (movie_draws && ((gm_804D67EC >= 950 && gm_804D67EC < 974) || gm_804D67EC >= 5130)) {
-                unsigned phase = background_draws ? 2 : gm_804D67EC >= 5130 ? 1 : 0;
-                ++phases[phase].count;
-                phases[phase].us += delta;
-                if (delta > phases[phase].max) phases[phase].max = delta;
             }
             if (delta > route_max) {
                 route_max = delta;

@@ -1181,6 +1181,8 @@ static const unsigned css_modes[] = {
     GM_VS, GM_STAMINA_VS, GM_SUPER_SUDDEN_DEATH_VS, GM_GIANT_VS, GM_TINY_VS,
     GM_INVISIBLE_VS, GM_CAMERA_VS, GM_SINGLE_BUTTON_VS, GM_LIGHTNING_VS, GM_SLOMO_VS,
     GM_TRAINING, GM_TARGET_TEST, GM_HOME_RUN_CONTEST,
+    GM_10MAN_VS, GM_100MAN_VS, GM_3MIN_VS, GM_15MIN_VS, GM_ENDLESS_VS, GM_CRUEL_VS,
+    GM_CLASSIC, GM_ADVENTURE, GM_ALLSTAR,
 };
 
 static void css_portraits(unsigned frame, uint64_t now)
@@ -1275,6 +1277,51 @@ static void css_portraits(unsigned frame, uint64_t now)
     }
 }
 
+static unsigned css_menu_row(void)
+{
+    extern unsigned test_multiman_cursor(void);
+    return mn_804A04F0.cur_menu == MENU_KIND_MULTI_VS ? test_multiman_cursor() :
+                                                       mn_804A04F0.hovered_selection;
+}
+
+static void css_live_sample(uint64_t now)
+{
+    static uint64_t previous, start, peak_end;
+    static unsigned scene, frames, peak, slow, mode;
+    char line[160];
+    if (!menu_active || scene != menu_active) {
+        if (menu_active == CharacterSelect) {
+            mode = gm_GetCurrentGameMode();
+            snprintf(line, sizeof(line), "CSS LIVE mode=%u entry_us=%u", mode, (unsigned)(now - previous));
+            report(line);
+        } else if (scene == CharacterSelect) {
+            snprintf(line, sizeof(line), "CSS LIVE mode=%u return_us=%u back_ticks=%u",
+                     mode, (unsigned)(now - previous), test_css_back_ticks);
+            report(line);
+        }
+        scene = menu_active;
+    } else {
+        unsigned delta = now - previous;
+        ++frames;
+        if (delta > 20000) ++slow;
+        if (delta > peak) {
+            peak = delta;
+            peak_end = now;
+        }
+        if (now - start < 1000000) {
+            previous = now;
+            return;
+        }
+        snprintf(line, sizeof(line),
+                 "CSS LIVE scene=%s intervals=%u us=%u fps_x100=%u worst_us=%u over20=%u",
+                 scene == CharacterSelect ? "css" : "menu", frames, (unsigned)(now - start),
+                 (unsigned)(frames * 100000000ULL / (now - start)), peak, slow);
+        queue_report(line, scene == CharacterSelect ? "CSS GS_CSS" : "CSS GM_MENU", peak_end, peak);
+    }
+    previous = start = now;
+    frames = peak = slow = 0;
+}
+
 static void css_presented(uint64_t now)
 {
     extern float test_css_cursor_x(void);
@@ -1284,7 +1331,13 @@ static void css_presented(uint64_t now)
     unsigned mode = css_modes[css_selection];
     unsigned menu = css_selection ? MENU_KIND_SPECIAL : MENU_KIND_VS;
     unsigned selection = css_selection ? css_selection : SEL_VS_MELEE;
-    if (mode == GM_TRAINING) {
+    if (mode >= GM_CLASSIC && mode <= GM_ALLSTAR) {
+        menu = MENU_KIND_REG;
+        selection = mode - GM_CLASSIC;
+    } else if (mode >= GM_10MAN_VS && mode <= GM_CRUEL_VS) {
+        menu = MENU_KIND_MULTI_VS;
+        selection = mode - GM_10MAN_VS;
+    } else if (mode == GM_TRAINING) {
         menu = MENU_KIND_1P;
         selection = SEL_1P_TRAINING;
     } else if (mode == GM_TARGET_TEST || mode == GM_HOME_RUN_CONTEST) {
@@ -1336,25 +1389,36 @@ static void css_presented(uint64_t now)
         char line[112];
         snprintf(line, sizeof(line), "CSS presents=%u back_ticks=%u mode=%u previous=%u menu=%u selection=%u",
                  frames, test_css_back_ticks, gm_GetCurrentGameMode(), gm_GetPreviousGameMode(),
-                 mn_804A04F0.cur_menu, mn_804A04F0.hovered_selection);
+                 mn_804A04F0.cur_menu, css_menu_row());
         report(line);
         if (test_css_back_ticks <= 30 || gm_GetCurrentGameMode() != GM_MENU || gm_GetPreviousGameMode() != mode ||
-            mn_804A04F0.cur_menu != menu || mn_804A04F0.hovered_selection != selection)
+            mn_804A04F0.cur_menu != menu || css_menu_row() != selection)
             fail("character select return");
         report("NATIVE PASS character select return");
         sceKernelExitProcess(0);
     } else {
         ++menu_frames;
+        if (mode == GM_ALLSTAR && menu_frames == 1) {
+            gmMainLib_8015EDE4();
+            report("CSS disposable All-Star unlock");
+        }
         unsigned confirm = css_selection ? 7 + css_selection : 4;
         if (menu == MENU_KIND_1P) confirm = 4;
+        if (menu == MENU_KIND_REG) confirm = 4 + selection;
         if (menu == MENU_KIND_STADIUM) confirm = 6 + selection;
+        if (menu == MENU_KIND_MULTI_VS) confirm = 9 + selection;
         unsigned step = menu_frames / 60;
         if (step >= 2 && step <= confirm && menu_frames % 60 < 3) {
             if (step == confirm && menu_frames % 60 == 0 &&
-                (mn_804A04F0.cur_menu != menu || mn_804A04F0.hovered_selection != selection))
+                (mn_804A04F0.cur_menu != menu || css_menu_row() != selection))
                 fail("CSS menu selection");
             if (menu == MENU_KIND_1P)
                 card_buttons = step == 3 ? SCE_CTRL_UP : SCE_CTRL_CROSS;
+            else if (menu == MENU_KIND_REG)
+                card_buttons = step <= 3 || step == confirm ? SCE_CTRL_CROSS : SCE_CTRL_DOWN;
+            else if (menu == MENU_KIND_MULTI_VS)
+                card_buttons = step == 2 || step == 5 || step == 8 || step == confirm ? SCE_CTRL_CROSS :
+                               step > 8 ? SCE_CTRL_RIGHT : SCE_CTRL_DOWN;
             else if (menu == MENU_KIND_STADIUM)
                 card_buttons = step == 2 || step == 5 || step == confirm ? SCE_CTRL_CROSS : SCE_CTRL_DOWN;
             else
@@ -1486,7 +1550,7 @@ static void menu_presented(uint64_t now)
         live_menu_sample(now);
     }
     card_buttons = 0;
-    if (card_route == 11 || (card_route == 3 && !scripted_menu)) return;
+    if (card_route == 3 && !scripted_menu) return;
     if (sweep_done) {
         if (visit == 1) compare_menu_logging(now);
         else if (menu_frames >= 90) card_buttons = SCE_CTRL_CIRCLE;
@@ -1724,10 +1788,16 @@ void test_presented(uint64_t now)
 #ifdef DIRECT_NOTICE
     if (card_route) {
         if (menu_active) {
+            if ((card_route == 11 || card_route == 12) && !route_capture) css_live_sample(now);
+            if (card_route == 11) {
+                card_buttons = 0;
+                return;
+            }
             if (card_route == 12) css_presented(now);
             else menu_presented(now);
             return;
         }
+        if (card_route == 11) css_live_sample(now);
         if (card_route == 3 && menu_frames) {
             begin_recovery(now);
             menu_frames = 0;

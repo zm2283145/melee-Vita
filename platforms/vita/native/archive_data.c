@@ -472,7 +472,7 @@ static void model_draw(HSD_Archive* a, struct ModelData* data, HSD_DObjDesc* d)
     HSD_PObjDesc* p = d->pobjdesc;
     require_range(a, m, sizeof(*m));
     require_range(a, p, sizeof(*p));
-    if (++data->draws > (data->menu == CharacterSelect ? 409 : data->menu ? 160 : 34) || d->class_name || m->class_name || m->renderdesc ||
+    if (++data->draws > (data->menu == CharacterSelect ? 409 : data->menu ? 172 : 34) || d->class_name || m->class_name || m->renderdesc ||
         p->class_name || (!data->menu && (p->next || p->u.joint)))
         OSPanic(__FILE__, __LINE__, "title draw layout");
     require_range(a, m->mat, sizeof(*m->mat));
@@ -609,7 +609,7 @@ static void title_joints(HSD_Archive* a, struct ModelData* data, HSD_Joint* j,
         if (anim || !css) require_range(a, anim, sizeof(*anim));
         if (mat || !css) require_range(a, mat, sizeof(*mat));
         if (shape || !css) require_range(a, shape, sizeof(*shape));
-        if (++data->joints > (css ? 305 : data->menu ? 264 : 37) || (!data->menu && j->mtx) || j->class_name || j->robjdesc || (anim && anim->robj_anim))
+        if (++data->joints > (css ? 305 : data->menu ? 272 : 37) || (!data->menu && j->mtx) || j->class_name || j->robjdesc || (anim && anim->robj_anim))
             OSPanic(__FILE__, __LINE__, "title hierarchy");
         if (j->mtx) {
             require_range(a, j->mtx, sizeof(Mtx));
@@ -741,8 +741,9 @@ static void menu_scene(HSD_Archive* a, HSD_CameraDescPerspective* camera)
     MENU_TREE("Panel");
     MENU_TREE("ConTop");
     MENU_TREE("Cursor");
+    MENU_TREE("ConKm");
 #undef MENU_TREE
-    if (data.joints != 264 || data.draws != 160 || data.images != 317)
+    if (data.joints != 272 || data.draws != 172 || data.images != 329)
         OSPanic(__FILE__, __LINE__, "incomplete menu archive");
 }
 #endif

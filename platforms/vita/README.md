@@ -222,8 +222,20 @@ disposable card; the harness checks the retained save stays unchanged.
 `--card-route menu-live` skips the movie but leaves Start and menu input
 to the player. Use the D-pad, Cross to confirm and Circle to go back.
 The harness timeout still applies. This build includes the shared
-`mnmain` screens. The separate `menu-css` probe enables character select;
-the live route still blocks transitions to separate screens.
+`mnmain` screens, the Multi-Man selector and character select for VS Melee,
+Special Melee (except Camera Mode), Training, Target Test, Home-Run Contest,
+all six Multi-Man rows and Regular Match. Fixed Camera is supported.
+All-Star requires an unlocked save. Event Match and Tournament are not linked.
+Use a disposable copy of the seeded 37-match card: the original menu autosaves. For hardware, use
+`MLNAT0001.route` bytes `0B 00 00`. Press Start at the title, then move
+the P1 cursor with the left stick, select with Cross, tap Circle to clear
+and hold Circle for 31 game ticks to return. Avoid Rules, Name Entry and
+advancing to stage selection or a match; those paths stop the probe.
+
+`CSS LIVE` reports the gap from the last menu presentation to the first
+character-select presentation and the reverse gap on return. The periodic
+frame counts and elapsed microseconds exclude those transitions. No screen
+capture is required. The scripted `menu-css` route uses the same menu gates.
 
 The menu also uses the smaller target for the background only. On the
 hardware live route, `MENU LIVE` reports window totals for rendering,
@@ -287,6 +299,12 @@ Use `--card-route menu-css` for the VS Melee character-select round trip.
 P1 cursor right, holds B through the original exit timer and checks the
 return menu and row. `--css-image` captures the screen after movement
 instead of measuring its 90 presentation intervals.
+
+The six Multi-Man routes check the selector's own row on entry and return.
+Regular Match routes use the original CSS state ID (`0x70`). Only the
+`--css-mode all-star` probe enables All-Star on the disposable card copy;
+live navigation follows the saved unlock status. These probes stop before
+match setup.
 
 For VS Melee, `--css-image portraits` captures the initial closed slots,
 P1 hovering, P1 selected and P1 cleared. The closed N/A shutters should

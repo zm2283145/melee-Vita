@@ -43,13 +43,13 @@ void PSMTXTrans(Mtx m, f32 x, f32 y, f32 z)
 
 def demo_preload_sources(root):
     # Keep the original indices for the eight demo picks and the Home-Run
-    # character-select preload. Never substitute an unlinked stage.
+    # and Multi-Man character-select preloads. Never substitute a stage.
     gr = root / "src/melee/gr"
     ground = (gr / "ground.c").read_text(encoding="utf-8")
     start = ground.index("static StageData* stage_datas[111]")
     table = ground[start:ground.index("};", start) + 2]
     stages = ("grcastle", "grkongo", "grgreatbay", "grzebes", "grstory",
-              "grizumi", "grcorneria", "grpstadium", "grhomerun")
+              "grizumi", "grcorneria", "grpstadium", "grhomerun", "grbattle")
     names = {}
     for unit in stages:
         path = gr / f"{unit}.c"
@@ -133,6 +133,10 @@ def bound_dispatch(root, direct):
         "GM_LIGHTNING_VS": "gmlightning", "GM_SLOMO_VS": "gmslomo",
         "GM_TRAINING": "gmtrainingmode", "GM_TARGET_TEST": "gmmultiman",
         "GM_HOME_RUN_CONTEST": "gmhomerun",
+        "GM_10MAN_VS": "gmmultiman", "GM_100MAN_VS": "gmmultiman",
+        "GM_3MIN_VS": "gmmultiman", "GM_15MIN_VS": "gmmultiman",
+        "GM_ENDLESS_VS": "gmmultiman", "GM_CRUEL_VS": "gmmultiman",
+        "GM_CLASSIC": "gmclassic", "GM_ADVENTURE": "gmadventure", "GM_ALLSTAR": "gmallstar",
     }
     direct_modes = ("GM_OPENING_MV", "GM_TITLE", "GM_MENU", *css_modes)
 
@@ -165,15 +169,33 @@ def bound_dispatch(root, direct):
     start = text.index("    gm_801A4D34(scene->on_frame, info);")
     end = text.index("\n}", start)
     if direct:
-        for name in css_modes.values():
+        for name in dict.fromkeys(css_modes.values()):
             path = gm / f"{name}.c"
             table = path.read_text(encoding="utf-8")
-            first = table.index("GameModeState gm_Mode_")
-            second = table.index("    },\n    {", first) + len("    },\n")
-            if "GS_CSS," not in table[first:second]:
-                raise ValueError(f"unexpected first state in {name}")
-            table_end = table.index("\n};", second)
-            path.write_text(table[:second] + "    { -1 }," + table[table_end:], encoding="utf-8")
+            starts = [m for m in re.finditer(r"GameModeState (gm_Mode_\w+_States)\[\] = \{", table)
+                      if m[1] in modes]
+            if len(starts) != list(css_modes.values()).count(name):
+                raise ValueError(f"unexpected state tables in {name}")
+            for match in reversed(starts):
+                table_end = table.index("\n};", match.end())
+                states = table[match.end():table_end]
+                # Regular matches set their initial state to 0x70, the last
+                # row in those tables. Preserve that ID and its callbacks.
+                css = [row for row in re.findall(r"^    \{\n.*?^    \},", states, re.M | re.S)
+                       if "GS_CSS," in row]
+                if len(css) != 1:
+                    raise ValueError(f"unexpected CSS state in {name}")
+                table = table[:match.end()] + "\n" + css[0] + "\n    { -1 }," + table[table_end:]
+            table = table.replace("extern UNK_T gmClassic_80470708[];", "extern CSSData gmClassic_80470708;")
+            if name == "gmclassic":
+                # The original linker places the matchup data directly
+                # after the complete state table. Use its symbol on ARM.
+                table = table.replace("scene_data->matchups.", "gmClassic_803DDEC8.")
+                table = table.replace("u8 gm_804908A0[112];", "")
+                table = table.replace("gmClassicIntroData gmClassicIntroDataBuffer;",
+                                      "static gmClassicRuntimeData gmClassicIntroDataBuffer;\n"
+                                      "#define gm_804908A0 ((u8*) &gmClassicIntroDataBuffer.state)")
+            path.write_text(table, encoding="utf-8")
         opening = gm / "gmopeningmode.c"
         table = opening.read_text(encoding="utf-8")
         third = table.index("    {\n        2,", table.index("GameModeState gm_Mode_Opening_States[]"))
@@ -457,7 +479,13 @@ def direct_notice(root, main):
         # Leave unlinked screens disabled before they can change scene state.
         ("    if (inputs_trigger & PAD_BUTTON_A) {", """    int kind = mn_804A04F0.cur_menu;
     int selection = mn_804A04F0.hovered_selection;
-    if (card_route != 12 && kind != MENU_KIND_MAIN &&
+    bool css = (card_route == 11 || card_route == 12) &&
+        ((kind == MENU_KIND_VS && selection == SEL_VS_MELEE) ||
+         (kind == MENU_KIND_SPECIAL && selection >= SEL_SPECIAL_VS_STAMINA &&
+          selection <= SEL_SPECIAL_VS_SLOMO) ||
+         (kind == MENU_KIND_1P && selection == SEL_1P_TRAINING) ||
+         kind == MENU_KIND_REG || kind == MENU_KIND_STADIUM || kind == MENU_KIND_MULTI_VS);
+    if (!css && kind != MENU_KIND_MAIN &&
         !(kind == MENU_KIND_VS && selection == SEL_VS_SPECIAL) &&
         !(kind == MENU_KIND_DATA && selection == SEL_DATA_RECORDS) &&
         !(kind == MENU_KIND_1P && (selection == SEL_1P_REG || selection == SEL_1P_STADIUM))) {
@@ -467,10 +495,20 @@ def direct_notice(root, main):
         # mn_8022A5D0 writes one cursor per option, not one per cursor part.
         ("    HSD_JObj* spA0[7];", "    HSD_JObj* spA0[ARRAY_SIZE(mn_803EAE68)];"),
         *((call, f'OSPanic(__FILE__, __LINE__, "unlinked screen {call.split("(")[0]}");')
-          for call in leaves),
+          for call in leaves if not call.startswith("mnHyaku_")),
         ("    HSD_FogSet(gobj->hsd_obj);", "    notice_fog(HSD_CObjGetCurrent(), gobj->hsd_obj);"),
         ("        HSD_SetEraseColor(fog->color.r,", "        HSD_GObj_80390ED0(gobj, 7);",
          "        notice_clear(fog->color);\n")])
+    # Multi-Man stores the selected row on its own menu object.
+    adapt(root / "src/melee/mn/mnhyaku.c", [
+        ("void gm_801677E8(void);", "void gm_801677E8(s8);"),
+        ("mn_802295AC();\n        gm_801677E8();", "gm_801677E8(mn_802295AC());"),
+        ("void mnHyaku_8024C68C(HSD_GObj* arg0)", """unsigned test_multiman_cursor(void)
+{
+    return GET_MENU(mnHyaku_804D6C58)->cursor;
+}
+
+void mnHyaku_8024C68C(HSD_GObj* arg0)""")])
     # The SIS encoder consumes Shift-JIS pairs, not UTF-8 source bytes.
     names = gm / "gm_1601.c"
     subprocess.run([sys.executable, Path(__file__).resolve().parents[1] / "sjis_literals.py",
@@ -523,7 +561,7 @@ void mnCharSel_Scene_OnFrame(void)
         extern void test_demo_preload(void);
         test_demo_preload();
     }"""),
-        ("    if (frame_count > 600) {", "    if (card_route != 3 && frame_count > 600) {"),
+        ("    if (frame_count > 600) {", "    if (card_route != 3 && card_route != 11 && frame_count > 600) {"),
         ("        HSD_SisLib_803A611C(", "\n    }",
          '        OSPanic(__FILE__, __LINE__, "debug title timestamp");'),
         ("        HSD_SetEraseColor(erase_color.r,", "        HSD_CObjEndCurrent();",
@@ -1079,10 +1117,11 @@ int test_group(int bank, int entry, int first, int count, int bytes)
                                    for name in ("particle", "generator", "psappsrt", "hsd_3A64"))
                     sources.append(Path("src/melee/lb/lbspdisplay.c"))
                     sources.extend(Path("src/melee/mn") / f"{name}.c" for name in (
-                        "mn_22EC", "mnmain", "mngallery", "mnsnap", "mncharsel"))
+                        "mn_22EC", "mnmain", "mngallery", "mnsnap", "mncharsel", "mnhyaku"))
                     sources.extend(Path("src/melee/gm") / f"{name}.c" for name in (
                         "gmmenu", "gmmenumode", "gmopening", "gmtitle", "gmtitlemode", "gm_181A",
-                        "gmvsmode", "gm_1B03"))
+                        "gmvsmode", "gm_1B03", "gm_17C0", "gm_17DB", "gm_17E4", "gm_17EB", "gm_18A1",
+                        "gmregcommon"))
                 sources.extend(Path("src/melee/gm") / f"{name}.c" for name in (
                     "gm_16F1", "gm_1736", "gm_1884", "gmscdata", "gmscene", "gm_1A36", "gmvsmelee", "gm_1ADD",
                     "gmscmemcard", "gmclassic", "gmadventure", "gmallstar", "gmcameramode",

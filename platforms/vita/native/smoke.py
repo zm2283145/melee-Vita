@@ -710,6 +710,20 @@ def launch(args, root, data, command, env, mode, route):
                             reason = "card route or file outcome"
                             break
                         if not image_id:
+                            if route == "menu-css":
+                                live = [dict(re.findall(r"(\w+)=(\w+)", row))
+                                        for row in lines if row.startswith("CSS LIVE ")]
+                                entries = [r for r in live if "entry_us" in r]
+                                returns = [r for r in live if "return_us" in r]
+                                samples = [r for r in live if r.get("scene") == "css"]
+                                if (len(entries) != 1 or len(returns) != 1 or not samples
+                                        or entries[0]["mode"] != returns[0]["mode"]
+                                        or not int(entries[0]["entry_us"]) or not int(returns[0]["return_us"])
+                                        or int(returns[0]["back_ticks"]) <= 30
+                                        or any(int(r["us"]) < 1000000 or not int(r["intervals"])
+                                               or int(r["fps_x100"]) != int(r["intervals"]) * 100000000 // int(r["us"])
+                                               for r in samples)):
+                                    raise ValueError("invalid CSS live timing")
                             if route == "menu-css" and args.css_watch:
                                 for phase in ("empty", "enter", "hover", "selected", "leave", "cleared"):
                                     sample = re.search(rf"^CSS {phase} intervals=(\d+) us=(\d+) worst_us=(\d+) "
@@ -881,7 +895,9 @@ CARD_ROUTES = ("capture", "yes", "no", "live", "error", "seed", "load", "corrupt
 MENU_IMAGES = ("main", "selected", "vs", "special-preview", "special", "single-button", "lightning", "slomo",
                "main-80", "main-100", "main-120")
 CSS_MODES = ("vs", "stamina", "sudden-death", "giant", "tiny", "invisible", "fixed-camera",
-             "single-button", "lightning", "slomo", "training", "target-test", "home-run")
+             "single-button", "lightning", "slomo", "training", "target-test", "home-run",
+             "10-man", "100-man", "3-minute", "15-minute", "endless", "cruel",
+             "classic", "adventure", "all-star")
 MOVIE_IMAGES = ("video", "mark", "model", "slide", "title")
 
 if __name__ == "__main__":

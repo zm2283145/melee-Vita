@@ -147,6 +147,14 @@ P1 cursor right, holds B through the original exit timer and checks the
 return menu and row. `--css-image` captures the screen after movement
 instead of measuring its 90 presentation intervals.
 
+For VS Melee, `--css-image portraits` captures the initial closed slots,
+P1 hovering, P1 selected and P1 cleared. The closed N/A shutters should
+cover the name tray. Without a tag, the active slot shows the fighter's
+name only while a fighter is previewed or selected. Use `--css-watch`
+instead for a 30-second visible run with separate timing for empty slots,
+entry, hover, selection, exit and the cleared slot. It does not read back
+the framebuffer. Never use capture runs to measure frame rate.
+
 The renderer reads the background, panel, controls and cursor trees from
 `MnMaAll.usd`. It blends envelope matrices, applies animated image and
 color keys to the label textures and renders descriptions through SIS.

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -406,6 +407,18 @@ def direct_notice(root, main):
         ("    HSD_FogSet(gobj->hsd_obj);", "    notice_fog(HSD_CObjGetCurrent(), gobj->hsd_obj);"),
         ("        HSD_SetEraseColor(fog->color.r,", "        HSD_GObj_80390ED0(gobj, 7);",
          "        notice_clear(fog->color);\n")])
+    # The SIS encoder consumes Shift-JIS pairs, not UTF-8 source bytes.
+    names = gm / "gm_1601.c"
+    subprocess.run([sys.executable, Path(__file__).resolve().parents[1] / "sjis_literals.py",
+                    names, names], check=True)
+    sis = base / "hsd_3A64.c"
+    source = sis.read_text(encoding="utf-8")
+    formatter = "vsnprintf((char*) buffer, -1, fmt, args);"
+    if source.count(formatter) != 2:
+        raise ValueError("unexpected SIS formatters")
+    sis.write_text(source.replace(formatter, """int length = vsnprintf((char*) buffer, sizeof(buffer), fmt, args);
+        if (length < 0 || length >= (int) sizeof(buffer))
+            OSPanic(__FILE__, __LINE__, "SIS text format");"""), encoding="utf-8")
     adapt(root / "src/melee/mn/mncharsel.c", [
         ("            if (new_timer > 0x1E) {", """            if (new_timer > 0x1E) {
                 extern unsigned test_css_back_ticks;
@@ -414,6 +427,21 @@ def direct_notice(root, main):
 {
     if (!mnCharSel_804A0BC0[0]) OSPanic(__FILE__, __LINE__, "missing player one cursor");
     return mnCharSel_804A0BC0[0]->xC;
+}
+
+float test_css_cursor_y(void) { return mnCharSel_804A0BC0[0]->x10; }
+
+void test_css_slot(int port, unsigned* kind, unsigned* icon, unsigned* held,
+                   unsigned* hidden)
+{
+    CSSDoor* door = &mnCharSel_803F0DFC.doors[port];
+    HSD_JObj *portrait, *emblem;
+    lb_80011E24(mnCharSel_804D6CC0, &portrait, door->costume_joint, -1);
+    lb_80011E24(mnCharSel_804D6CC0, &emblem, door->emblem_joint, -1);
+    *kind = door->p_kind;
+    *icon = door->sel_icon;
+    *held = mnCharSel_804A0BD0[port]->x5;
+    *hidden = !!(portrait->flags & JOBJ_HIDDEN) | (!!(emblem->flags & JOBJ_HIDDEN) << 1);
 }
 
 void mnCharSel_Scene_OnFrame(void)

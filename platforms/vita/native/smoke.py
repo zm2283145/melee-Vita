@@ -373,6 +373,26 @@ def check_menu_frame(frame, state):
     return None
 
 
+def check_css_frame(frame, phase):
+    def red(x, y):
+        return frame[4 * (960 * y + x)]
+
+    # A closed shutter covers the name tray and has dark dots along its foot.
+    for port in range(4):
+        dx = 159 * port
+        if port == 0 and phase != "closed":
+            if red(195, 375) < 70 and phase == "cleared":
+                return "missing empty human slot"
+            continue
+        if red(236 + dx, 459) < 70 or red(228 + dx, 497) - red(241 + dx, 497) < 6:
+            return f"exposed player tray under P{port + 1} N/A shutter"
+    ink = sum(min(frame[i], frame[i + 1]) > 160 for y in range(449, 465)
+              for i in range(4 * (960 * y + 191), 4 * (960 * y + 292), 4))
+    if (ink > 60) != (phase in ("hover", "selected")):
+        return f"unexpected fighter label in {phase} slot"
+    return None
+
+
 def save_scanout(path, frame):
     # Display alpha is unused. Encode RGB so the pillarboxes remain opaque.
     def chunk(tag, data):
@@ -541,10 +561,10 @@ def launch(args, root, data, command, env, mode, route):
         if args.menu_image and route == "menu":
             image_id = 25 + MENU_IMAGES.index(args.menu_image)
         if route == "menu-css" and args.css_image:
-            image_id = 36
+            image_id = 37 if args.css_image == "portraits" else 36
         request = bytes([CARD_ROUTES.index(route), image_id, args.cpu3])
         if route == "menu-css":
-            request += bytes([CSS_MODES.index(args.css_mode)])
+            request += bytes([CSS_MODES.index(args.css_mode), args.css_watch])
         (data / "MLNAT0001.route").write_bytes(request)
     target = ("Battlefield" if args.iso else "pixels", "textured", "reflections",
               "background", "animated", "giga-bowser", "giga-idle", "giga-walk", "match")[mode]
@@ -586,6 +606,18 @@ def launch(args, root, data, command, env, mode, route):
                             reason = "card route or file outcome"
                             break
                         if not image_id:
+                            if route == "menu-css" and args.css_watch:
+                                for phase in ("empty", "enter", "hover", "selected", "leave", "cleared"):
+                                    sample = re.search(rf"^CSS {phase} intervals=(\d+) us=(\d+) worst_us=(\d+) "
+                                                       r".* icon=(\d+) held=(\d+) hidden=(\d+)$", "\n".join(lines), re.M)
+                                    if not sample or not all(map(int, sample.groups()[:3])):
+                                        raise ValueError(f"missing CSS {phase} timing")
+                                    preview = phase in ("enter", "hover", "selected")
+                                    if ((int(sample[4]) < 25) != preview or int(sample[6]) != (0 if preview else 3)
+                                            or int(sample[5]) != int(phase in ("enter", "hover"))):
+                                        raise ValueError(f"unexpected CSS {phase} portrait state")
+                                    print(f"{phase}: {1_000_000 * int(sample[1]) / int(sample[2]):.2f} FPS, "
+                                          f"worst {int(sample[3])/1000:.2f} ms")
                             if route == "menu":
                                 for phase, count in (("warmup", 59), ("idle", 240), ("navigation", 1260), ("transition", 1080)):
                                     sample = re.search(rf"^MENU {phase} intervals={count} us=(\d+) worst_us=(\d+) over20=(\d+) "
@@ -623,7 +655,20 @@ def launch(args, root, data, command, env, mode, route):
                                    for i in range((y*960+365)*4, (y*960+595)*4, 4)) < 2000:
                                 reason = "dim title wordmark"
                                 break
-                        if args.css_image:
+                        if args.css_image == "portraits":
+                            for i, phase in enumerate(("closed", "hover", "selected", "cleared"), 37):
+                                image = data / f"card-{i}-0.rgba"
+                                reason = check_overlay(image)
+                                if reason:
+                                    break
+                                pixels = image.read_bytes()
+                                save_scanout(args.vpk.with_name(f"vs-css-{phase}.png"), pixels)
+                                reason = check_css_frame(pixels, phase)
+                                if reason:
+                                    break
+                            if reason:
+                                break
+                        elif args.css_image:
                             save_scanout(args.vpk.with_name(f"{args.css_mode}-css.png"), image.read_bytes())
                         elif args.menu_image:
                             pixels = image.read_bytes()
@@ -764,8 +809,10 @@ if __name__ == "__main__":
     parser.add_argument("--card-images", action="store_true", help="separate untimed Yes/No/error capture run")
     parser.add_argument("--movie-image", choices=MOVIE_IMAGES, help="untimed opening capture")
     parser.add_argument("--menu-image", choices=MENU_IMAGES, help="untimed menu capture")
-    parser.add_argument("--css-image", action="store_true", help="capture VS character select after cursor movement")
+    parser.add_argument("--css-image", nargs="?", const="cursor", choices=("cursor", "portraits"),
+                        help="capture cursor movement or the VS portrait sequence")
     parser.add_argument("--css-mode", choices=CSS_MODES, default="vs")
+    parser.add_argument("--css-watch", action="store_true", help="time 30 seconds of VS portrait changes")
     parser.add_argument("--cpu3", action="store_true", help="request CPU3 for the native PCM worker if available")
     args = parser.parse_args()
     args.boot_dependencies |= args.boot_dispatch
@@ -777,6 +824,10 @@ if __name__ == "__main__":
         parser.error("--menu-image requires --card-route menu")
     if (args.css_image or args.css_mode != "vs") and args.card_route != "menu-css":
         parser.error("CSS options require --card-route menu-css")
+    if args.css_image == "portraits" and args.css_mode != "vs":
+        parser.error("portrait captures require VS Melee")
+    if args.css_watch and (args.card_route != "menu-css" or args.css_mode != "vs" or args.css_image):
+        parser.error("--css-watch requires capture-free VS character select")
     if args.cpu3 and (args.card_route == "capture" or args.card_images or args.movie_image or args.menu_image or args.css_image):
         parser.error("--cpu3 requires a live or timed card route")
     if args.card_images and args.card_route not in ("yes", "no", "error"):

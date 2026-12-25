@@ -164,7 +164,8 @@ void title_release(void)
     memset(models, 0, sizeof(models));
 }
 
-enum { Raw, Opaque, WhiteMask, SkyMask, SkyBlue, SkyRed, Inverse, InverseOpaque, Squared, InverseAlpha };
+enum { Raw, Opaque, WhiteMask, SkyMask, SkyBlue, SkyRed, Inverse, InverseOpaque, Squared, InverseAlpha,
+       DoubleAlpha, DoubleInverseAlpha };
 
 // Draw descriptor order in the pinned Rev 2 TtlMoji and TtlBg trees.
 enum {
@@ -220,6 +221,11 @@ static void load_texture(HSD_ImageDesc* im, HSD_TObjDesc* tex, unsigned palette)
         if (palette == Opaque || palette == InverseOpaque) pixels[i] |= 0xff000000u;
         if (palette == WhiteMask) pixels[i] |= 0xffffff;
         if (palette == InverseAlpha) pixels[i] ^= 0xff000000u;
+        if (palette == DoubleAlpha || palette == DoubleInverseAlpha) {
+            unsigned a = pixels[i] >> 24;
+            if (palette == DoubleInverseAlpha) a = 255 - a;
+            pixels[i] = (pixels[i] & 0xffffffu) | ((a > 127 ? 255u : 2 * a) << 24);
+        }
         if (palette == Inverse || palette == InverseOpaque) pixels[i] ^= 0xffffff;
         if (palette == Squared) {
             unsigned y = (x*x + 127)/255;
@@ -522,6 +528,19 @@ void menu_draw_object(HSD_DObj* object, Mtx view, Mtx model, float sx, float sy,
                            t->tev->tev0.b != t->tev->konst.b);
                 if (mix) palette = Raw;
                 if (tobj_alphamap(t) == TEX_ALPHAMAP_NONE && !lut) palette = Opaque;
+                // Both CSS shutters share one IA8 image. Each half doubles
+                // and clamps its own coverage, with opposite endpoints.
+                int shutter = menu_active == CharacterSelect && (active & TOBJ_TEVREG_ACTIVE_ALPHA_TEV) &&
+                              t->tev->alpha_scale == GX_CS_SCALE_2;
+                if (shutter) {
+                    CHECK(t->imagedesc->format == GX_TF_IA8 && t->tev->alpha_op == GX_TEV_ADD &&
+                          t->tev->alpha_bias == GX_TB_ZERO && t->tev->alpha_clamp &&
+                          t->tev->alpha_a == TOBJ_TEV_CA_TEX0_A && t->tev->alpha_b == TOBJ_TEV_CA_KONST_A &&
+                          t->tev->alpha_c == GX_CA_TEXA && t->tev->alpha_d == GX_CA_ZERO &&
+                          (t->tev->konst.a == 0 || t->tev->konst.a == 255) &&
+                          t->tev->tev0.a == 255 - t->tev->konst.a);
+                    palette = t->tev->konst.a ? DoubleAlpha : DoubleInverseAlpha;
+                }
                 vita2d_texture* image = menu_texture(t, palette);
                 GXColor ink = base;
                 if (active & TOBJ_TEVREG_ACTIVE_COLOR_TEV) {
@@ -529,7 +548,7 @@ void menu_draw_object(HSD_DObj* object, Mtx view, Mtx model, float sx, float sy,
                     ink.g = base.g * t->tev->konst.g / 255;
                     ink.b = base.b * t->tev->konst.b / 255;
                 }
-                if ((active & TOBJ_TEVREG_ACTIVE_ALPHA_TEV) && t->tev->alpha_c == 4)
+                if (!shutter && (active & TOBJ_TEVREG_ACTIVE_ALPHA_TEV) && t->tev->alpha_c == GX_CA_TEXA)
                     ink.a = color.a * t->tev->konst.a / 255;
                 if (t->next) {
                     first_uv = v;

@@ -1319,6 +1319,7 @@ static void css_live_sample(uint64_t now)
     static uint64_t previous, start, peak_end;
     static unsigned scene, frames, peak, slow, mode, state, pipelined, wait, draw;
     static unsigned last_state, last_dvd, last_card, last_upload;
+    static unsigned follow, last_reads, last_worker, last_relay;
     unsigned current = menu_active == CharacterSelect ? css_preview_state() : 0;
     char line[160];
     unsigned audio = costs.audio - last_menu_audio, output = costs.output - last_menu_output;
@@ -1330,33 +1331,43 @@ static void css_live_sample(uint64_t now)
     last_card = transfer_us;
     last_upload = menu_upload_us;
     if (!menu_active || scene != menu_active) {
-        if (scene && live_css && deferred.used) {
-            submit_deferred();
-            css_windows = 0;
-        }
+        follow = 0;
         if (menu_active) {
             struct MenuAudio discarded;
             vita_menu_audio_sample(&discarded);
         }
         if (menu_active == CharacterSelect) {
             css_reads = css_read_us = css_read_bytes = css_drain_us = 0;
+            css_relay_reads = css_relay_bytes = css_menu_hits = 0;
+            last_reads = last_worker = last_relay = 0;
             mode = gm_GetCurrentGameMode();
             snprintf(line, sizeof(line), "CSS LIVE mode=%u entry_us=%u", mode, (unsigned)(now - previous));
-            report(line);
+            if (live_css) css_report(line, "", now, now - previous, false);
+            else report(line);
         } else if (scene == CharacterSelect) {
             snprintf(line, sizeof(line), "CSS LIVE mode=%u return_us=%u back_ticks=%u",
                      mode, (unsigned)(now - previous), test_css_back_ticks);
-            report(line);
             if (live_css) {
-                snprintf(line, sizeof(line), "CSS RETURN drain_us=%u archive_us=%u reads=%u bytes=%u worker_us=%u",
-                         css_drain_us, menu_archive_us, css_reads, css_read_bytes, css_read_us);
-                report(line);
-            }
+                char detail[320];
+                snprintf(detail, sizeof(detail),
+                         "CSS RETURN drain_us=%u archive_us=%u reads=%u bytes=%u worker_us=%u\n"
+                         "CSS IO relay_reads=%u relay_bytes=%u menu_cache_bytes=%u before_archive_us=%u",
+                         css_drain_us, menu_archive_us, css_reads, css_read_bytes, css_read_us,
+                         css_relay_reads, css_relay_bytes, css_menu_hits,
+                         menu_archive_start >= previous ? (unsigned)(menu_archive_start - previous) : 0);
+                css_report(line, detail, now, now - previous, false);
+                follow = 1;
+            } else report(line);
+        }
+        if (scene && live_css && deferred.used) {
+            submit_deferred();
+            css_windows = 0;
         }
         scene = menu_active;
     } else {
         unsigned delta = now - previous;
-        if (live_css && (current != last_state || delta > 40000)) {
+        if (current == 2 && last_state != 2) follow = 6;
+        if (live_css && (follow || current != last_state || delta > 40000)) {
             struct OpeningTimes* p = &opening_times;
             snprintf(line, sizeof(line), "CSS FRAME frame=%u from=%s to=%s us=%u ticks=%u",
                      presents, scene == CharacterSelect ? states[last_state] : "menu",
@@ -1364,12 +1375,18 @@ static void css_live_sample(uint64_t now)
             char split[384];
             int n = snprintf(split, sizeof(split),
                 "CSS SPLIT before=%u update=%u draw=%u finish=%u swap=%u "
-                "audio=%u output=%u sound=%u preload=%u dvd=%u card=%u upload=%u",
+                "audio=%u output=%u sound=%u preload=%u dvd=%u card=%u upload=%u "
+                "reads=%u relay=%u worker_us=%u",
                 (unsigned)(p->tick_start - previous), (unsigned)(p->begin - p->tick_start),
-                p->draw, p->finish, p->submit, audio, output, p->css_sound, p->css_preload, dvd, card, upload);
+                p->draw, p->finish, p->submit, audio, output, p->css_sound, p->css_preload, dvd, card, upload,
+                css_reads - last_reads, css_relay_reads - last_relay, css_read_us - last_worker);
             if (n < 0 || (size_t)n >= sizeof(split)) fail("CSS split log");
             css_report(line, split, now, delta, false);
+            if (follow) --follow;
         }
+        last_reads = css_reads;
+        last_relay = css_relay_reads;
+        last_worker = css_read_us;
         last_state = current;
         if (current != state) state = 3;
         pipelined += opening_times.pipelined;

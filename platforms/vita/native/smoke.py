@@ -766,6 +766,12 @@ def launch(args, root, data, command, env, mode, route):
                                           if row.startswith("CSS RETURN ")]
                                 if len(worker) != 1 or not all(int(worker[0][k]) for k in ("reads", "bytes", "worker_us")):
                                     raise ValueError("missing CSS background reads")
+                                io = [dict(re.findall(r"(\w+)=(\d+)", row)) for row in lines
+                                      if row.startswith("CSS IO ")]
+                                if (len(io) != 1 or int(io[0]["menu_cache_bytes"]) != 2155328
+                                        or not 0 < int(io[0]["relay_reads"]) < int(worker[0]["reads"])
+                                        or not 0 < int(io[0]["relay_bytes"]) < int(worker[0]["bytes"])):
+                                    raise ValueError("missing CSS relay or menu cache reads")
                                 phases = ("empty", "enter", "hover", "selected", "leave", "cleared")
                                 if args.css_stress:
                                     changes = [f["to"] for f in frames if f["from"] != f["to"]]

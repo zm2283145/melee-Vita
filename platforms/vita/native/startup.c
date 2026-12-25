@@ -186,10 +186,15 @@ static struct {
     BOOL active;
     void* dst;
     SceOff offset;
-    s32 length, result;
+    s32 length, result, relay_length;
     unsigned us;
 } preload;
 unsigned css_reads, css_read_us, css_read_bytes;
+unsigned css_relay_reads, css_relay_bytes, css_menu_hits;
+// Coalesce consecutive ISO reads without changing DevCom's 16 KiB ARQ transfers.
+static _Alignas(32) u8 relay_bytes[128 * 1024];
+static SceOff relay_next;
+static unsigned relay_pos, relay_end;
 
 static int preload_worker(SceSize size, void* args)
 {
@@ -198,9 +203,12 @@ static int preload_worker(SceSize size, void* args)
         if (sceKernelWaitSema(preload.start, 1, NULL) < 0)
             OSPanic(__FILE__, __LINE__, "preload wait");
         uint64_t before = sceKernelGetProcessTimeWide();
-        if (first && css_stress) sceKernelDelayThread(4000000);
-        first = FALSE;
-        preload.result = sceIoPread(disc, preload.dst, preload.length, preload.offset);
+        if (first && css_stress && preload.relay_length) {
+            sceKernelDelayThread(4000000);
+            first = FALSE;
+        }
+        preload.result = sceIoPread(disc, preload.relay_length ? relay_bytes : preload.dst,
+                                    preload.length, preload.offset);
         preload.us = sceKernelGetProcessTimeWide() - before;
         if (sceKernelSignalSema(preload.done, 1) < 0)
             OSPanic(__FILE__, __LINE__, "preload completion");
@@ -219,6 +227,15 @@ static BOOL read_ready(DVDFileInfo* file)
     ++css_reads;
     css_read_us += preload.us;
     css_read_bytes += preload.length;
+    if (preload.relay_length) {
+        ++css_relay_reads;
+        css_relay_bytes += preload.length;
+        relay_pos = preload.relay_length;
+        relay_end = preload.length;
+        relay_next = preload.offset + relay_pos;
+        memcpy(preload.dst, relay_bytes, relay_pos);
+        preload.result = preload.relay_length;
+    }
     file->cb.transferredSize = read_result = preload.result;
     return TRUE;
 }
@@ -323,6 +340,8 @@ unsigned menu_dvd_us;
 static u32 title_address;
 static u8 title_bytes[OSRoundUp32B(276257)];
 static bool title_cached;
+static u32 menu_address, menu_filled;
+static u8 menu_bytes[OSRoundUp32B(2155311)];
 #endif
 
 void DVDInit(void)
@@ -363,6 +382,8 @@ void DVDInit(void)
 #ifdef DIRECT_NOTICE
         } else if (entry[2] == 276257 && !strcmp((char*)table + name, "GmTtAll.usd")) {
             title_address = entry[1];
+        } else if (entry[2] == 2155311 && !strcmp((char*)table + name, "MnMaAll.usd")) {
+            menu_address = entry[1];
 #endif
         }
     }
@@ -392,7 +413,12 @@ long DVDReadPrio(DVDFileInfo* file, void* dst, long length, long offset, long pr
     bool title = card_route == 3 && title_address && file->startAddr == title_address &&
                  !offset && length == sizeof(title_bytes);
     bool cached = title && title_cached;
-    if (cached) {
+    bool menu = live_css && menu_address && file->startAddr == menu_address &&
+                (u32)offset + length <= sizeof(menu_bytes);
+    if (menu && (u32)offset + length <= menu_filled) {
+        memcpy(dst, menu_bytes + offset, length);
+        css_menu_hits += length;
+    } else if (cached) {
         memcpy(dst, title_bytes, length);
     } else
 #endif
@@ -403,6 +429,10 @@ long DVDReadPrio(DVDFileInfo* file, void* dst, long length, long offset, long pr
         if (title) {
             memcpy(title_bytes, dst, length);
             title_cached = true;
+        }
+        if (menu && (u32)offset == menu_filled) {
+            memcpy(menu_bytes + offset, dst, length);
+            menu_filled += length;
         }
 #endif
     }
@@ -447,12 +477,12 @@ BOOL DVDReadAsyncPrio(DVDFileInfo* file, void* dst, s32 length, s32 offset,
 }
 
 #ifdef DIRECT_NOTICE
-void vita_read_memory(BOOL cache, DVDFileInfo* file, void* dst, s32 length, s32 offset,
+void vita_read_devcom(BOOL cache, size_t remaining, DVDFileInfo* file, void* dst, s32 length, s32 offset,
                       DVDCallback callback, s32 priority)
 {
     if (!cache || !live_css || menu_active != CharacterSelect) {
         if (!DVDReadAsyncPrio(file, dst, length, offset, callback, priority))
-            OSPanic(__FILE__, __LINE__, "DevCom memory read");
+            OSPanic(__FILE__, __LINE__, "DevCom read");
         return;
     }
     if (pending_read || !callback || !valid_read(file, dst, length, offset))
@@ -466,21 +496,32 @@ void vita_read_memory(BOOL cache, DVDFileInfo* file, void* dst, s32 length, s32 
             sceKernelStartThread(thread, 0, NULL) < 0)
             OSPanic(__FILE__, __LINE__, "preload worker");
     }
-    preload.dst = dst;
-    preload.length = length;
-    preload.offset = (SceOff)file->startAddr + offset;
-    preload.active = TRUE;
     file->cb.transferredSize = 0;
     file->callback = callback;
     pending_read = file;
+    SceOff address = (SceOff)file->startAddr + offset;
+    if (remaining && address == relay_next && (u32)length <= relay_end - relay_pos) {
+        memcpy(dst, relay_bytes + relay_pos, length);
+        relay_pos += length;
+        relay_next += length;
+        file->cb.transferredSize = read_result = length;
+        return;
+    }
+    preload.dst = dst;
+    preload.relay_length = remaining ? length : 0;
+    preload.length = remaining ? (remaining < sizeof(relay_bytes) ? remaining : sizeof(relay_bytes)) : (u32)length;
+    if (preload.length < length || !valid_read(file, dst, preload.length, offset))
+        OSPanic(__FILE__, __LINE__, "invalid preload span");
+    preload.offset = address;
+    preload.active = TRUE;
     if (sceKernelSignalSema(preload.start, 1) < 0)
         OSPanic(__FILE__, __LINE__, "preload submission");
 }
 
 void css_drain_reads(void)
 {
-    if (css_stress && (!preload.active || css_reads))
-        OSPanic(__FILE__, __LINE__, "expected pending first CSS read at exit");
+    if (css_stress && (!preload.active || !preload.relay_length || css_relay_reads))
+        OSPanic(__FILE__, __LINE__, "expected pending first CSS relay at exit");
     while (preload.active) {
         if (!enabled) OSPanic(__FILE__, __LINE__, "preload drain with interrupts disabled");
         OSRestoreInterrupts(TRUE);

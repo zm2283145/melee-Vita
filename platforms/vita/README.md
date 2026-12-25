@@ -249,15 +249,23 @@ completion. `CSS SPLIT dvd` counts only synchronous reads. `CSS RETURN`
 reports background reads, bytes and worker time across the visit, plus the
 time spent draining outstanding reads before teardown and converting the
 menu archive. Worker time overlaps play; do not add it to `return_us`.
+The worker reads up to 128 KiB of contiguous fighter animation data at once.
+DevCom still delivers it through the original 16 KiB ARAM relay buffers.
+`CSS IO` counts those worker reads and bytes, bytes restored from the
+unmodified `MnMaAll.usd` cache, and time from the last CSS presentation
+to menu archive conversion. Transition rows share the buffered log write.
 
 For a pending-read test, use `--card-route menu-css --css-stress` instead of
-`--css-watch`. It delays the first preload by four seconds, selects, clears,
+`--css-watch`. It delays the first ARAM preload read by four seconds, selects, clears,
 moves, selects again and holds Circle to exit. The probe fails if the first
-read is not still pending at teardown. The deliberate exit wait is not a
+relay read is not still pending at teardown. The deliberate exit wait is not a
 normal return benchmark. The interactive route never injects this delay.
 
-`CSS FRAME` records each P1 state change and intervals over 40 ms. Its
+`CSS FRAME` records each P1 state change, the five frames after selection,
+the first interval after return and intervals over 40 ms. Its
 `CSS SPLIT` times before-update, update, draw, finish and swap in microseconds.
+`reads`, `relay` and `worker_us` count completions, the relay subset and
+worker time charged at completion, not time blocked on the game thread.
 Sound requests, preload processing, DVD reads, card transfers, texture uploads
 and audio polling can overlap those phases; `output` is part of `audio`.
 `CSS PCM frame` ends the one-second window containing earlier frame numbers.

@@ -47,6 +47,7 @@ extern int menu_active;
 enum { SharedMenu = 1, CharacterSelect = 2 };
 void css_drain_reads(void);
 extern unsigned css_reads, css_read_us, css_read_bytes, css_drain_us;
+extern unsigned css_relay_reads, css_relay_bytes, css_menu_hits;
 extern unsigned menu_draws;
 extern unsigned menu_archive_us, menu_upload_us;
 extern uint64_t menu_archive_start, menu_first_draw, menu_title_end;

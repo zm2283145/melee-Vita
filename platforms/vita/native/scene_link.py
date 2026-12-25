@@ -957,13 +957,14 @@ static inline long DVDGetDriveStatus(void) { return vita_dvd_pending() ? 1 : 0; 
         devcom = root / "src/sysdolphin/baselib/devcom.c"
         text = devcom.read_text(encoding="utf-8")
         if direct:
-            call = "DVDReadAsyncPrio(&fileinfo, (void*) dvdDC->dest,"
-            if text.count(call) != 1:
-                raise ValueError("unexpected DevCom memory read")
-            text = '#include <melee/lb/lbdvd.h>\n' + text.replace(call, """vita_read_memory(
-                    dvdDC->callback == lbDvd_80017E64, &fileinfo, (void*) dvdDC->dest,""")
+            call = "DVDReadAsyncPrio(&fileinfo,"
+            if text.count(call) != 2:
+                raise ValueError("unexpected DevCom memory or relay read")
+            text = '#include <melee/lb/lbdvd.h>\n' + text.replace(call, """vita_read_devcom(
+                    dvdDC->callback == lbDvd_80017E64, dvdDC->type == 0x23 ? dvdDC->size : 0,
+                    &fileinfo,""")
             text = text.replace("#include <dolphin/dvd.h>", """#include <dolphin/dvd.h>
-void vita_read_memory(BOOL, DVDFileInfo*, void*, s32, s32, DVDCallback, s32);""")
+void vita_read_devcom(BOOL, size_t, DVDFileInfo*, void*, s32, s32, DVDCallback, s32);""")
         devcom.write_text(text.replace("static int HSD_DevCom_804C6330_bufs[",
                                        "static _Alignas(32) int HSD_DevCom_804C6330_bufs["),
                           encoding="utf-8")

@@ -362,7 +362,7 @@ void notice_begin(void)
     world_lights = NULL;
     started = sceKernelGetProcessTimeWide();
     objects = glyphs = 0;
-    vita2d_start_drawing();
+    title_begin();
     vita2d_clear_screen();
 }
 
@@ -626,11 +626,7 @@ void notice_movie_close(void)
 void notice_movie(HSD_SObj* s)
 {
     CHECK(s && !s->next && (s->x40 & 0x10));
-    if (s->x40 & 1) {
-        if (front_packet != displayed_packet) ++opening_times.hidden;
-        displayed_packet = front_packet;
-        return;
-    }
+    if (s->x40 & 1) return;
     CHECK(movie_frame && s->x40 == 0x10 && !s->x18);
     // Only the dim backdrop crops active pixels.
     sceGxmSetFrontDepthFunc(vita2d_get_context(), SCE_GXM_DEPTH_FUNC_ALWAYS);
@@ -656,6 +652,7 @@ void notice_movie(HSD_SObj* s)
 void notice_black(void)
 {
     notice_begin();
+    title_resolve();
     vita2d_end_drawing();
     vita2d_wait_rendering_done();
     vita2d_swap_buffers();
@@ -665,6 +662,12 @@ void notice_black(void)
 void notice_present(void)
 {
     CHECK(!used);
+    title_resolve();
+    // HSD stops calling the sprite callback altogether when the movie hides.
+    if (front_packet != displayed_packet) {
+        ++opening_times.hidden;
+        displayed_packet = front_packet;
+    }
     if (movie_frame) {
         CHECK(world_camera && world_fog);
         CHECK(world_lights);
@@ -705,8 +708,8 @@ void notice_present(void)
     if (card_route || frames <= 272) {
         uint64_t now = sceKernelGetProcessTimeWide();
         opening_times.begin = started;
-        opening_times.draw = end_draw - started;
-        opening_times.finish += end_finish - end_draw;
+        opening_times.draw = end_draw - started - opening_times.backdrop_wait;
+        opening_times.finish += end_finish - end_draw + opening_times.backdrop_wait;
         opening_times.submit = now - end_finish;
         test_presented(now);
         opening_times = (struct OpeningTimes){0};

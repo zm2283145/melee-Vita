@@ -109,7 +109,12 @@ On live runs, game updates overlap the previous render. The next scene
 waits for the queued display callback before Vita2D resets its vertex pool
 or the movie worker gets the old front texture back. `finish` includes
 that retirement wait and can include vblank; it is not a GPU timer.
-`probe_us` samples the remaining whole-scene GXM wait after submission
+Once the early sky appears, subsequent frames draw that sky and the rays
+into a 480x272 surface at the original animation rate. A bilinear opaque
+copy fills the 960x544 display before drawing the lettering, bands, late
+blue gradient and HUD at native resolution. `backdrop_wait_us` is the
+offscreen completion wait included in `finish`, not CPU submission time.
+`probe_us` samples the remaining final-scene GXM wait after submission
 every 180 frames with title geometry. `TITLE CPU` reports submission time
 in microseconds, not fragment time. GXM markers identify the background,
 bands, glow, lettering and HUD for a GPU profiler. Capture runs still
@@ -118,11 +123,13 @@ finish rendering and presentation before reading the framebuffer.
 For a separate diagnostic run, add `--title-probe` to `live-load` or `live`
 (optional fourth route byte: bit 0 probes, bit 1 scripts Start on a retained
 save; omitted means neither). After 60 held-title presentations the guest
-replays one frame's title geometry offscreen at 960x544 without the HUD.
+replays one frame's title geometry offscreen without the HUD, using the
+same split resolution as the display. `passes` counts source draws, not
+the extra upscale. `wait_us` includes both render waits where applicable.
 `TITLE PROBE` masks select foreground (1), sky and gradient (2), and rays
 (4). Compare clear-only (0), individual groups, background (6) and the full
 scene (7) before and after. `total_us` includes CPU submission and the
-remaining GXM wait, not display retirement. The replay stalls presentation;
+GXM waits, not display retirement. The replay stalls presentation;
 use a separate run without the probe for pacing.
 
 At tick 950 the guest checks the 31 joints and 29 draw descriptors created

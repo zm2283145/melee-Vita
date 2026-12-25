@@ -30,6 +30,8 @@ struct _HSD_TObjDesc;
 void model_texture(HSD_ImageDesc* image, struct _HSD_TObjDesc* texture, bool stage);
 bool stage_texture_ready(HSD_TObj* texture);
 void title_release(void);
+void title_begin(void);
+void title_resolve(void);
 extern bool title_probe;
 void title_measure(void);
 void title_draw_object(HSD_DObj* object, Mtx model, float sx, float sy);
@@ -47,7 +49,7 @@ struct OpeningTimes {
     unsigned read, prepare, decode, upload, wait, draw, finish, submit;
     unsigned ticks, packets, skipped, cpu;
     unsigned background, bands, glow, lettering, hud, passes, culled;
-    unsigned probe, layers;
+    unsigned probe, layers, backdrop_wait;
     unsigned unique, repeated, superseded, hidden;
 };
 void opening_codec(int stage, int code);

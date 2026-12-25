@@ -116,9 +116,14 @@ static struct {
     const void* lut;
 } images[96];
 static unsigned image_count;
+static vita2d_texture* backdrop;
+static bool drawing_backdrop;
 
 void title_release(void)
 {
+    CHECK(!drawing_backdrop);
+    if (backdrop) vita2d_free_texture(backdrop);
+    backdrop = NULL;
     while (image_count) vita2d_free_texture(images[--image_count].texture);
     model_count = part_count = point_count = 0;
     memset(models, 0, sizeof(models));
@@ -221,7 +226,7 @@ void model_texture(HSD_ImageDesc* im, HSD_TObjDesc* tex, bool stage)
 
 // Title letters and background layers have independent mask and color UVs.
 // Keep coverage in destination alpha between the two native GXM draws.
-enum { Mask, MultiplyMask, Masked, Translucent, Additive, MaskedAdditive, VertexColor, PassCount };
+enum { Mask, MultiplyMask, Masked, Translucent, Additive, MaskedAdditive, Resolve, VertexColor, PassCount };
 extern const SceGxmProgram texture_v_gxp_start, texture_tint_f_gxp_start;
 extern const SceGxmProgram color_v_gxp_start, color_f_gxp_start;
 static SceGxmVertexProgram* vertex[2];
@@ -264,7 +269,7 @@ static void programs(int color)
                         masked ? SCE_GXM_BLEND_FACTOR_ONE_MINUS_DST_ALPHA : SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
         };
         CHECK(!sceGxmShaderPatcherCreateFragmentProgram(patcher, fid, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
-              SCE_GXM_MULTISAMPLE_NONE, &blend, v, &fragment[i]));
+              SCE_GXM_MULTISAMPLE_NONE, i == Resolve ? NULL : &blend, v, &fragment[i]));
     }
 }
 
@@ -272,6 +277,7 @@ bool title_probe;
 enum { Foreground = 1, Sky = 2, Rays = 4 };
 static struct ProbeDraw {
     unsigned group, pass, part;
+    bool reduced;
     float projection[16];
     const void* data;
     vita2d_texture* image;
@@ -296,8 +302,61 @@ static void draw_pass(int pass, const float* projection, const void* data, unsig
         CHECK(!sceGxmSetUniformDataF(buffer, tint, 0, 4, rgba));
     }
     CHECK(!sceGxmSetVertexStream(ctx, 0, data));
-    CHECK(!sceGxmDraw(ctx, parts[part].type, SCE_GXM_INDEX_FORMAT_U16,
-                      vita2d_get_linear_indices(), parts[part].count));
+    CHECK(!sceGxmDraw(ctx, pass == Resolve ? SCE_GXM_PRIMITIVE_TRIANGLE_FAN : parts[part].type,
+                      SCE_GXM_INDEX_FORMAT_U16, vita2d_get_linear_indices(),
+                      pass == Resolve ? 4 : parts[part].count));
+}
+
+static void begin_target(vita2d_texture* target)
+{
+    vita2d_start_drawing_advanced(target, 0);
+    float x = target == backdrop && target ? 240 : 480;
+    float y = target == backdrop && target ? 136 : 272;
+    sceGxmSetViewport(vita2d_get_context(), x, x, y, -y, 0, 1);
+}
+
+void title_begin(void)
+{
+    drawing_backdrop = backdrop != NULL;
+    if (!drawing_backdrop) {
+        vita2d_start_drawing();
+        return;
+    }
+    vita2d_pool_reset();
+    begin_target(backdrop);
+}
+
+static unsigned resolve_to(vita2d_texture* target)
+{
+    vita2d_end_drawing();
+    // The offscreen surface has no display sync object. Finish before sampling
+    // it, and keep both scenes' vertices alive until display retirement.
+    uint64_t before = sceKernelGetProcessTimeWide();
+    vita2d_wait_rendering_done();
+    unsigned wait = sceKernelGetProcessTimeWide() - before;
+    begin_target(target);
+    SceGxmContext* ctx = vita2d_get_context();
+    sceGxmSetCullMode(ctx, SCE_GXM_CULL_NONE);
+    sceGxmSetFrontDepthFunc(ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetFrontDepthWriteEnable(ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
+    static const float identity[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    vita2d_texture_vertex* quad = vita2d_pool_memalign(4 * sizeof(*quad), 16);
+    CHECK(quad);
+    quad[0] = (vita2d_texture_vertex){-1,  1, 0, 0, 0};
+    quad[1] = (vita2d_texture_vertex){ 1,  1, 0, 1, 0};
+    quad[2] = (vita2d_texture_vertex){ 1, -1, 0, 1, 1};
+    quad[3] = (vita2d_texture_vertex){-1, -1, 0, 0, 1};
+    // Background alpha is mask scratch space, not composite opacity.
+    draw_pass(Resolve, identity, quad, 0, backdrop, (GXColor){255,255,255,255});
+    sceGxmSetFrontDepthWriteEnable(ctx, SCE_GXM_DEPTH_WRITE_ENABLED);
+    return wait;
+}
+
+void title_resolve(void)
+{
+    if (!drawing_backdrop) return;
+    opening_times.backdrop_wait = resolve_to(NULL);
+    drawing_backdrop = false;
 }
 
 static void submit(int pass, const float* projection, const void* data, unsigned part,
@@ -306,7 +365,7 @@ static void submit(int pass, const float* projection, const void* data, unsigned
     if (title_probe) {
         CHECK(probe_count < COUNT(probe_draws));
         struct ProbeDraw* d = &probe_draws[probe_count++];
-        *d = (struct ProbeDraw){probe_group, pass, part, {0}, data, image, c};
+        *d = (struct ProbeDraw){probe_group, pass, part, drawing_backdrop, {0}, data, image, c};
         memcpy(d->projection, projection, sizeof(d->projection));
     }
     ++opening_times.passes;
@@ -327,9 +386,10 @@ void title_measure(void)
     CHECK(log);
     const unsigned groups[] = {7, 0, Foreground, Sky, Rays, Sky | Rays, 7};
     for (unsigned k = 0; k < COUNT(groups); ++k) {
-        unsigned passes = 0;
+        unsigned passes = 0, wait = 0;
         uint64_t start = sceKernelGetProcessTimeWide();
-        vita2d_start_drawing_advanced(target, 0);
+        bool reduced = backdrop && (groups[k] & (Sky | Rays));
+        begin_target(reduced ? backdrop : target);
         vita2d_clear_screen();
         SceGxmContext* ctx = vita2d_get_context();
         sceGxmSetCullMode(ctx, SCE_GXM_CULL_CCW);
@@ -338,9 +398,16 @@ void title_measure(void)
         for (unsigned i = 0; i < probe_count; ++i) {
             struct ProbeDraw* d = &probe_draws[i];
             if (!(d->group & groups[k])) continue;
+            if (reduced && !d->reduced) {
+                wait = resolve_to(target);
+                reduced = false;
+                sceGxmSetCullMode(ctx, SCE_GXM_CULL_CCW);
+                sceGxmSetFrontDepthWriteEnable(ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
+            }
             draw_pass(d->pass, d->projection, d->data, d->part, d->image, d->tint);
             ++passes;
         }
+        if (reduced) wait = resolve_to(target);
         sceGxmSetCullMode(ctx, SCE_GXM_CULL_NONE);
         sceGxmSetFrontDepthWriteEnable(ctx, SCE_GXM_DEPTH_WRITE_ENABLED);
         vita2d_end_drawing();
@@ -348,7 +415,7 @@ void title_measure(void)
         vita2d_wait_rendering_done();
         uint64_t done = sceKernelGetProcessTimeWide();
         CHECK(fprintf(log, "TITLE PROBE groups=%u passes=%u submit_us=%u wait_us=%u total_us=%u\n",
-                      groups[k], passes, (unsigned)(sent-start), (unsigned)(done-sent), (unsigned)(done-start)) > 0);
+                      groups[k], passes, (unsigned)(sent-start)-wait, (unsigned)(done-sent)+wait, (unsigned)(done-start)) > 0);
     }
     CHECK(!fclose(log));
     vita2d_free_texture(target);
@@ -372,11 +439,18 @@ static bool outside(const Point* points, unsigned count, const float* m)
 
 void title_draw_object(HSD_DObj* object, Mtx m, float sx, float sy)
 {
-    uint64_t begin = card_route == 3 ? sceKernelGetProcessTimeWide() : 0;
     unsigned id = 0;
     while (id < model_count && models[id].key != object->pobj->display) ++id;
     CHECK(id < model_count);
     Model* model = &models[id];
+    // The blue gradient is drawn after the wordmark, not with the early sky.
+    if (!model->background || id == BlueSky) title_resolve();
+    if (id == RedSky && !backdrop) {
+        backdrop = vita2d_create_empty_texture_rendertarget(480, 272, SCE_GXM_TEXTURE_FORMAT_A8B8G8R8);
+        CHECK(backdrop);
+        vita2d_texture_set_filters(backdrop, SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
+    }
+    uint64_t begin = card_route == 3 ? sceKernelGetProcessTimeWide() : 0;
     if (title_probe) probe_group = !model->background ? Foreground : id >= FirstRay ? Rays : Sky;
     HSD_MObj* mat = object->mobj;
     HSD_TObj* tex = mat->tobj;

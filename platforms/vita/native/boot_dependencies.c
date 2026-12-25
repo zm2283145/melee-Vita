@@ -705,6 +705,7 @@ static void add_cost(struct OpeningTimes* t)
     t->wait += opening_times.wait;
     t->draw += opening_times.draw;
     t->finish += opening_times.finish;
+    t->backdrop_wait += opening_times.backdrop_wait;
     t->submit += opening_times.submit;
     t->ticks += opening_times.ticks;
     t->packets += opening_times.packets;
@@ -765,8 +766,8 @@ static void live_sample(uint64_t now, unsigned delta)
         report(line);
     }
     if (t.passes) {
-        snprintf(line, sizeof(line), "TITLE CPU us background=%u bands=%u glow=%u lettering=%u hud=%u passes=%u culled=%u",
-                 t.background, t.bands, t.glow, t.lettering, t.hud, t.passes, t.culled);
+        snprintf(line, sizeof(line), "TITLE CPU us background=%u bands=%u glow=%u lettering=%u hud=%u passes=%u culled=%u backdrop_wait_us=%u",
+                 t.background, t.bands, t.glow, t.lettering, t.hud, t.passes, t.culled, t.backdrop_wait);
         report(line);
     }
     previous = phase;

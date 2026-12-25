@@ -89,12 +89,18 @@ movie and audio milestones, and waits for the original exit at tick 6130.
 Neither route selects a stage, fighters or rules in the harness.
 
 Both routes run `gm_PreloadTitleDemo`, `onEnterVs` and the first part of
-`gm_Scene_Vs_OnEnter`. `NATIVE PASS demo setup` checks the completed file
-cache, sound queue, four level-9 CPU slots against the selected costumes
-and characters, and the common particle banks and player data. It stops
-before `Stage_802251E8`: the stage and fighter files are cached, not live
-models. Stage activation, match ticks, gameplay rendering and return to
-title are not covered. `DEMO title` measures title presentation intervals
+`gm_Scene_Vs_OnEnter`. `NATIVE PASS demo collision setup` checks the file
+cache, sound queue, four level-9 CPU slots, costumes, common player data,
+stage parameters, particle banks and item pools. The game loads its selected
+map through `Stage_802251E8` and builds live collision tables in `mpLibLoad`.
+The guest checks every scaled vertex, line and joint against that map.
+The test links the eight stage choices for the retained save; other picks
+stop with an error rather than substituting a different stage.
+
+The guest stops after `mpLib_80058820`, before fog, lights and stage object
+creation. The item task is guarded against running. Fighter spawning,
+match ticks, gameplay rendering and return to title are not covered.
+`DEMO title` measures title presentation intervals
 after the preload request; `slow30_us` is the longest 30-interval window.
 `to_setup_us` measures from the last title presentation to that VS boundary,
 not a gameplay frame. No gameplay FPS is reported.

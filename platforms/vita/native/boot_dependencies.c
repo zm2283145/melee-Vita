@@ -26,6 +26,16 @@
 #ifdef DIRECT_NOTICE
 #include "notice.h"
 #include <melee/gm/gmopening.h>
+#include <melee/gr/grdatfiles.h>
+#include <melee/gr/ground.h>
+#include <melee/gr/stage.h>
+#include <melee/gr/types.h>
+#include <melee/it/it_3F14.h>
+#include <melee/it/item.h>
+#include <melee/mp/types.h>
+#include <melee/mp/mplib.h>
+#include <sysdolphin/baselib/archive.h>
+#include <sysdolphin/baselib/mobj.h>
 #include <melee/lb/lbdvd.h>
 #include <melee/lb/types.h>
 #include <melee/pl/player.h>
@@ -506,6 +516,56 @@ __attribute__((noreturn)) void test_demo_entry(StartMeleeData* md)
         !ptclref_804D0E5C[0][591] || !ptclref_804D0E5C[31][31004])
         fail("demo particle banks");
     char line[160];
+    UnkArchiveStruct* slot = grDatFiles_GetArchive();
+    UnkStageDat* map = slot->unk4;
+    MapCollData* coll = stage_info.coll_data;
+    GroundParam* param = stage_info.param;
+    if (!slot->unk0 || !map || !coll || !param ||
+        stage_info.grkind != Stage_8022519C(md->rules.stkind) ||
+        !stage_info.on_touch_line || !stage_info.on_check_shadow_render ||
+        map->count <= 0 || map->unkC <= 0 || coll->vert_count <= 0 ||
+        coll->line_count <= 0 || coll->joint_count <= 0 ||
+        !stage_info.map_ptcl || !stage_info.map_texg || psNumCmdList[64] <= 30000 ||
+        !ptclref_804D0E5C[64][30000] || !psFormGroupArray[64])
+        fail("demo stage activation");
+    for (int i = 0; i < map->unk2C; ++i)
+        if (map->unk28[i] && !(map->unk28[i]->rendermode & RENDER_SHADOW))
+            fail("demo shadow material");
+    int row = 0;
+    while (row < param->stage_param_count && param->stage_params[row].stkind != md->rules.stkind)
+        ++row;
+    if (row == param->stage_param_count) fail("demo stage parameters");
+    for (unsigned i = 0; i < ARRAY_SIZE(stage_info.item_weights); ++i)
+        if (stage_info.item_weights[i] != param->x6A[i] * param->stage_params[row].x1A[i])
+            fail("demo stage item weights");
+    if (!it_804D6D28 || !it_804D6D24 || !it_804D6D38 || !it_804D6D30 ||
+        it_804D6D28->x0 != 40 || Item_804A0C64.x4 != it_804D6D28->x0 ||
+        it_804D6D28->x148 != 12 || Item_804A0C64.x64 != it_804D6D28->x148)
+        fail("demo item allocation");
+    if (stage_info.itemdata) {
+        for (int i = 0; stage_info.itemdata[i]; ++i) {
+            struct GroundItemData* item = stage_info.itemdata[i];
+            if (it_804A0F60[item->gr_itkind - It_Kind_Section_Stage_Extended_Start] != item->article_data)
+                fail("demo stage item registration");
+        }
+    }
+    if (mpLib_8004D164() != coll || !mpGetGroundCollVtx() || !mpGetGroundCollLine() ||
+        !mpGetGroundCollJoint() || !(param->y > 0) || Stage_GetCamMaxDepth() != param->x10 ||
+        psNumCmdList[30] != psNumCmdList[64] || psFormGroupArray[30] != psFormGroupArray[64])
+        fail("demo collision, camera or particles");
+    for (int i = 0; i < coll->vert_count; ++i) {
+        CollVtx* v = &mpGetGroundCollVtx()[i];
+        if (v->pos.x != coll->verts[i].x * param->y || v->pos.y != coll->verts[i].y * param->y)
+            fail("demo scaled vertices");
+    }
+    for (int i = 0; i < coll->line_count; ++i)
+        if (mpGetGroundCollLine()[i].inner != &coll->lines[i]) fail("demo live lines");
+    for (int i = 0; i < coll->joint_count; ++i)
+        if (mpGetGroundCollJoint()[i].inner != &coll->joints[i]) fail("demo live joints");
+    snprintf(line, sizeof(line), "DEMO stage=%d descriptors=%d vertices=%d lines=%d joints=%d externs=%u particles=%d item_limit=%d",
+             md->rules.stkind, map->unkC, coll->vert_count, coll->line_count, coll->joint_count,
+             slot->unk0->header.nb_extern, psNumCmdList[64] - 30000, it_804D6D28->x0);
+    report(line);
     const PreloadCache* cache = test_demo_cache();
     unsigned count = 0, bytes = 0, mask = 0;
     for (unsigned i = 0; i < ARRAY_SIZE(cache->entries); ++i) {
@@ -532,7 +592,7 @@ __attribute__((noreturn)) void test_demo_entry(StartMeleeData* md)
     report(line);
     if (sceGxmDisplayQueueFinish() < 0) fail("display queue");
     AIReset();
-    report("NATIVE PASS demo setup");
+    report("NATIVE PASS demo collision setup");
     sceKernelExitProcess(0);
     __builtin_unreachable();
 }

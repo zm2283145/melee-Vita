@@ -41,40 +41,51 @@ void PSMTXTrans(Mtx m, f32 x, f32 y, f32 z)
 
 
 def demo_preload_sources(root):
-    # Retain only the filename field read by Ground_801C06B8. The other
-    # descriptor fields pull in every stage's live match callbacks.
+    # Keep the original indices for the eight least-used stages on the
+    # retained save. Never substitute another stage for an unlinked pick.
     gr = root / "src/melee/gr"
     ground = (gr / "ground.c").read_text(encoding="utf-8")
     start = ground.index("static StageData* stage_datas[111]")
     table = ground[start:ground.index("};", start) + 2]
-    names = set(re.findall(r"&(\w+)", table))
-    files = {}
-    for path in gr.glob("*.c"):
-        source = path.read_text(encoding="utf-8")
-        for name, fields in re.findall(r"StageData (\w+) = \{(.*?)\};", source, re.S):
-            if name not in names:
-                continue
-            filename = fields.split(",")[2].strip()
-            if filename != "NULL" and not filename.startswith('"'):
-                filename = re.search(rf'char {filename}\[\] = ("[^"]+");', source)[1]
-            files[name] = filename
-    if files.keys() != names:
-        raise ValueError(f"missing stage descriptors: {names - files.keys()}")
-    table = re.sub(r"&(\w+)", lambda m: "&(StageData){ .data1 = " + files[m[1]] + " }", table)
-    start = ground.index("void Ground_801C06B8(")
-    end = ground.index("\n}", start)
-    preload = (table + "\n\n" + ground[start:end]).replace("stage_datas", "preload_stages")
-    (gr / "ground.c").write_text(ground[:start] + preload + ground[end:], encoding="utf-8")
-    for unit in ("grizumi", "grpstadium"):
+    stages = ("grcastle", "grkongo", "grgreatbay", "grzebes", "grstory",
+              "grizumi", "grcorneria", "grpstadium")
+    names = set()
+    for unit in stages:
         path = gr / f"{unit}.c"
+        source = path.read_text(encoding="utf-8")
+        match = re.search(r"StageData (\w+_StageData) = \{(.*?)\};", source, re.S)
+        if not match or "&" + match[1] not in table:
+            raise ValueError(f"missing stage descriptor: {unit}")
+        names.add(match[1])
+        fields = [field.strip() for field in match[2].split(",")]
+        # Only the callbacks installed before fog, lights and object creation.
+        source = (source[:match.start(2)] + f"""
+    .grkind = {fields[0]}, .data1 = {fields[2]},
+    .on_touch_line = {fields[8]}, .on_check_shadow_render = {fields[9]},
+""" + source[match.end(2):])
         # RGB565 allocations use complete 4x4 tiles.
         source = re.sub(r"GXGetTexBufferSize\((\w+), (\w+), 4, (?:0|'\\0'), 0\)",
-                        r"(((\1 + 3) & ~3) * ((\2 + 3) & ~3) * 2)", path.read_text(encoding="utf-8"))
+                        r"(((\1 + 3) & ~3) * ((\2 + 3) & ~3) * 2)", source)
         path.write_text(source, encoding="utf-8")
+    ground = ground.replace(table, re.sub(r"&(\w+)", lambda m: m[0] if m[1] in names else "NULL", table))
+    ground = ground.replace("    if (stage_datas[arg0] == NULL) {\n        return;",
+                            '    if ((unsigned)arg0 >= ARRAY_SIZE(stage_datas) || !stage_datas[arg0]) {\n'
+                            '        OSPanic(__FILE__, __LINE__, "unlinked demo ground %d", arg0);')
+    # Ground_801C28CC fills 35 weights starting at xA0, not a lone scalar.
+    header = gr / "types.h"
+    layout = header.read_text(encoding="utf-8")
+    weights = "    s32 xA0;\n    u8 xA4_pad[0x12C - 0xA4];"
+    if layout.count(weights) != 1 or ground.count("&stage_info.xA0") != 2:
+        raise ValueError("unexpected stage weight layout")
+    header.write_text(layout.replace(weights, "    s32 item_weights[35];"), encoding="utf-8")
+    ground = ground.replace("&stage_info.xA0", "stage_info.item_weights")
+    (gr / "ground.c").write_text(ground, encoding="utf-8")
     fighters = [p.relative_to(root) for p in sorted((root / "src/melee/ft/kinds").rglob("*.c"))
                 if "_Init_DatFilename[" in p.read_text(encoding="utf-8")]
-    return fighters + [Path("src/melee") / name for name in (
-        "gr/ground.c", "gr/grizumi.c", "gr/grpstadium.c", "gr/grbigblue.c", "gr/grcorneria.c",
+    return fighters + [Path("src/melee/gr") / f"{unit}.c" for unit in stages] + [Path("src/melee") / name for name in (
+        "gr/ground.c", "gr/grdatfiles.c", "gr/grbigblue.c",
+        "it/item.c", "it/iteffect.c", "it/it_3F14.c", "it/itspawn.c", "it/it_26B1.c",
+        "gr/grdynamicattr.c", "mp/mpisland.c",
         "gr/grinishie1.c", "gr/grvenom.c", "mp/mplib.c", "ft/ftcpuattack.c",
         "pl/player.c", "pl/plstale.c", "pl/plbonus.c", "pl/plattack.c", "pl/pl_040D.c", "gm/gm_16A2.c",
         "ft/ftdata.c", "ft/kinds/ftKirby/ftkirby.c", "ef/efasync.c", "lb/lbrefract.c", "lb/lb_00F9.c",
@@ -272,11 +283,11 @@ int test_card_archives(void)
                         text[start:], encoding="utf-8")
     dvd = root / "src/melee/lb/lbdvd.c"
     text = dvd.read_text(encoding="utf-8")
-    guards = ["grDatFiles_801C5FC0"]
+    guards = []
     if direct:
         text += "\nconst PreloadCache* test_demo_cache(void) { return &preloadCache; }\n"
     else:
-        guards.extend(("Stage_802251B4", "Player_80031CB0", "Player_80031D2C", "efAsync_OnLoad"))
+        guards.extend(("Stage_802251B4", "Player_80031CB0", "Player_80031D2C", "efAsync_OnLoad", "grDatFiles_801C5FC0"))
     for name in guards:
         text, n = re.subn(rf"\b{name}\([^;]*\);",
                           f'OSPanic(__FILE__, __LINE__, "unexpected cold preload: {name}");', text)
@@ -317,8 +328,14 @@ def direct_notice(root, main):
     adapt(gm / "gm_1A3F.c", [("VIGetDTVStatus() != 0", "NoticeDisplayModes > 1")])
     adapt(gm / "gmcameramode.c", [("GXGetTexBufferSize(640, 480, 4, 0, 0)", "640 * 480 * sizeof(u16)")])
     adapt(gm / "gmvs.c", [
-        ("    Stage_802251E8(arg0->rules.stkind, NULL);", "\n}", """    extern void test_demo_entry(StartMeleeData*) __attribute__((noreturn));
+        ("    Camera_80030730(Ground_801C20D0());", "\n}", """    extern void test_demo_entry(StartMeleeData*) __attribute__((noreturn));
     test_demo_entry(arg0);""")])
+    adapt(root / "src/melee/gr/ground.c", [
+        ("    Ground_801C1E94();\n    Ground_801C466C();\n    stage_data->on_init();", "")])
+    # The test ends before the first scheduled item tick.
+    adapt(root / "src/melee/it/itspawn.c", [
+        ("    RandomItemSpawner* alloc = &it_804A0E30;\n    it_8026C88C_inline(alloc);",
+         '    OSPanic(__FILE__, __LINE__, "unexpected item tick");')])
     adapt(root / "src/melee/ef/efasync.c", [
         ("    lbArchive_InitializeDAT(archive, data, length);", """    if (index != 0 && index != 31)
         OSPanic(__FILE__, __LINE__, "unconverted fighter effects: %d", index);
@@ -587,9 +604,10 @@ static inline long DVDGetDriveStatus(void) { return vita_dvd_pending() ? 1 : 0; 
             "    extern void vita_prepare_archive(u32*, size_t);\n"
             "    vita_prepare_archive(data, length);\n"
             "    if (HSD_ArchiveParse(archive, data, length)").replace(
-            "    while (true) {\n        symbol = HSD_ArchiveGetExtern",
-            "    extern void vita_notice_camera(HSD_Archive*);\n    vita_notice_camera(archive);\n"
-            "    while (true) {\n        symbol = HSD_ArchiveGetExtern"), encoding="utf-8")
+            "        if (symbol == NULL) {\n            return;",
+            "        if (symbol == NULL) {\n"
+            "            extern void vita_notice_camera(HSD_Archive*);\n"
+            "            vita_notice_camera(archive);\n            return;", 1), encoding="utf-8")
         # Redirect only the SIS immediate FIFO writers; HSD still supplies every vertex.
         sis = root / "src/sysdolphin/baselib/hsd_3A76.c"
         text = sis.read_text(encoding="utf-8")

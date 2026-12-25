@@ -22,19 +22,30 @@ void vita_prepare_archive(u32* words, size_t size)
         OSPanic(__FILE__, __LINE__, "invalid archive buffer");
     for (unsigned i = 0; i < 5; ++i) words[i] = __builtin_bswap32(words[i]);
     u32 bytes = words[1], reloc = words[2], roots = words[3];
-    uint64_t end = 32ULL + bytes + 4ULL * reloc + 8ULL * roots;
-    if (words[0] != size || bytes < 4 || bytes % 4 || words[4] || end >= size)
+    u32 externs = words[4];
+    uint64_t end = 32ULL + bytes + 4ULL * reloc + 8ULL * roots + 8ULL * externs;
+    if (words[0] != size || bytes < 4 || bytes % 4 || end >= size)
         OSPanic(__FILE__, __LINE__, "archive header");
     u32* data = words + 8;
     u32* table = data + bytes / 4;
-    for (unsigned i = 0; i < reloc + 2 * roots; ++i)
+    for (unsigned i = 0; i < reloc + 2 * (roots + externs); ++i)
         table[i] = __builtin_bswap32(table[i]);
     u32 message_table = UINT32_MAX;
-    for (unsigned i = 0; i < roots; ++i) {
+    unsigned remaining = bytes / 4;
+    for (unsigned i = 0; i < roots + externs; ++i) {
         u32* entry = table + reloc + 2 * i;
         if (entry[0] >= bytes || entry[1] >= size - end ||
             !memchr((u8*) words + end + entry[1], 0, size - end - entry[1]))
-            OSPanic(__FILE__, __LINE__, "public symbol");
+            OSPanic(__FILE__, __LINE__, "archive symbol");
+        if (i >= roots) {
+            // Leave binding to lbArchive_InitializeDAT after relocation.
+            for (u32 offset = entry[0]; offset != UINT32_MAX; ) {
+                if (offset % 4 || offset >= bytes || !remaining--)
+                    OSPanic(__FILE__, __LINE__, "archive external chain");
+                offset = data[offset / 4] = __builtin_bswap32(data[offset / 4]);
+            }
+            continue;
+        }
         if (!strcmp((char*) words + end + entry[1], "SIS_MessageData"))
             message_table = entry[0];
     }
@@ -52,6 +63,9 @@ void vita_prepare_archive(u32* words, size_t size)
 #ifdef DIRECT_NOTICE
 #include "notice.h"
 #include <melee/ef/types.h>
+#include <melee/gr/types.h>
+#include <melee/it/it_3F14.h>
+#include <melee/mp/types.h>
 #include <melee/lb/lbrefract.h>
 #include <melee/pl/player.h>
 #include <melee/pl/types.h>
@@ -544,11 +558,8 @@ static void title_scene(HSD_Archive* archive, HSD_CameraDescPerspective* camera)
 #ifdef DIRECT_NOTICE
 // The nested offsets are relative to the particle banks, not HSD relocations.
 // Leave them relative for psInitDataBankLocate, and leave bytecode untouched.
-static void effect_banks(HSD_Archive* archive, EffectDataTable* table, unsigned bank)
+static void effect_banks(HSD_Archive* archive, u32* cmd, u32* tex, unsigned bank)
 {
-    require_range(archive, table, sizeof(*table));
-    u32* cmd = (u32*)table->cmd_bank;
-    u32* tex = (u32*)table->tex_bank;
     require_range(archive, cmd, 12);
     require_range(archive, tex, 4);
     u16* version = (u16*)cmd;
@@ -558,7 +569,9 @@ static void effect_banks(HSD_Archive* archive, EffectDataTable* table, unsigned 
     swap_words(tex, 1);
     if ((uintptr_t)tex <= (uintptr_t)cmd || version[0] != 0x42 || version[1] != bank ||
         cmd[1] != bank * 1000 ||
-        cmd[2] != (bank ? 5 : 592) || tex[0] != (bank ? 1 : 36))
+        !cmd[2] || !tex[0] || cmd[2] > archive->header.data_size / 4 ||
+        tex[0] > archive->header.data_size / 4 ||
+        (bank != 30 && (cmd[2] != (bank ? 5 : 592) || tex[0] != (bank ? 1 : 36))))
         OSPanic(__FILE__, __LINE__, "unexpected demo effect bank");
     require_range(archive, cmd + 3, cmd[2] * 4);
     swap_words(cmd + 3, cmd[2]);
@@ -601,11 +614,155 @@ static void effect_banks(HSD_Archive* archive, EffectDataTable* table, unsigned 
         previous = offset + 24 + count * 4;
     }
 }
+
+static void swap_halves(void* data, unsigned count)
+{
+    u8* p = data;
+    for (unsigned i = 0; i < count; ++i, p += 2) {
+        u16 half;
+        memcpy(&half, p, 2);
+        half = __builtin_bswap16(half);
+        memcpy(p, &half, 2);
+    }
+}
+
+static void stage_array(HSD_Archive* archive, void* ptr, void* field, size_t stride)
+{
+    u32 count;
+    swap_words(field, 1);
+    memcpy(&count, field, sizeof(count));
+    if (count > archive->header.data_size / stride)
+        OSPanic(__FILE__, __LINE__, "stage array count");
+    if (count) require_range(archive, ptr, count * stride);
+}
+
+static void stage_archive(HSD_Archive* archive, UnkStageDat* map)
+{
+    GroundParam* ground = HSD_ArchiveGetPublicAddress(archive, "grGroundParam");
+    MapCollData* coll = HSD_ArchiveGetPublicAddress(archive, "coll_data");
+    require_range(archive, map, sizeof(*map));
+    require_range(archive, ground, sizeof(*ground));
+    require_range(archive, coll, sizeof(*coll));
+    stage_array(archive, map->unk0, &map->count, sizeof(*map->unk0));
+    stage_array(archive, map->unk8, &map->unkC, sizeof(*map->unk8));
+    stage_array(archive, map->unk10, &map->unk14, sizeof(*map->unk10));
+    swap_words(&map->unk1C, 1); // Retail light counts exceed the table extent.
+    stage_array(archive, map->unk20, &map->unk24, sizeof(*map->unk20));
+    stage_array(archive, map->unk28, &map->unk2C, sizeof(*map->unk28));
+    for (int i = 0; i < map->count; ++i) {
+        struct Ground_801C34AC_entry* entry = &map->unk0[i];
+        stage_array(archive, entry->pairs, &entry->pair_count, sizeof(*entry->pairs));
+        swap_halves(entry->pairs, 2 * entry->pair_count);
+    }
+    for (int i = 0; i < map->unkC; ++i) {
+        struct UnkStageDat_x8_t* obj = &map->unk8[i];
+        stage_array(archive, obj->unk20, &obj->unk24, sizeof(*obj->unk20));
+        stage_array(archive, obj->x2C, &obj->x30, sizeof(*obj->x2C));
+        swap_halves(obj->unk20, 3 * obj->unk24);
+        swap_halves(obj->x2C, obj->x30);
+    }
+    for (int i = 0; i < map->unk2C; ++i) {
+        HSD_MObjDesc* mat = map->unk28[i];
+        if (!mat) continue;
+        require_range(archive, mat, sizeof(*mat));
+        int j = 0;
+        while (j < i && map->unk28[j] != mat) ++j;
+        if (j == i) swap_words(&mat->rendermode, 1);
+    }
+    swap_words(&ground->y, 1);
+    swap_halves(&ground->x4, 1);
+    swap_halves(&ground->x8, 2);
+    swap_words(&ground->xC, 8);
+    swap_halves(&ground->x2E, 1);
+    swap_words(&ground->x30, 14);
+    swap_halves(&ground->x68, 36);
+    stage_array(archive, ground->stage_params, &ground->stage_param_count, sizeof(StageParam));
+    for (int i = 0; i < ground->stage_param_count; ++i) {
+        StageParam* row = &ground->stage_params[i];
+        swap_words(row, 5);
+        swap_halves(&row->x14, 40);
+    }
+    stage_array(archive, coll->verts, &coll->vert_count, sizeof(*coll->verts));
+    stage_array(archive, coll->lines, &coll->line_count, sizeof(*coll->lines));
+    stage_array(archive, coll->joints, &coll->joint_count, sizeof(*coll->joints));
+    if (coll->vert_count <= 0 || coll->vert_count > 2048 ||
+        coll->line_count <= 0 || coll->line_count > 1536 ||
+        coll->joint_count <= 0 || coll->joint_count > 256)
+        OSPanic(__FILE__, __LINE__, "mpLibLoad capacity");
+    swap_words(coll->verts, 2 * coll->vert_count);
+    swap_halves(coll->ranges, 2 * MapLineGroup_Count);
+    for (int i = 0; i < MapLineGroup_Count; ++i) {
+        struct MapLineRange range = coll->ranges[i];
+        if (range.count < 0 || (range.count && (range.start < 0 ||
+            range.start + range.count > coll->line_count)))
+            OSPanic(__FILE__, __LINE__, "stage line group");
+    }
+    for (int i = 0; i < coll->line_count; ++i) {
+        MapLine* line = &coll->lines[i];
+        swap_halves(line, 8);
+        if (line->v0_idx >= coll->vert_count || line->v1_idx >= coll->vert_count)
+            OSPanic(__FILE__, __LINE__, "stage line vertex");
+        if (line->prev_id0 < -1 || line->prev_id0 >= coll->line_count ||
+            line->prev_id1 < -1 || line->prev_id1 >= coll->line_count ||
+            line->next_id0 < -1 || line->next_id0 >= coll->line_count ||
+            line->next_id1 < -1 || line->next_id1 >= coll->line_count)
+            OSPanic(__FILE__, __LINE__, "stage line link");
+    }
+    for (int i = 0; i < coll->joint_count; ++i) {
+        MapJoint* joint = &coll->joints[i];
+        swap_halves(joint->ranges, 2 * MapLineGroup_Count);
+        swap_words(&joint->left_bound, 4);
+        swap_halves(&joint->vtx_start, 2);
+    }
+    struct GroundItemData** items = HSD_ArchiveGetPublicAddress(archive, "itemdata");
+    if (items) {
+        for (;; ++items) {
+            require_range(archive, items, sizeof(*items));
+            if (!*items) break;
+            require_range(archive, *items, sizeof(**items));
+            swap_words(&(*items)->gr_itkind, 1);
+            if ((*items)->gr_itkind < It_Kind_Section_Stage_Extended_Start ||
+                (*items)->gr_itkind >= It_Kind_Section_Stage_Extended_End)
+                OSPanic(__FILE__, __LINE__, "stage item index");
+            require_range(archive, (*items)->article_data, sizeof(Article));
+        }
+    }
+    GroundItemScript* scripts = HSD_ArchiveGetPublicAddress(archive, "ALDYakuAll");
+    if (scripts) {
+        for (unsigned i = 1; ; ++i) {
+            require_range(archive, &scripts[i], sizeof(*scripts));
+            if (!scripts[i].script) break;
+            if (i >= ARRAY_SIZE(((ItemStateArray*)0)->x0_itemStateDesc))
+                OSPanic(__FILE__, __LINE__, "stage item script index");
+        }
+    }
+    u32* cmd = HSD_ArchiveGetPublicAddress(archive, "map_ptcl");
+    u32* tex = HSD_ArchiveGetPublicAddress(archive, "map_texg");
+    if (cmd || tex) effect_banks(archive, cmd, tex, 30);
+}
 #endif
 
 void vita_notice_camera(HSD_Archive* archive)
 {
 #ifdef DIRECT_NOTICE
+    it_804D6D20_t* items = HSD_ArchiveGetPublicAddress(archive, "itPublicData");
+    if (items) {
+        require_range(archive, items, sizeof(*items));
+        require_range(archive, items->x0, sizeof(*items->x0));
+        unsigned random = It_PKind_Random - It_Kind_Section_Monster_Character_Misc_Start;
+        require_range(archive, items->x8, (random + 1) * sizeof(*items->x8));
+        require_range(archive, items->x8[random], sizeof(Article));
+        require_range(archive, items->x8[random]->xC_itemStates, sizeof(ItemStateArray));
+        swap_words(items->x0, offsetof(ItemCommonData, x48_byte) / 4);
+        swap_words(&items->x0->x4C_float,
+                   (sizeof(ItemCommonData) - offsetof(ItemCommonData, x4C_float)) / 4);
+        return;
+    }
+    UnkStageDat* map = HSD_ArchiveGetPublicAddress(archive, "map_head");
+    if (map) {
+        stage_archive(archive, map);
+        return;
+    }
     struct plLoadCommonData* player = HSD_ArchiveGetPublicAddress(archive, "plLoadCommonData");
     if (player) {
         require_range(archive, player, sizeof(*player));
@@ -617,7 +774,9 @@ void vita_notice_camera(HSD_Archive* archive)
     EffectDataTable* common = HSD_ArchiveGetPublicAddress(archive, "effCommonDataTable");
     EffectDataTable* menu = HSD_ArchiveGetPublicAddress(archive, "effMenuDataTable");
     if (common || menu) {
-        effect_banks(archive, common ? common : menu, common ? 0 : 31);
+        EffectDataTable* table = common ? common : menu;
+        require_range(archive, table, sizeof(*table));
+        effect_banks(archive, (u32*)table->cmd_bank, (u32*)table->tex_bank, common ? 0 : 31);
         return;
     }
     struct refract_data_t* refract = HSD_ArchiveGetPublicAddress(archive, "lbRefData");

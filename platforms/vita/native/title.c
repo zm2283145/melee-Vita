@@ -455,7 +455,7 @@ static vita2d_texture* menu_texture(HSD_TObj* t, unsigned palette)
 // Title letters and background layers have independent mask and color UVs.
 // Keep coverage in destination alpha between the two native GXM draws.
 enum { Mask, MultiplyMask, AddMask, BlendMask, Masked, Translucent, Additive, MaskedAdditive, EmbossSubtract,
-       Modulate, BlendRGB, AddRed, AddGreen, AddBlue,
+       Modulate, BlendRGB, AddRed, AddGreen, AddBlue, SubtractMask, MaskedSubtract,
        Resolve, VertexColor, VertexMask, VertexMultiplyMask, VertexMasked, VertexMaskedAdditive, PassCount };
 extern const SceGxmProgram texture_v_gxp_start, texture_tint_f_gxp_start;
 extern const SceGxmProgram color_v_gxp_start, color_f_gxp_start;
@@ -487,17 +487,19 @@ static void programs(int color)
     CHECK(!sceGxmShaderPatcherCreateVertexProgram(patcher, vid, attr, 2, &stream, 1, &vertex[color]));
     for (int i = color ? VertexColor : Mask; i < (color ? PassCount : VertexColor); ++i) {
         int channel = i >= AddRed && i <= AddBlue;
-        int masked = channel || i == Masked || i == MaskedAdditive || i == VertexMasked || i == VertexMaskedAdditive;
-        int additive = channel || i == Additive || i == MaskedAdditive || i == EmbossSubtract || i == VertexMaskedAdditive;
-        int mask = i <= BlendMask || i == VertexMask || i == VertexMultiplyMask;
+        int subtract = i == EmbossSubtract || i == MaskedSubtract;
+        int masked = channel || i == Masked || i == MaskedAdditive || i == MaskedSubtract ||
+                     i == VertexMasked || i == VertexMaskedAdditive;
+        int additive = channel || i == Additive || i == MaskedAdditive || subtract || i == VertexMaskedAdditive;
+        int mask = i <= BlendMask || i == SubtractMask || i == VertexMask || i == VertexMultiplyMask;
         SceGxmBlendInfo blend = {
             .colorMask = mask ? SCE_GXM_COLOR_MASK_A : SCE_GXM_COLOR_MASK_ALL & ~SCE_GXM_COLOR_MASK_A,
-            .alphaFunc = SCE_GXM_BLEND_FUNC_ADD,
+            .alphaFunc = i == SubtractMask ? SCE_GXM_BLEND_FUNC_REVERSE_SUBTRACT : SCE_GXM_BLEND_FUNC_ADD,
             .alphaSrc = i == MultiplyMask || i == VertexMultiplyMask ? SCE_GXM_BLEND_FACTOR_DST_ALPHA :
                         i == BlendMask ? SCE_GXM_BLEND_FACTOR_SRC_ALPHA : SCE_GXM_BLEND_FACTOR_ONE,
-            .alphaDst = i == AddMask ? SCE_GXM_BLEND_FACTOR_ONE :
+            .alphaDst = i == AddMask || i == SubtractMask ? SCE_GXM_BLEND_FACTOR_ONE :
                         i == BlendMask ? SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : SCE_GXM_BLEND_FACTOR_ZERO,
-            .colorFunc = i == EmbossSubtract ? SCE_GXM_BLEND_FUNC_REVERSE_SUBTRACT : SCE_GXM_BLEND_FUNC_ADD,
+            .colorFunc = subtract ? SCE_GXM_BLEND_FUNC_REVERSE_SUBTRACT : SCE_GXM_BLEND_FUNC_ADD,
             .colorSrc = i == BlendRGB ? SCE_GXM_BLEND_FACTOR_SRC_COLOR :
                         i == Modulate ? SCE_GXM_BLEND_FACTOR_DST_COLOR :
                         masked ? SCE_GXM_BLEND_FACTOR_DST_ALPHA : SCE_GXM_BLEND_FACTOR_SRC_ALPHA,
@@ -874,7 +876,7 @@ static GXColor menu_tint(HSD_MObj* mat, GXColor color, Mtx view, MtxPtr joint, V
 
 static void emboss(const float* projection, unsigned part, Point* pt, Mtx* joints,
                    Mtx view, HSD_LObj* lights, vita2d_texture_vertex* uv,
-                   vita2d_texture* height, GXColor ink)
+                   vita2d_texture* height, GXColor ink, int intensity_mask)
 {
     while (lights && (!(lights->flags & LOBJ_DIFFUSE) || (lights->flags & LOBJ_HIDDEN) ||
                       !lights->position)) lights = lights->next;
@@ -901,6 +903,18 @@ static void emboss(const float* projection, unsigned part, Point* pt, Mtx* joint
             shifted[j].u += (d.x*b.x + d.y*b.y + d.z*b.z) / len;
             shifted[j].v += (d.x*t.x + d.y*t.y + d.z*t.z) / len;
         }
+    }
+    if (intensity_mask) {
+        // RGB is unsigned. Compute each sign of the height difference in alpha
+        // before touching the wood color, so equal samples cancel even on dark faces.
+        GXColor white = {255, 255, 255, 255};
+        submit(Mask, projection, uv, part, height, white);
+        submit(SubtractMask, projection, shifted, part, height, white);
+        submit(MaskedAdditive, projection, uv, part, height, ink);
+        submit(Mask, projection, shifted, part, height, white);
+        submit(SubtractMask, projection, uv, part, height, white);
+        submit(MaskedSubtract, projection, uv, part, height, ink);
+        return;
     }
     // Subtract first so the bright coin face doesn't saturate before the second sample.
     submit(EmbossSubtract, projection, shifted, part, height, ink);
@@ -942,6 +956,8 @@ void menu_draw_object(HSD_DObj* object, Mtx view, Mtx model, float sx, float sy,
                            tobj_colormap(diffuse) == TEX_COLORMAP_BLEND && diffuse->blending == 1.f &&
                            tobj_alphamap(diffuse) == TEX_ALPHAMAP_NONE && tobj_bump(diffuse->next) &&
                            tobj_colormap(diffuse->next) == TEX_COLORMAP_NONE;
+    int intensity_mask = embossed_diffuse && (diffuse->next->imagedesc->format == GX_TF_I4 ||
+                                             diffuse->next->imagedesc->format == GX_TF_I8);
     for (HSD_PObj* p = object->pobj; p; p = p->next) {
         unsigned id = 0;
         while (id < model_count && models[id].key != p->display) ++id;
@@ -1010,6 +1026,7 @@ void menu_draw_object(HSD_DObj* object, Mtx view, Mtx model, float sx, float sy,
                            t->tev->tev0.b != t->tev->konst.b);
                 if (mix) palette = Raw;
                 if (tobj_alphamap(t) == TEX_ALPHAMAP_NONE && !lut) palette = Opaque;
+                if (intensity_mask && tobj_bump(t)) palette = WhiteMask;
                 int gradient = lottery && (mat->rendermode & RENDER_VERTEX) &&
                                t->imagedesc->format == GX_TF_I4;
                 int reel = gradient && !additive && tobj_alphamap(t) == TEX_ALPHAMAP_NONE &&
@@ -1174,7 +1191,7 @@ void menu_draw_object(HSD_DObj* object, Mtx view, Mtx model, float sx, float sy,
                     submit(pass, projection, v, part, image, ink);
                 }
             }
-            if (bump_uv) emboss(projection, part, pt, joints, view, lights, bump_uv, height, base);
+            if (bump_uv) emboss(projection, part, pt, joints, view, lights, bump_uv, height, base, intensity_mask);
             if (!mat->tobj) {
                 vita2d_color_vertex* v = vita2d_pool_memalign(n * sizeof(*v), 16);
                 CHECK(v);

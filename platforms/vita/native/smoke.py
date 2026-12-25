@@ -777,7 +777,9 @@ CARD_ROUTES = ("capture", "yes", "no", "live", "error", "seed", "load", "corrupt
 MENU_IMAGES = ("main", "selected", "vs", "special-preview", "special", "single-button", "lightning", "slomo",
                "main-80", "main-100", "main-120")
 CSS_MODES = ("vs", "stamina", "sudden-death", "giant", "tiny", "invisible", "fixed-camera",
-             "single-button", "lightning", "slomo", "training", "target-test", "home-run")
+             "single-button", "lightning", "slomo", "training", "target-test", "home-run",
+             "10-man", "100-man", "3-minute", "15-minute", "endless", "cruel",
+             "classic", "adventure", "all-star")
 MOVIE_IMAGES = ("video", "mark", "model", "slide", "title")
 
 if __name__ == "__main__":

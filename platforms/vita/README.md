@@ -138,7 +138,8 @@ disposable card; the harness checks the retained save stays unchanged.
 `--card-route menu-live` skips the movie but leaves Start and menu input
 to the player. Use the D-pad, Cross to confirm and Circle to go back.
 The harness timeout still applies. This build includes the shared
-`mnmain` screens and the first character-select state of the linked modes.
+`mnmain` screens, the Multi-Man selector and the character-select state
+of the linked modes.
 Rules, Name Entry and stage selection stop the probe.
 
 Use `--card-route menu-css` for the VS Melee character-select round trip.
@@ -146,6 +147,12 @@ Use `--card-route menu-css` for the VS Melee character-select round trip.
 P1 cursor right, holds B through the original exit timer and checks the
 return menu and row. `--css-image` captures the screen after movement
 instead of measuring its 90 presentation intervals.
+
+The six Multi-Man routes check the selector's own row on entry and return.
+Regular Match routes use the original CSS state ID (`0x70`). Only the
+`--css-mode all-star` probe enables All-Star on the disposable card copy;
+live navigation follows the saved unlock status. These probes stop before
+match setup.
 
 For VS Melee, `--css-image portraits` captures the initial closed slots,
 P1 hovering, P1 selected and P1 cleared. The closed N/A shutters should

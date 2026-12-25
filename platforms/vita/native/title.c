@@ -124,7 +124,7 @@ void title_mesh(HSD_Archive* a, HSD_PObjDesc* poly, int background)
                     CHECK(attr->stride == 12 && attr->comp_type == GX_F32);
                     v->pos = (Vec3){scalar(src), scalar(src + 4), scalar(src + 8)};
                 } else {
-                    if (menu_active == CharacterSelect && attr->attr == GX_VA_TEX0 &&
+                    if (menu_active && attr->attr == GX_VA_TEX0 &&
                         attr->stride == 2 && attr->comp_type == GX_U8) {
                         v->uv[0][0] = src[0] * unit;
                         v->uv[0][1] = src[1] * unit;
@@ -153,7 +153,7 @@ static unsigned image_count;
 static struct {
     HSD_ImageDesc* image;
     HSD_TObjDesc* texture;
-} pending[317];
+} pending[329];
 static unsigned pending_count;
 
 void title_release(void)

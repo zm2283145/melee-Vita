@@ -166,9 +166,12 @@ void title_release(void)
 {
     CHECK(!drawing_backdrop);
     title_probe = false;
-    if (backdrop) vita2d_free_texture(backdrop);
-    if (alternate) vita2d_free_texture(alternate);
-    backdrop = alternate = NULL;
+    // Only these two empty render surfaces are independent of the scene heap.
+    if (card_route != 3) {
+        if (backdrop) vita2d_free_texture(backdrop);
+        if (alternate) vita2d_free_texture(alternate);
+        backdrop = alternate = NULL;
+    }
     pending_count = menu_upload_us = 0;
     while (image_count) vita2d_free_texture(images[--image_count].texture);
     model_count = part_count = point_count = 0;
@@ -429,9 +432,9 @@ static void prepare_backdrop(void)
     vita2d_texture_set_filters(backdrop, SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
 }
 
-void title_begin(bool overlap)
+void title_begin(bool overlap, bool standalone)
 {
-    if (menu_active) prepare_backdrop();
+    if (menu_active || standalone) prepare_backdrop();
     if (overlap) {
         CHECK(backdrop);
         vita2d_texture* previous = backdrop;
@@ -603,20 +606,9 @@ static float saturate(float x)
 
 // The native texture program takes one tint per primitive. Sample lighting
 // at the strip center, using the same blended transforms as its vertices.
-static GXColor menu_tint(HSD_MObj* mat, GXColor color, Mtx view, Mtx* joints,
-                         Point* pt, unsigned n, HSD_LObj* lights, HSD_Fog* fog)
+static GXColor menu_tint(HSD_MObj* mat, GXColor color, Mtx view, Vec3 center,
+                         Vec3 normal, HSD_LObj* lights, HSD_Fog* fog)
 {
-    Vec3 center = {0}, normal = {0};
-    for (unsigned j = 0; j < n; ++j) {
-        MtxPtr m = joints[pt[j].joint];
-        Vec3 q, v = pt[j].normal;
-        C_MTXMultVec(m, &pt[j].pos, &q);
-        center.x += q.x; center.y += q.y; center.z += q.z;
-        normal.x += m[0][0]*v.x + m[0][1]*v.y + m[0][2]*v.z;
-        normal.y += m[1][0]*v.x + m[1][1]*v.y + m[1][2]*v.z;
-        normal.z += m[2][0]*v.x + m[2][1]*v.y + m[2][2]*v.z;
-    }
-    center.x /= n; center.y /= n; center.z /= n;
     float shade[3] = {0};
     if (mat->rendermode & RENDER_DIFFUSE) {
         float length = sqrtf(normal.x*normal.x + normal.y*normal.y + normal.z*normal.z);
@@ -677,8 +669,24 @@ void menu_draw_object(HSD_DObj* object, Mtx view, Mtx model, float sx, float sy,
         for (unsigned part = mesh->first; part < mesh->first + mesh->count; ++part) {
             unsigned n = parts[part].count;
             Point* pt = points + parts[part].first;
-            for (unsigned j = 0; j < n; ++j) CHECK(pt[j].joint < count);
-            GXColor base = menu_tint(mat, color, view, joints, pt, n, lights, fog);
+            static Vec3 positions[COUNT(points)];
+            Vec3 center = {0}, normal = {0};
+            for (unsigned j = 0; j < n; ++j) {
+                CHECK(pt[j].joint < count);
+                MtxPtr m = joints[pt[j].joint];
+                C_MTXMultVec(m, &pt[j].pos, &positions[j]);
+                if (mat->rendermode & RENDER_DIFFUSE) {
+                    Vec3 v = pt[j].normal;
+                    center.x += positions[j].x;
+                    center.y += positions[j].y;
+                    normal.x += m[0][0]*v.x + m[0][1]*v.y + m[0][2]*v.z;
+                    normal.y += m[1][0]*v.x + m[1][1]*v.y + m[1][2]*v.z;
+                    normal.z += m[2][0]*v.x + m[2][1]*v.y + m[2][2]*v.z;
+                }
+                center.z += positions[j].z;
+            }
+            center.x /= n; center.y /= n; center.z /= n;
+            GXColor base = menu_tint(mat, color, view, center, normal, lights, fog);
             int additive = mat->pe && mat->pe->dst_factor == GX_BL_ONE;
             vita2d_texture_vertex* first_uv = NULL;
             GXColor first_ink = base;
@@ -686,8 +694,7 @@ void menu_draw_object(HSD_DObj* object, Mtx view, Mtx model, float sx, float sy,
                 vita2d_texture_vertex* v = vita2d_pool_memalign(n * sizeof(*v), 16);
                 CHECK(v && (t->src == GX_TG_TEX0 || t->src == GX_TG_TEX1));
                 for (unsigned j = 0; j < n; ++j) {
-                    Vec3 q;
-                    C_MTXMultVec(joints[pt[j].joint], &pt[j].pos, &q);
+                    Vec3 q = positions[j];
                     float* uv = pt[j].uv[t->src - GX_TG_TEX0];
                     v[j] = (vita2d_texture_vertex){q.x,q.y,q.z,
                         t->mtx[0][0]*uv[0] + t->mtx[0][1]*uv[1] + t->mtx[0][3],
@@ -767,8 +774,7 @@ void menu_draw_object(HSD_DObj* object, Mtx view, Mtx model, float sx, float sy,
                 vita2d_color_vertex* v = vita2d_pool_memalign(n * sizeof(*v), 16);
                 CHECK(v);
                 for (unsigned j = 0; j < n; ++j) {
-                    Vec3 q;
-                    C_MTXMultVec(joints[pt[j].joint], &pt[j].pos, &q);
+                    Vec3 q = positions[j];
                     GXColor c = mat->rendermode & RENDER_VERTEX ? pt[j].color : base;
                     v[j] = (vita2d_color_vertex){q.x,q.y,q.z,RGBA8(c.r,c.g,c.b,c.a)};
                 }

@@ -941,7 +941,77 @@ void test_save_time(int done, int result)
     }
 }
 
-static unsigned menu_frames;
+static unsigned menu_frames, visit;
+static uint64_t last_menu;
+static bool sweep_done;
+struct TitleReturn title_return;
+
+void live_menu_exit(void)
+{
+    if (card_route == 3)
+        title_return = (struct TitleReturn){ .start = sceKernelGetProcessTimeWide() };
+}
+
+static struct {
+    uint64_t first, start, audio, last_audio;
+    unsigned frames, peak, slow;
+    struct OpeningTimes total;
+} recovery;
+
+static void begin_recovery(uint64_t now)
+{
+    struct TitleReturn* r = &title_return;
+    if (!r->start || gm_GetCurrentGameMode() != GM_TITLE || !opening_times.layers)
+        fail("title return sequence");
+    char line[320], frame[192];
+    snprintf(line, sizeof(line),
+             "TITLE RETURN visit=%u exit_us=%llu gap_us=%llu drain_us=%u release_us=%u "
+             "reads=%u bytes=%u read_us=%u archive_us=%u scanout_us=%u",
+             visit, (unsigned long long)(now-r->start), (unsigned long long)(now-last_menu),
+             r->drain, r->release, r->reads, r->bytes, r->read_us, r->archive, r->scanout);
+    snprintf(frame, sizeof(frame),
+             "TITLE FIRST visit=%u draw=%u backdrop_wait_us=%u background=%u reduced=%u",
+             visit, opening_times.draw, opening_times.backdrop_wait,
+             opening_times.background_passes, opening_times.reduced_passes);
+    r->start = 0;
+    recovery = (typeof(recovery)){ .first = now, .start = now, .audio = costs.audio };
+    queue_report(line, frame);
+}
+
+static void sample_recovery(uint64_t now, unsigned delta, bool leaving)
+{
+    if (!leaving) {
+        add_cost(&recovery.total);
+        recovery.last_audio = costs.audio;
+        ++recovery.frames;
+        if (delta > recovery.peak) recovery.peak = delta;
+        recovery.slow += delta > 20000;
+    }
+    if (!leaving && now - recovery.start < 1000000) return;
+    if (recovery.frames) {
+        struct OpeningTimes* t = &recovery.total;
+        char line[224], detail[192];
+        snprintf(line, sizeof(line),
+                 "TITLE RECOVERY visit=%u elapsed_us=%llu frames=%u us=%llu peak=%u over20=%u partial=%d",
+                 visit, (unsigned long long)(now-recovery.first), recovery.frames,
+                 (unsigned long long)(now-recovery.start), recovery.peak, recovery.slow, leaving);
+        snprintf(detail, sizeof(detail),
+                 "TITLE COST visit=%u draw=%u finish=%u backdrop_wait_us=%u swap=%u audio_us=%llu pipelined=%u",
+                 visit, t->draw, t->finish, t->backdrop_wait, t->submit,
+                 (unsigned long long)(recovery.last_audio-recovery.audio), t->pipelined);
+        queue_report(line, detail);
+    }
+    bool done = leaving || now - recovery.first >= 3000000;
+    recovery = (typeof(recovery)){ .first = done ? 0 : recovery.first, .start = now, .audio = costs.audio };
+    if (done && !leaving) {
+        live_sample(now, 0);
+        if (scripted_menu && visit == 2) {
+            AIReset();
+            report("NATIVE PASS menu navigation");
+            sceKernelExitProcess(0);
+        }
+    }
+}
 static const unsigned menu_capture_frames[] = {60, 330, 390, 510, 570, 990, 1050, 1110};
 static struct FrameCosts menu_entry_costs;
 static void capture_choice(unsigned age)
@@ -1004,17 +1074,17 @@ static void live_menu_sample(uint64_t now)
     if (now - previous > peak) peak = now - previous;
     previous = now;
     bool mixed = kind != mn_804A04F0.cur_menu;
-    bool reset_costs = scripted_menu && menu_frames == 60;
+    bool reset_costs = scripted_menu && !sweep_done && menu_frames == 60;
     if (!mixed && !reset_costs && now - start < 3000000 && !opening_times.probe) return;
     struct MenuAudio pcm;
     vita_menu_audio_sample(&pcm);
     char line[384];
     snprintf(line, sizeof(line),
              "MENU LIVE kind=%u mixed=%d frames=%u us=%llu peak=%u ticks=%u draw=%u finish=%u "
-             "backdrop_wait_us=%u pipelined=%u gpu_wait_us=%u swap=%u passes=%u background=%u reduced=%u probe_us=%u audio_us=%llu",
+             "backdrop_wait_us=%u pipelined=%u gpu_wait_us=%u swap=%u passes=%u background=%u reduced=%u probe_us=%u audio_us=%llu visit=%u",
              kind, mixed, frames, (unsigned long long)(now-start), peak, t.ticks, t.draw, t.finish,
              t.backdrop_wait, t.pipelined, t.gpu_wait, t.submit, t.passes, t.background_passes, t.reduced_passes,
-             opening_times.probe, (unsigned long long)(costs.audio-audio));
+             opening_times.probe, (unsigned long long)(costs.audio-audio), visit);
     char sound[224];
     snprintf(sound, sizeof(sound),
              "MENU PCM blocks=%u silent=%u rail_samples=%u peak=%u late=%u max_gap_us=%u starved=%u max_wait_us=%u",
@@ -1078,6 +1148,8 @@ static void menu_presented(uint64_t now)
     if (!menu_frames) {
         if (gm_GetCurrentGameMode() != GM_MENU) fail("menu dispatch");
         if (card_route == 3) {
+            if (recovery.first) sample_recovery(route_last, 0, true);
+            ++visit;
             if (gm_GetPreviousGameMode() != GM_TITLE && gm_GetPreviousGameMode() != GM_OPENING_MV)
                 fail("live menu source");
             queue_report("MENU timing start", "LIVE main menu");
@@ -1094,9 +1166,16 @@ static void menu_presented(uint64_t now)
         nonzero = movie_audio.nonzero;
     }
     ++menu_frames;
-    if (card_route == 3) live_menu_sample(now);
+    if (card_route == 3) {
+        last_menu = now;
+        live_menu_sample(now);
+    }
     card_buttons = 0;
     if (card_route == 11 || (card_route == 3 && !scripted_menu)) return;
+    if (sweep_done) {
+        if (visit == 1 || menu_frames >= 90) card_buttons = SCE_CTRL_CIRCLE;
+        return;
+    }
     if (menu_frames == 60) memset(&costs, 0, sizeof(costs));
     if (menu_frames > 60 && last_draws == menu_draws) fail("no menu draws");
     last_draws = menu_draws;
@@ -1170,6 +1249,11 @@ static void menu_presented(uint64_t now)
                  names[i], samples[i].count, (unsigned long long)samples[i].us,
                  samples[i].worst, samples[i].over20, samples[i].frame, samples[i].slow30, samples[i].upload);
         report(line);
+    }
+    if (scripted_menu) {
+        sweep_done = true;
+        card_buttons = SCE_CTRL_CIRCLE;
+        return;
     }
     AIReset();
     report("NATIVE PASS menu navigation");
@@ -1327,6 +1411,7 @@ void test_presented(uint64_t now)
             return;
         }
         if (card_route == 3 && menu_frames) {
+            begin_recovery(now);
             menu_frames = 0;
             menu_title_end = menu_first_draw = 0;
             route_last = 0;
@@ -1349,7 +1434,8 @@ void test_presented(uint64_t now)
             uint64_t delta = now - route_last;
             static unsigned last_draws;
             if (card_route == 3 && (movie_draws || live_start)) {
-                live_sample(now, delta);
+                if (recovery.first) sample_recovery(now, delta, false);
+                else live_sample(now, delta);
                 if (probe_requested && live_start && presents - live_start == 60)
                     title_probe = true;
                 if (live_start && presents - live_start == 600 && title_draws && background_draws)
@@ -1393,6 +1479,7 @@ void test_presented(uint64_t now)
         }
         if (skip_start && !live_start && presents - skip_start < 2) card_buttons = SCE_CTRL_START;
         if (scripted_menu && live_start && presents - live_start == 600) card_buttons = SCE_CTRL_START;
+        if (sweep_done && visit == 1 && !recovery.first) card_buttons = SCE_CTRL_START;
         if (card_route == 10 && demo_start && demo_frames >= 60 && demo_frames < 62)
             card_buttons = SCE_CTRL_START;
         unsigned press = route_capture ? 48 : 152;

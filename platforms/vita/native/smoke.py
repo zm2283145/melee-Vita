@@ -584,8 +584,25 @@ def launch(args, root, data, command, env, mode, route):
                     if not args.live_menu:
                         print(*lines, sep="\n")
                         return 0
-                    if "LIVE main menu" not in lines:
-                        reason = "missing live menu"
+                    if lines.count("LIVE main menu") != 2:
+                        reason = "missing repeated live menu visit"
+                        break
+                    reason = None
+                    for visit in (1, 2):
+                        def samples(label):
+                            return [dict(re.findall(r"(\w+)=(\d+)", line)) for line in lines
+                                    if line.startswith(f"TITLE {label} visit={visit} ")]
+                        exits, first, recovery = samples("RETURN"), samples("FIRST"), samples("RECOVERY")
+                        if (len(exits) != 1 or int(exits[0]["exit_us"]) <= 0
+                                or int(exits[0]["scanout_us"]) > int(exits[0]["exit_us"])
+                                or len(first) != 1 or int(first[0]["background"]) == 0
+                                or first[0]["background"] != first[0]["reduced"]
+                                or not recovery or int(recovery[-1]["elapsed_us"]) < 3000000
+                                or any(int(r["frames"]) < 1 or int(r["partial"]) for r in recovery)
+                                or sum(int(r["us"]) for r in recovery) != int(recovery[-1]["elapsed_us"])):
+                            reason = f"invalid title recovery visit {visit}"
+                            break
+                    if reason:
                         break
                     if not any(re.search(r"\bpipelined=[1-9]\d* gpu_wait_us=\d+", row)
                                for row in lines if row.startswith("TITLE CPU ")):

@@ -63,6 +63,7 @@ void vita_prepare_archive(u32* words, size_t size)
 
 #ifdef DIRECT_NOTICE
 #include "notice.h"
+#include "display_copy.h"
 #include <psp2/kernel/processmgr.h>
 #include <melee/ef/types.h>
 #include <melee/gr/types.h>
@@ -1035,7 +1036,13 @@ void vita_notice_camera(HSD_Archive* archive)
 #endif
     HSD_CameraDescPerspective* title = HSD_ArchiveGetPublicAddress(archive, "ScTitle_cam_int1_camera");
     if (title) {
+#ifdef DIRECT_NOTICE
+        uint64_t before = sceKernelGetProcessTimeWide();
+#endif
         title_scene(archive, title);
+#ifdef DIRECT_NOTICE
+        if (title_return.start) title_return.archive += sceKernelGetProcessTimeWide() - before;
+#endif
         return;
     }
     SceneDesc* scene = HSD_ArchiveGetPublicAddress(archive, "ScNtcCommon_scene_data");

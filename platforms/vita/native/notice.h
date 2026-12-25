@@ -7,6 +7,7 @@
 void notice_init(void);
 extern int card_route;
 void live_title(void);
+void live_menu_exit(void);
 void card_log(const char* operation, int raw, int result);
 void notice_black(void);
 void notice_movie(HSD_SObj* sprite);
@@ -32,7 +33,7 @@ bool stage_texture_ready(HSD_TObj* texture);
 void menu_queue_texture(HSD_ImageDesc* image, struct _HSD_TObjDesc* texture);
 void menu_warm_texture(void);
 void title_release(void);
-void title_begin(bool overlap);
+void title_begin(bool overlap, bool standalone);
 void title_resolve(void);
 extern bool title_probe;
 void title_measure(void);

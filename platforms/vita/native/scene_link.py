@@ -427,6 +427,8 @@ def direct_notice(root, main):
     if len(leaves) != 18:
         raise ValueError(f"unexpected menu leaves: {leaves}")
     adapt(menu, [
+        ("        data->pending_mode = GM_TITLE;",
+         "        live_menu_exit();\n        data->pending_mode = GM_TITLE;"),
         # Leave unlinked screens disabled before they can change scene state.
         ("    if (inputs_trigger & PAD_BUTTON_A) {", """    int kind = mn_804A04F0.cur_menu;
     int selection = mn_804A04F0.hovered_selection;

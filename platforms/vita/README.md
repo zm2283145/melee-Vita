@@ -62,7 +62,8 @@ harness stops after 600 title presentations (150-second timeout). Use
 and the ISO under `ux0:data/melee`. It requires natural playback unless
 `--live-start` requests Start after 60 movie draws and checks the skip.
 `--live-menu` adds a second Start after 600 title presentations and runs
-the navigation sweep below on the same live route.
+the navigation sweep below on the same live route. It returns to the title,
+reopens the menu and returns again, checking both recovery periods.
 `--card-route yes`, `no` and `error` replay buttons
 before PAD mapping. No declines creation, retries from the warning, then
 continues without saving. Error opens a missing file without create flags.
@@ -122,8 +123,8 @@ The backdrop fence retires both scenes before bank reuse and
 before the foreground samples the new surface. `backdrop_wait_us` includes
 any outstanding previous-frame work at that fence, not just background cost.
 The offscreen probe keeps its vertices until all replays finish.
-`probe_us` samples the remaining final-scene GXM wait after submission
-every 180 frames with title geometry. `TITLE CPU` reports submission time
+Only `--title-probe` forces a final-scene GXM wait for `probe_us`.
+`TITLE CPU` reports submission time
 in microseconds, not fragment time. GXM markers identify the background,
 bands, glow, lettering and HUD for a GPU profiler. Capture runs still
 finish rendering and presentation before reading the framebuffer.
@@ -219,7 +220,15 @@ windows when timing one menu. `finish` includes `backdrop_wait_us` and
 `gpu_wait_us` (a separate frame-start wait when overlap is unavailable).
 Compare their sum and `swap` across builds, not just the frame-start wait.
 The live menu leaves scanout queued until teardown. `probe_us` excludes the
-earlier backdrop wait. Returning from the menu starts a new title window.
+earlier backdrop wait. The live route keeps the two standalone backdrop
+surfaces across scene changes, but releases scene textures after retirement.
+
+`TITLE RETURN` measures Back to the first completed title presentation.
+`gap_us` starts at the last menu presentation instead. `read_us` can overlap
+archive processing; do not add the two. `TITLE FIRST` describes that first
+draw. Each visit then reports `TITLE RECOVERY` and `TITLE COST` in roughly
+one-second windows for three seconds, separate from steady title timing.
+An early menu reentry ends the current window with `partial=1`.
 
 Periodic live title and menu rows are written in pairs on a worker.
 `prev_write_us` measures the previous pair's file I/O, not time to subtract

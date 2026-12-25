@@ -12,6 +12,13 @@ struct FrameCosts {
     uint64_t draw, finish, copy, clear, scan, overlay, submit, wait, audio, output;
 };
 extern struct FrameCosts costs;
+#ifdef DIRECT_NOTICE
+struct TitleReturn {
+    uint64_t start;
+    unsigned drain, release, reads, bytes, read_us, archive, scanout;
+};
+extern struct TitleReturn title_return;
+#endif
 #define MARK(name) uint64_t name = sceKernelGetProcessTimeWide()
 #define CHARGE(field, start) (costs.field += sceKernelGetProcessTimeWide() - (start))
 void test_presented(uint64_t now);

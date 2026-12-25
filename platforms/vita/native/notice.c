@@ -381,7 +381,7 @@ void notice_begin(void)
     started = sceKernelGetProcessTimeWide();
     if (menu_active && !menu_first_draw) menu_first_draw = started;
     objects = glyphs = 0;
-    title_begin(pipeline);
+    title_begin(pipeline, card_route == 3 && mark_texture && !movie_frame);
     vita2d_clear_screen();
 }
 
@@ -706,7 +706,7 @@ void notice_present(void)
     vita2d_end_drawing();
     bool overlap = card_route == 3 && (movie_frame || mark_texture || menu_active);
     if (!overlap) vita2d_wait_rendering_done();
-    else if ((opening_times.layers || menu_active) && frames % 180 == 0) {
+    else if (title_probe && opening_times.layers) {
         uint64_t probe = sceKernelGetProcessTimeWide();
         vita2d_wait_rendering_done();
         opening_times.probe = sceKernelGetProcessTimeWide() - probe;
@@ -720,6 +720,11 @@ void notice_present(void)
         queued = true;
         queued_geometry = opening_times.reduced_passes != 0;
     } else CHECK(!sceGxmDisplayQueueFinish());
+    if (title_return.start && !menu_active && opening_times.layers) {
+        uint64_t before = sceKernelGetProcessTimeWide();
+        retire_frame();
+        title_return.scanout = sceKernelGetProcessTimeWide() - before;
+    }
     if (title_probe && opening_times.background) {
         retire_frame();
         title_measure();
@@ -744,11 +749,17 @@ void notice_present(void)
 
 void notice_finish(void)
 {
+    uint64_t before = sceKernelGetProcessTimeWide();
     retire_frame();
+    uint64_t drained = sceKernelGetProcessTimeWide();
     if (!movie_frame && mark_texture) close_title();
     if (menu_active) {
         title_release();
         menu_active = 0;
+        if (title_return.start) {
+            title_return.drain = drained - before;
+            title_return.release = sceKernelGetProcessTimeWide() - drained;
+        }
     }
     if (!card_route) CHECK(frames == 278 && objects && glyphs && loaded == 13);
     // GM_MENU reloads the card icon after the previous scene heap is gone.

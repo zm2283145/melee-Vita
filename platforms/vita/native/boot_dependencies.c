@@ -654,7 +654,7 @@ static const unsigned menu_capture_frames[] = {60, 330, 390, 510, 570, 990, 1050
 static struct FrameCosts menu_entry_costs;
 static void capture_choice(unsigned age)
 {
-    if (route_capture >= 25) {
+    if (route_capture >= 25 && card_route != 12) {
         if (menu_frames < menu_capture_frames[route_capture - 25]) return;
     }
     if (route_capture >= 20) {
@@ -678,6 +678,7 @@ static void capture_choice(unsigned age)
     FILE* out = fopen(path, "wb");
     if (!out || fwrite(fb.base, 960 * 544 * 4, 1, out) != 1 || fclose(out))
         fail("choice capture");
+    if (card_route == 12) return;
     AIReset();
     if (route_capture >= 25) {
         snprintf(path, sizeof(path), "CAPTURE menu=%u selection=%u frame=%u",
@@ -690,6 +691,99 @@ static void capture_choice(unsigned age)
     report(route_capture >= 25 ? "NATIVE PASS menu image" :
            route_capture >= 20 ? "NATIVE PASS movie image" : "NATIVE PASS card image");
     sceKernelExitProcess(0);
+}
+
+int test_css_right;
+unsigned test_css_back_ticks;
+static unsigned css_selection;
+static const unsigned css_modes[] = {
+    GM_VS, GM_STAMINA_VS, GM_SUPER_SUDDEN_DEATH_VS, GM_GIANT_VS, GM_TINY_VS,
+    GM_INVISIBLE_VS, GM_CAMERA_VS, GM_SINGLE_BUTTON_VS, GM_LIGHTNING_VS, GM_SLOMO_VS,
+    GM_TRAINING, GM_TARGET_TEST, GM_HOME_RUN_CONTEST,
+};
+
+static void css_presented(uint64_t now)
+{
+    extern float test_css_cursor_x(void);
+    static unsigned frames, returned, draws;
+    static uint64_t previous, first, worst;
+    static float start_x;
+    unsigned mode = css_modes[css_selection];
+    unsigned menu = css_selection ? MENU_KIND_SPECIAL : MENU_KIND_VS;
+    unsigned selection = css_selection ? css_selection : SEL_VS_MELEE;
+    if (mode == GM_TRAINING) {
+        menu = MENU_KIND_1P;
+        selection = SEL_1P_TRAINING;
+    } else if (mode == GM_TARGET_TEST || mode == GM_HOME_RUN_CONTEST) {
+        menu = MENU_KIND_STADIUM;
+        selection = mode == GM_TARGET_TEST ? SEL_STADIUM_TARGET : SEL_STADIUM_HOMERUN;
+    }
+    card_buttons = 0;
+    test_css_right = 0;
+    if (menu_active == CharacterSelect) {
+        if (gm_GetCurrentGameMode() != mode || gm_GetPreviousGameMode() != GM_MENU)
+            fail("character select dispatch");
+        if (++frames == 1) {
+            char line[64];
+            snprintf(line, sizeof(line), "CSS mode=%u GS_CSS selection=%u entry_us=%u",
+                     mode, selection, (unsigned)(now - previous));
+            report(line);
+        }
+        if (frames == 30) first = now;
+        if (!route_capture && frames > 30 && frames <= 120) {
+            if (now - previous > worst) worst = now - previous;
+            if (frames == 120) {
+                char line[96];
+                snprintf(line, sizeof(line), "CSS intervals=90 us=%u worst_us=%u",
+                         (unsigned)(now - first), (unsigned)worst);
+                report(line);
+            }
+        }
+        if (route_capture && frames >= 96 && frames <= 102) capture_choice(0);
+        if (frames == 60) {
+            draws = menu_draws;
+            start_x = test_css_cursor_x();
+        }
+        if (frames >= 60 && frames < 72) test_css_right = 1;
+        if (frames == 90) {
+            if (draws == menu_draws || !(test_css_cursor_x() > start_x + 1))
+                fail("CSS cursor movement or drawing");
+            report("CSS player one moved right");
+        }
+        if (frames >= 120 && frames < 160) card_buttons = SCE_CTRL_CIRCLE;
+        if (frames > 240) fail("CSS hold B timeout");
+    } else if (frames) {
+        if (++returned < 60) return;
+        char line[112];
+        snprintf(line, sizeof(line), "CSS presents=%u back_ticks=%u mode=%u previous=%u menu=%u selection=%u",
+                 frames, test_css_back_ticks, gm_GetCurrentGameMode(), gm_GetPreviousGameMode(),
+                 mn_804A04F0.cur_menu, mn_804A04F0.hovered_selection);
+        report(line);
+        if (test_css_back_ticks <= 30 || gm_GetCurrentGameMode() != GM_MENU || gm_GetPreviousGameMode() != mode ||
+            mn_804A04F0.cur_menu != menu || mn_804A04F0.hovered_selection != selection)
+            fail("character select return");
+        report("NATIVE PASS character select return");
+        sceKernelExitProcess(0);
+    } else {
+        ++menu_frames;
+        unsigned confirm = css_selection ? 7 + css_selection : 4;
+        if (menu == MENU_KIND_1P) confirm = 4;
+        if (menu == MENU_KIND_STADIUM) confirm = 6 + selection;
+        unsigned step = menu_frames / 60;
+        if (step >= 2 && step <= confirm && menu_frames % 60 < 3) {
+            if (step == confirm && menu_frames % 60 == 0 &&
+                (mn_804A04F0.cur_menu != menu || mn_804A04F0.hovered_selection != selection))
+                fail("CSS menu selection");
+            if (menu == MENU_KIND_1P)
+                card_buttons = step == 3 ? SCE_CTRL_UP : SCE_CTRL_CROSS;
+            else if (menu == MENU_KIND_STADIUM)
+                card_buttons = step == 2 || step == 5 || step == confirm ? SCE_CTRL_CROSS : SCE_CTRL_DOWN;
+            else
+                card_buttons = step == 3 || step == 6 || step == confirm ? SCE_CTRL_CROSS : SCE_CTRL_DOWN;
+        }
+        if (step > confirm + 2) fail("CSS entry timeout");
+    }
+    previous = now;
 }
 
 static void menu_presented(uint64_t now)
@@ -970,7 +1064,8 @@ void test_presented(uint64_t now)
 #ifdef DIRECT_NOTICE
     if (card_route) {
         if (menu_active) {
-            menu_presented(now);
+            if (card_route == 12) css_presented(now);
+            else menu_presented(now);
             return;
         }
         unsigned age = presents - since;
@@ -1032,7 +1127,7 @@ void test_presented(uint64_t now)
             report(card_route >= 10 ? "MENU opening Start" : "DEMO opening Start");
         }
         if (skip_start && presents - skip_start < 2) card_buttons = SCE_CTRL_START;
-        if (card_route == 10 && demo_start && demo_frames >= 60 && demo_frames < 62)
+        if ((card_route == 10 || card_route == 12) && demo_start && demo_frames >= 60 && demo_frames < 62)
             card_buttons = SCE_CTRL_START;
         unsigned press = route_capture ? 48 : 152;
         if (card_route == 2 && decision == 5 && age >= 8 && age < 14)
@@ -1195,10 +1290,15 @@ int main(int argc, char** argv)
         card_route = fgetc(route);
         route_capture = fgetc(route);
         vita_cpu3 = fgetc(route) == 1;
-        if (route_capture != 0 && route_capture != 7 && route_capture != 8 &&
+        if (card_route == 12) {
+            css_selection = fgetc(route);
+            if (css_selection >= ARRAY_SIZE(css_modes)) fail("CSS mode selection");
+        }
+        if (card_route == 12 ? (route_capture != 0 && route_capture != 36) :
+            route_capture != 0 && route_capture != 7 && route_capture != 8 &&
             route_capture != 19 && (route_capture < 20 || route_capture >= 25 + (int)ARRAY_SIZE(menu_capture_frames)))
             fail("card image route");
-        if (card_route < 0 || card_route > 11 || fclose(route)) fail("card route");
+        if (card_route < 0 || card_route > 12 || fclose(route)) fail("card route");
     }
 #endif
     vita_launch(argc, argv);

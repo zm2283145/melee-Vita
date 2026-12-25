@@ -34,9 +34,9 @@ typedef struct {
     int background;
 } Model;
 
-static Point points[8192];
+static Point points[10045];
 static struct { unsigned first, count; SceGxmPrimitiveType type; } parts[1024];
-static Model models[163];
+static Model models[409];
 int menu_active;
 unsigned menu_draws;
 unsigned menu_archive_us, menu_upload_us;
@@ -124,6 +124,12 @@ void title_mesh(HSD_Archive* a, HSD_PObjDesc* poly, int background)
                     CHECK(attr->stride == 12 && attr->comp_type == GX_F32);
                     v->pos = (Vec3){scalar(src), scalar(src + 4), scalar(src + 8)};
                 } else {
+                    if (menu_active == CharacterSelect && attr->attr == GX_VA_TEX0 &&
+                        attr->stride == 2 && attr->comp_type == GX_U8) {
+                        v->uv[0][0] = src[0] * unit;
+                        v->uv[0][1] = src[1] * unit;
+                        continue;
+                    }
                     CHECK((attr->attr == GX_VA_TEX0 || attr->attr == GX_VA_TEX1) &&
                           attr->stride == 4 && (attr->comp_type == GX_U16 || attr->comp_type == GX_S16));
                     float* uv = v->uv[attr->attr - GX_VA_TEX0];
@@ -142,7 +148,7 @@ static struct {
     const void* data;
     unsigned w, h, format, wrap, palette;
     vita2d_texture* texture;
-} images[317 + 59];
+} images[1842];
 static unsigned image_count;
 static struct {
     HSD_ImageDesc* image;
@@ -272,6 +278,11 @@ void menu_warm_texture(void)
     menu_upload_us += sceKernelGetProcessTimeWide() - start;
 }
 
+static HSD_Tlut* current_lut(HSD_TObj* t)
+{
+    return t->tlut_no == (u8)-1 ? t->tlut : t->tluttbl[t->tlut_no];
+}
+
 static vita2d_texture* menu_texture(HSD_TObj* t, unsigned palette)
 {
     unsigned wrap = t->wrap_s | t->wrap_t << 2;
@@ -280,8 +291,9 @@ static vita2d_texture* menu_texture(HSD_TObj* t, unsigned palette)
     uint64_t start = sceKernelGetProcessTimeWide();
     HSD_TObjDesc desc = {.wrap_s = t->wrap_s, .wrap_t = t->wrap_t};
     HSD_TlutDesc lut;
-    if (t->tlut) {
-        lut = (HSD_TlutDesc){.lut = t->tlut->lut, .fmt = t->tlut->fmt, .n_entries = t->tlut->n_entries};
+    HSD_Tlut* selected = current_lut(t);
+    if (selected) {
+        lut = (HSD_TlutDesc){.lut = selected->lut, .fmt = selected->fmt, .n_entries = selected->n_entries};
         desc.tlutdesc = &lut;
     }
     load_texture(t->imagedesc, &desc, palette);
@@ -422,15 +434,25 @@ static GXColor menu_tint(HSD_MObj* mat, GXColor color, Mtx view, Mtx* joints,
                     shade[k] += ((u8*)&mat->mat->ambient)[k] * ((u8*)&l->color)[k] / 65025.f;
                 continue;
             }
-            CHECK(l->position && l->u.point.dist_func == GX_DA_STEEP);
+            int infinite = (l->flags & LOBJ_TYPE_MASK) == LOBJ_INFINITE;
+            CHECK(l->position && (infinite || l->u.point.dist_func == GX_DA_STEEP));
             Vec3 p;
-            C_MTXMultVec(view, &l->position->pos, &p);
-            float x = p.x-center.x, y = p.y-center.y, z = p.z-center.z;
+            if (infinite) C_MTXMultVecSR(view, &l->position->pos, &p);
+            else {
+                C_MTXMultVec(view, &l->position->pos, &p);
+                p.x -= center.x;
+                p.y -= center.y;
+                p.z -= center.z;
+            }
+            float x = p.x, y = p.y, z = p.z;
             float d2 = x*x + y*y + z*z;
             if (!length || !d2) continue;
             float dot = (x*normal.x + y*normal.y + z*normal.z)/(length*sqrtf(d2));
-            float br = l->u.point.ref_br, dist = l->u.point.ref_dist;
-            float intensity = saturate(dot)/(1 + d2*(1-br)/(br*dist*dist));
+            float intensity = saturate(dot);
+            if (!infinite) {
+                float br = l->u.point.ref_br, dist = l->u.point.ref_dist;
+                intensity /= 1 + d2*(1-br)/(br*dist*dist);
+            }
             for (int k = 0; k < 3; ++k) shade[k] += intensity*((u8*)&l->color)[k]/255.f;
         }
     }
@@ -492,13 +514,14 @@ void menu_draw_object(HSD_DObj* object, Mtx view, Mtx model, float sx, float sy,
                         t->mtx[1][0]*uv[0] + t->mtx[1][1]*uv[1] + t->mtx[1][3]};
                 }
                 unsigned active = t->tev ? t->tev->active : 0;
-                unsigned palette = menu_palette(t->tlut ? t->tlut->lut : NULL, t->imagedesc->format, active);
-                int mix = (active & TOBJ_TEVREG_ACTIVE_COLOR_TEV) && !t->next && t == mat->tobj &&
+                HSD_Tlut* lut = current_lut(t);
+                unsigned palette = menu_palette(lut ? lut->lut : NULL, t->imagedesc->format, active);
+                int mix = !lut && (active & TOBJ_TEVREG_ACTIVE_COLOR_TEV) && !t->next && t == mat->tobj &&
                           !(mat->rendermode & RENDER_VERTEX) &&
                           (t->tev->tev0.r != t->tev->konst.r || t->tev->tev0.g != t->tev->konst.g ||
                            t->tev->tev0.b != t->tev->konst.b);
                 if (mix) palette = Raw;
-                if (tobj_alphamap(t) == TEX_ALPHAMAP_NONE && !t->tlut) palette = Opaque;
+                if (tobj_alphamap(t) == TEX_ALPHAMAP_NONE && !lut) palette = Opaque;
                 vita2d_texture* image = menu_texture(t, palette);
                 GXColor ink = base;
                 if (active & TOBJ_TEVREG_ACTIVE_COLOR_TEV) {

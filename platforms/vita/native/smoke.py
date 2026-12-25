@@ -484,7 +484,7 @@ def run(args, root):
         "-B", "Vulkan", "-r", "MLNAT0001",
     ]
     card = data / "MLNAT0001-card"
-    if args.card_route not in ("opening", "demo", "demo-full", "menu", "menu-live", "restart"):
+    if args.card_route not in ("opening", "demo", "demo-full", "menu", "menu-live", "menu-css", "restart"):
         return launch(args, root, data, command, env, mode, args.card_route)
     if args.card_route != "restart":
         saved = Path(__file__).resolve().parents[3] / "build-vita" / "native" / "opening-card"
@@ -517,7 +517,7 @@ def run(args, root):
         if launch(args, root, data, command, env, mode, route):
             return 1
         after = {p.name: p.read_bytes() for p in card.iterdir()}
-        if route in ("menu", "menu-live"):
+        if route in ("menu", "menu-live", "menu-css"):
             # mnMain_Scene_OnEnter marks power time dirty. Only the disposable
             # copy may be updated by the original autosave.
             if before != {p.name: p.read_bytes() for p in saved.iterdir()}:
@@ -540,7 +540,12 @@ def launch(args, root, data, command, env, mode, route):
             image_id = 20 + MOVIE_IMAGES.index(args.movie_image)
         if args.menu_image and route == "menu":
             image_id = 25 + MENU_IMAGES.index(args.menu_image)
-        (data / "MLNAT0001.route").write_bytes(bytes([CARD_ROUTES.index(route), image_id, args.cpu3]))
+        if route == "menu-css" and args.css_image:
+            image_id = 36
+        request = bytes([CARD_ROUTES.index(route), image_id, args.cpu3])
+        if route == "menu-css":
+            request += bytes([CSS_MODES.index(args.css_mode)])
+        (data / "MLNAT0001.route").write_bytes(request)
     target = ("Battlefield" if args.iso else "pixels", "textured", "reflections",
               "background", "animated", "giga-bowser", "giga-idle", "giga-walk", "match")[mode]
     if args.jab:
@@ -569,6 +574,8 @@ def launch(args, root, data, command, env, mode, route):
                             expected = "NATIVE PASS demo collision setup"
                         if route == "menu":
                             expected = "NATIVE PASS menu image" if image_id else "NATIVE PASS menu navigation"
+                        if route == "menu-css":
+                            expected = "NATIVE PASS character select return"
                         if args.movie_image and image_id:
                             expected = "NATIVE PASS movie image"
                         if (status or not lines or lines[-1] != expected
@@ -616,7 +623,9 @@ def launch(args, root, data, command, env, mode, route):
                                    for i in range((y*960+365)*4, (y*960+595)*4, 4)) < 2000:
                                 reason = "dim title wordmark"
                                 break
-                        if args.menu_image:
+                        if args.css_image:
+                            save_scanout(args.vpk.with_name(f"{args.css_mode}-css.png"), image.read_bytes())
+                        elif args.menu_image:
                             pixels = image.read_bytes()
                             save_scanout(args.vpk.with_name(f"menu-{args.menu_image}.png"), pixels)
                             reason = check_menu_frame(pixels, args.menu_image)
@@ -719,9 +728,11 @@ def launch(args, root, data, command, env, mode, route):
     return 1
 
 
-CARD_ROUTES = ("capture", "yes", "no", "live", "error", "seed", "load", "corrupt", "demo", "demo-full", "menu", "menu-live")
+CARD_ROUTES = ("capture", "yes", "no", "live", "error", "seed", "load", "corrupt", "demo", "demo-full", "menu", "menu-live", "menu-css")
 MENU_IMAGES = ("main", "selected", "vs", "special-preview", "special", "single-button", "lightning", "slomo",
                "main-80", "main-100", "main-120")
+CSS_MODES = ("vs", "stamina", "sudden-death", "giant", "tiny", "invisible", "fixed-camera",
+             "single-button", "lightning", "slomo", "training", "target-test", "home-run")
 MOVIE_IMAGES = ("video", "mark", "model", "slide", "title")
 
 if __name__ == "__main__":
@@ -753,6 +764,8 @@ if __name__ == "__main__":
     parser.add_argument("--card-images", action="store_true", help="separate untimed Yes/No/error capture run")
     parser.add_argument("--movie-image", choices=MOVIE_IMAGES, help="untimed opening capture")
     parser.add_argument("--menu-image", choices=MENU_IMAGES, help="untimed menu capture")
+    parser.add_argument("--css-image", action="store_true", help="capture VS character select after cursor movement")
+    parser.add_argument("--css-mode", choices=CSS_MODES, default="vs")
     parser.add_argument("--cpu3", action="store_true", help="request CPU3 for the native PCM worker if available")
     args = parser.parse_args()
     args.boot_dependencies |= args.boot_dispatch
@@ -762,7 +775,9 @@ if __name__ == "__main__":
         parser.error("--movie-image requires opening or yes without --card-images")
     if args.menu_image and args.card_route != "menu":
         parser.error("--menu-image requires --card-route menu")
-    if args.cpu3 and (args.card_route == "capture" or args.card_images or args.movie_image or args.menu_image):
+    if (args.css_image or args.css_mode != "vs") and args.card_route != "menu-css":
+        parser.error("CSS options require --card-route menu-css")
+    if args.cpu3 and (args.card_route == "capture" or args.card_images or args.movie_image or args.menu_image or args.css_image):
         parser.error("--cpu3 requires a live or timed card route")
     if args.card_images and args.card_route not in ("yes", "no", "error"):
         parser.error("--card-images requires a scripted card route")

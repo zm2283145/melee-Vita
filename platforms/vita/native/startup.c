@@ -431,6 +431,8 @@ u32 PADRead(PADStatus* pads)
     SceCtrlData pad = sample;
 #ifdef DIRECT_NOTICE
     extern unsigned card_buttons;
+    extern int test_css_right;
+    if (test_css_right) pad.lx = 255;
     pad.buttons |= card_buttons;
 #endif
     static const struct { u32 key; u16 button; } map[] = {

@@ -138,8 +138,14 @@ disposable card; the harness checks the retained save stays unchanged.
 `--card-route menu-live` skips the movie but leaves Start and menu input
 to the player. Use the D-pad, Cross to confirm and Circle to go back.
 The harness timeout still applies. This build includes the shared
-`mnmain` screens, not separate screens such as Rules, Name Entry or
-character select. Unsupported destinations stop the probe.
+`mnmain` screens and the first character-select state of the linked modes.
+Rules, Name Entry and stage selection stop the probe.
+
+Use `--card-route menu-css` for the VS Melee character-select round trip.
+`--css-mode` selects another route (see `--help`). The probe moves the
+P1 cursor right, holds B through the original exit timer and checks the
+return menu and row. `--css-image` captures the screen after movement
+instead of measuring its 90 presentation intervals.
 
 The renderer reads the background, panel, controls and cursor trees from
 `MnMaAll.usd`. It blends envelope matrices, applies animated image and

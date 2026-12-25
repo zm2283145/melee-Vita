@@ -650,12 +650,12 @@ void test_save_time(int done)
 }
 
 static unsigned menu_frames;
+static const unsigned menu_capture_frames[] = {60, 330, 390, 510, 570, 990, 1050, 1110};
 static struct FrameCosts menu_entry_costs;
 static void capture_choice(unsigned age)
 {
     if (route_capture >= 25) {
-        static const unsigned targets[] = {60, 330, 390};
-        if (menu_frames < targets[route_capture - 25]) return;
+        if (menu_frames < menu_capture_frames[route_capture - 25]) return;
     }
     if (route_capture >= 20) {
         static unsigned reads;
@@ -700,6 +700,16 @@ static void menu_presented(uint64_t now)
         {MENU_KIND_VS, SEL_VS_MELEE, SCE_CTRL_DOWN},
         {MENU_KIND_VS, SEL_VS_TOURNAMENT, SCE_CTRL_DOWN},
         {MENU_KIND_VS, SEL_VS_SPECIAL, SCE_CTRL_CROSS},
+        {MENU_KIND_SPECIAL, SEL_SPECIAL_VS_CAMERA, SCE_CTRL_DOWN},
+        {MENU_KIND_SPECIAL, SEL_SPECIAL_VS_STAMINA, SCE_CTRL_DOWN},
+        {MENU_KIND_SPECIAL, SEL_SPECIAL_VS_SUDDEN_DEATH, SCE_CTRL_DOWN},
+        {MENU_KIND_SPECIAL, SEL_SPECIAL_VS_GIANT, SCE_CTRL_DOWN},
+        {MENU_KIND_SPECIAL, SEL_SPECIAL_VS_TINY, SCE_CTRL_DOWN},
+        {MENU_KIND_SPECIAL, SEL_SPECIAL_VS_INVISIBLE, SCE_CTRL_DOWN},
+        {MENU_KIND_SPECIAL, SEL_SPECIAL_VS_FIXED_CAMERA, SCE_CTRL_DOWN},
+        {MENU_KIND_SPECIAL, SEL_SPECIAL_VS_SINGLE_BUTTON, SCE_CTRL_DOWN},
+        {MENU_KIND_SPECIAL, SEL_SPECIAL_VS_LIGHTNING, SCE_CTRL_DOWN},
+        {MENU_KIND_SPECIAL, SEL_SPECIAL_VS_SLOMO, SCE_CTRL_DOWN},
         {MENU_KIND_SPECIAL, SEL_SPECIAL_VS_CAMERA, SCE_CTRL_CIRCLE},
         {MENU_KIND_VS, SEL_VS_SPECIAL, SCE_CTRL_CIRCLE},
         {MENU_KIND_MAIN, SEL_MAIN_VS, SCE_CTRL_DOWN},
@@ -1186,7 +1196,7 @@ int main(int argc, char** argv)
         route_capture = fgetc(route);
         vita_cpu3 = fgetc(route) == 1;
         if (route_capture != 0 && route_capture != 7 && route_capture != 8 &&
-            route_capture != 19 && (route_capture < 20 || route_capture > 27))
+            route_capture != 19 && (route_capture < 20 || route_capture >= 25 + (int)ARRAY_SIZE(menu_capture_frames)))
             fail("card image route");
         if (card_route < 0 || card_route > 11 || fclose(route)) fail("card route");
     }

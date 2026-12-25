@@ -341,6 +341,15 @@ def check_menu_frame(frame, state):
         return [sum(frame[4 * (960 * row + col) + c] for row in range(y, y + 8)
                     for col in range(x, x + 8)) // 64 for c in range(3)]
 
+    if state in ("special", "single-button", "lightning", "slomo"):
+        for row, y in enumerate((117, 151, 185, 219, 254, 289, 324, 359, 394, 431), 1):
+            # Count label or highlight ink, excluding the gold plate borders.
+            ink = sum(frame[i] > 130 and frame[i+1] > 90 and frame[i+2] < 100
+                      for line in range(y - 8, y + 9)
+                      for i in range(4 * (960 * line + 280), 4 * (960 * line + 430), 4))
+            if ink < 150:
+                return f"missing Special Melee row {row}"
+        return None
     if state not in ("main", "selected"):
         return None
     one, vs = patch(279, 160), patch(228, 216)
@@ -562,7 +571,7 @@ def launch(args, root, data, command, env, mode, route):
                             break
                         if not image_id:
                             if route == "menu":
-                                for phase, count in (("warmup", 59), ("idle", 240), ("navigation", 660), ("transition", 1080)):
+                                for phase, count in (("warmup", 59), ("idle", 240), ("navigation", 1260), ("transition", 1080)):
                                     sample = re.search(rf"^MENU {phase} intervals={count} us=(\d+) worst_us=(\d+) over20=(\d+) "
                                                        r"frame=(\d+) slow30_us=(\d+) upload_us=\d+$",
                                                        "\n".join(lines), re.M)
@@ -702,7 +711,7 @@ def launch(args, root, data, command, env, mode, route):
 
 
 CARD_ROUTES = ("capture", "yes", "no", "live", "error", "seed", "load", "corrupt", "demo", "demo-full", "menu", "menu-live")
-MENU_IMAGES = ("main", "selected", "vs")
+MENU_IMAGES = ("main", "selected", "vs", "special-preview", "special", "single-button", "lightning", "slomo")
 MOVIE_IMAGES = ("video", "mark", "model", "slide", "title")
 
 if __name__ == "__main__":

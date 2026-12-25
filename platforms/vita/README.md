@@ -121,12 +121,14 @@ including returns to the parent menus. `entry_us` runs from the last title prese
 to the first menu presentation. The log separates archive conversion and
 first-frame texture uploads from later uploads. The first 60 presentations
 give 59 warmup intervals. The guest then counts
-240 idle intervals, 660 directional navigation intervals and 1080 submenu
+240 idle intervals, 1260 directional navigation intervals and 1080 submenu
 transition intervals. Each button starts a 60-interval window. The 30-frame
 low uses the slowest contiguous 30 intervals within a phase, never joining
 separate visits across a phase change. Audio
 counts cover PCM output, not verification of individual sound effects.
-Use `--menu-image main`, `selected` or `vs` for separate untimed captures.
+Use `--menu-image main`, `selected`, `vs`, `special-preview`, `special`,
+`single-button`, `lightning` or `slomo` for separate untimed captures. The navigation sweep
+checks all ten Special Melee selections and wraps back to Camera Mode.
 Readback affects the live overlay in these images. Use the capture-free
 `MENU` log for timing. The original menu autosaves power time to the
 disposable card; the harness checks the retained save stays unchanged.

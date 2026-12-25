@@ -375,6 +375,8 @@ def direct_notice(root, main):
     if len(leaves) != 18:
         raise ValueError(f"unexpected menu leaves: {leaves}")
     adapt(menu, [
+        # mn_8022A5D0 writes one cursor per option, not one per cursor part.
+        ("    HSD_JObj* spA0[7];", "    HSD_JObj* spA0[ARRAY_SIZE(mn_803EAE68)];"),
         *((call, f'OSPanic(__FILE__, __LINE__, "unlinked screen {call.split("(")[0]}");')
           for call in leaves),
         ("    HSD_FogSet(gobj->hsd_obj);", "    notice_fog(HSD_CObjGetCurrent(), gobj->hsd_obj);"),

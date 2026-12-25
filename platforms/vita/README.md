@@ -59,7 +59,8 @@ The live guest holds the animated title after natural playback or the
 original Start skip, without entering the unfinished demo or menu. The
 harness stops after 600 title presentations (150-second timeout). Use
 `--card-route live-load` for the same guest with the isolated retained card
-and the ISO under `ux0:data/melee`. It requires natural playback.
+and the ISO under `ux0:data/melee`. It requires natural playback unless
+`--live-start` requests Start after 60 movie draws and checks the skip.
 `--card-route yes`, `no` and `error` replay buttons
 before PAD mapping. No declines creation, retries from the warning, then
 continues without saving. Error opens a missing file without create flags.
@@ -97,7 +98,11 @@ window totals every three seconds: phases 1–4 are movie, slide, background
 and held title. `ticks` and `batch` count game updates and the largest
 batch; `packets` and `skipped` count consumed images and bypassed packets.
 `upload` includes color conversion on SceJpeg. The CPU fields are sample
-IDs, not utilization. Exclude `mixed=1` windows at phase or layer changes.
+IDs, not utilization. Exclude `mixed=1` windows for timing, but include
+every window for packet totals. At title entry `VIDEO` reconciles requested
+packets with consumed, skipped and still pending packets. Window counts
+separate first draws (`unique`), draws of the same image (`repeated`),
+images replaced before drawing (`superseded`) and hidden sprite updates.
 Strict non-live tests still decode every packet.
 
 On live runs, game updates overlap the previous render. The next scene
@@ -109,6 +114,17 @@ every 180 frames with title geometry. `TITLE CPU` reports submission time
 in microseconds, not fragment time. GXM markers identify the background,
 bands, glow, lettering and HUD for a GPU profiler. Capture runs still
 finish rendering and presentation before reading the framebuffer.
+
+For a separate diagnostic run, add `--title-probe` to `live-load` or `live`
+(optional fourth route byte: bit 0 probes, bit 1 scripts Start on a retained
+save; omitted means neither). After 60 held-title presentations the guest
+replays one frame's title geometry offscreen at 960x544 without the HUD.
+`TITLE PROBE` masks select foreground (1), sky and gradient (2), and rays
+(4). Compare clear-only (0), individual groups, background (6) and the full
+scene (7) before and after. `total_us` includes CPU submission and the
+remaining GXM wait, not display retirement. The replay stalls presentation;
+use a separate run without the probe for pacing.
+
 At tick 950 the guest checks the 31 joints and 29 draw descriptors created
 by `gmTitle_801A12C4`. This early overlay is removed at tick 974. The test
 checks both rate changes (packets 1250 and 1644), then the original slide

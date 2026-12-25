@@ -485,6 +485,7 @@ unsigned card_buttons;
 static struct GameCache demo_cache;
 static unsigned demo_start;
 static unsigned live_start;
+static bool probe_requested, scripted_start;
 
 void opening_codec(int stage, int code)
 {
@@ -708,6 +709,10 @@ static void add_cost(struct OpeningTimes* t)
     t->ticks += opening_times.ticks;
     t->packets += opening_times.packets;
     t->skipped += opening_times.skipped;
+    t->unique += opening_times.unique;
+    t->repeated += opening_times.repeated;
+    t->superseded += opening_times.superseded;
+    t->hidden += opening_times.hidden;
     t->background += opening_times.background;
     t->bands += opening_times.bands;
     t->glow += opening_times.glow;
@@ -723,6 +728,7 @@ static void live_sample(uint64_t now, unsigned delta)
     static struct OpeningTimes t;
     static uint64_t start, audio;
     static unsigned frames, peak, batch, previous, previous_audio, layers;
+    static unsigned consumed, bypassed;
     unsigned phase = live_start ? 4 : background_draws ? 3 : gm_804D67EC >= 5130 ? 2 : 1;
     bool mixed = phase != previous || layers != opening_times.layers;
     if (!start) {
@@ -730,6 +736,8 @@ static void live_sample(uint64_t now, unsigned delta)
         audio = costs.audio;
     }
     add_cost(&t);
+    consumed += opening_times.packets;
+    bypassed += opening_times.skipped;
     ++frames;
     if (delta > peak) peak = delta;
     if (opening_times.ticks > batch) batch = opening_times.ticks;
@@ -745,6 +753,17 @@ static void live_sample(uint64_t now, unsigned delta)
              (unsigned long long)(costs.audio-audio), blocks-previous_audio, sceKernelGetCpuId(), t.cpu,
              mixed, opening_times.layers, opening_times.probe);
     report(line);
+    if (phase == 4 && previous != 4) {
+        if (consumed + bypassed > movie_packets) fail("movie packet accounting");
+        snprintf(line, sizeof(line), "VIDEO requested=%u consumed=%u skipped=%u pending=%u",
+                 movie_packets, consumed, bypassed, movie_packets - consumed - bypassed);
+        report(line);
+    }
+    if (t.packets || t.repeated) {
+        snprintf(line, sizeof(line), "VIDEO unique=%u repeated=%u superseded=%u hidden=%u requested=%u",
+                 t.unique, t.repeated, t.superseded, t.hidden, movie_packets);
+        report(line);
+    }
     if (t.passes) {
         snprintf(line, sizeof(line), "TITLE CPU us background=%u bands=%u glow=%u lettering=%u hud=%u passes=%u culled=%u",
                  t.background, t.bands, t.glow, t.lettering, t.hud, t.passes, t.culled);
@@ -809,6 +828,9 @@ void test_load_result(int result)
     if (card_route == 5) {
         if (result != LbCardResult_NoFile || *matches) fail("seed defaults");
         *matches = 37;
+    } else if (scripted_start) {
+        if (result != LbCardResult_Ready) fail("live Start requires saved card");
+        loaded = 1;
     } else if (card_route == 6 || card_route == 8 || card_route == 9) {
         if (result != LbCardResult_Ready || *matches != 37) fail("save restoration");
         loaded = 1;
@@ -1034,6 +1056,8 @@ void test_presented(uint64_t now)
             static unsigned last_draws;
             if (card_route == 3 && (movie_draws || live_start)) {
                 live_sample(now, delta);
+                if (probe_requested && live_start && presents - live_start == 60)
+                    title_probe = true;
                 if (live_start && presents - live_start == 600 && title_draws && background_draws)
                     report("LIVE title 600 presentations");
             } else if (last_draws && !demo_start) opening_sample(now, delta);
@@ -1067,10 +1091,10 @@ void test_presented(uint64_t now)
         if (route_capture) capture_choice(age);
         card_buttons = 0;
         static unsigned skip_start;
-        if (card_route == 8 && movie_draws >= 60 && !skip_start) {
+        if ((card_route == 8 || scripted_start) && movie_draws >= 60 && !skip_start) {
             if (!loaded || (visited & (1u << 5))) fail("demo save load");
             skip_start = presents;
-            report("DEMO opening Start");
+            report(scripted_start ? "LIVE opening Start" : "DEMO opening Start");
         }
         if (skip_start && presents - skip_start < 2) card_buttons = SCE_CTRL_START;
         unsigned press = route_capture ? 48 : 152;
@@ -1234,6 +1258,12 @@ int main(int argc, char** argv)
         card_route = fgetc(route);
         route_capture = fgetc(route);
         vita_cpu3 = fgetc(route) == 1;
+        int flags = fgetc(route);
+        if (flags != EOF && flags) {
+            if (flags > 3 || card_route != 3 || route_capture) fail("live diagnostic route");
+            probe_requested = flags & 1;
+            scripted_start = flags & 2;
+        }
         if (route_capture != 0 && route_capture != 7 && route_capture != 8 &&
             route_capture != 19 && (route_capture < 20 || route_capture > 24))
             fail("card image route");

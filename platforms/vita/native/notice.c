@@ -382,6 +382,7 @@ static DVDFileInfo movie_file;
 static unsigned packet_offset, packet_size;
 static tjhandle decoder;
 unsigned movie_packets;
+static unsigned front_packet, displayed_packet;
 enum { MovieAhead = 3 };
 struct MovieSlot {
     vita2d_texture* back;
@@ -444,6 +445,7 @@ void notice_movie_load(int entry, void* header)
         movie.slots[i].back = back;
     }
     movie_packets = 0;
+    front_packet = displayed_packet = 0;
     movie.count = h[7];
     movie.stop = false;
     movie.head = movie.available = movie.wanted = 0;
@@ -567,6 +569,8 @@ static void consume_movie(void)
     opening_times.cpu = slot->cpu;
     ++opening_times.packets;
     opening_times.skipped += slot->skipped;
+    if (front_packet != displayed_packet) ++opening_times.superseded;
+    front_packet = slot->target + 1;
     // The previous presentation has fenced GXM. Only the game advances the front buffer.
     vita2d_texture* old = movie_frame;
     movie_frame = slot->back;
@@ -622,7 +626,11 @@ void notice_movie_close(void)
 void notice_movie(HSD_SObj* s)
 {
     CHECK(s && !s->next && (s->x40 & 0x10));
-    if (s->x40 & 1) return;
+    if (s->x40 & 1) {
+        if (front_packet != displayed_packet) ++opening_times.hidden;
+        displayed_packet = front_packet;
+        return;
+    }
     CHECK(movie_frame && s->x40 == 0x10 && !s->x18);
     // Only the dim backdrop crops active pixels.
     sceGxmSetFrontDepthFunc(vita2d_get_context(), SCE_GXM_DEPTH_FUNC_ALWAYS);
@@ -640,6 +648,9 @@ void notice_movie(HSD_SObj* s)
     vita2d_draw_texture_part_scale(movie_frame, movie_left + s->x10 * movie_scale, s->x14 * movie_scale,
                                    0, MovieTop, 640, MovieHeight, s->x1C * movie_scale, s->x20 * movie_scale);
     ++movie_draws;
+    if (displayed_packet == front_packet) ++opening_times.repeated;
+    else ++opening_times.unique;
+    displayed_packet = front_packet;
 }
 
 void notice_black(void)
@@ -685,6 +696,10 @@ void notice_present(void)
     vita2d_swap_buffers();
     if (overlap) queued = true;
     else CHECK(!sceGxmDisplayQueueFinish());
+    if (title_probe && opening_times.background) {
+        retire_frame();
+        title_measure();
+    }
     CHARGE(submit, swap);
     ++frames;
     if (card_route || frames <= 272) {

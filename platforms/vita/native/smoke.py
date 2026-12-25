@@ -488,6 +488,18 @@ def run(args, root):
     return 0
 
 
+def title_probe_complete(lines):
+    rows = [re.fullmatch(r"TITLE PROBE groups=(\d+) passes=(\d+) submit_us=(\d+) wait_us=(\d+) total_us=(\d+)", line)
+            for line in lines if line.startswith("TITLE PROBE ")]
+    if len(rows) != 7 or not all(rows):
+        return False
+    groups, passes, submit, wait, total = zip(*(map(int, row.groups()) for row in rows))
+    full, clear, foreground, sky, rays, background, repeat = passes
+    return (groups == (7, 0, 1, 2, 4, 6, 7) and clear == 0 and min(foreground, sky, rays) > 0
+            and full == repeat == foreground + background and background == sky + rays
+            and all(a + b == c > 0 for a, b, c in zip(submit, wait, total)))
+
+
 def launch(args, root, data, command, env, mode, route):
     marker = data / "MLNAT0001.txt"
     marker.unlink(missing_ok=True)
@@ -495,7 +507,8 @@ def launch(args, root, data, command, env, mode, route):
         image_id = {"yes": 7, "no": 19, "error": 8}[route] if args.card_images else 0
         if args.movie_image and route != "seed":
             image_id = 20 + MOVIE_IMAGES.index(args.movie_image)
-        (data / "MLNAT0001.route").write_bytes(bytes([CARD_ROUTES.index(route), image_id, args.cpu3]))
+        flags = args.title_probe | (args.live_start << 1) if route == "live" else 0
+        (data / "MLNAT0001.route").write_bytes(bytes([CARD_ROUTES.index(route), image_id, args.cpu3, flags]))
     target = ("Battlefield" if args.iso else "pixels", "textured", "reflections",
               "background", "animated", "giga-bowser", "giga-idle", "giga-walk", "match")[mode]
     if args.jab:
@@ -513,9 +526,13 @@ def launch(args, root, data, command, env, mode, route):
                     break
                 if route == "live" and status is None and "LIVE title 600 presentations" in lines:
                     print(*lines, sep="\n")
+                    if args.title_probe and not title_probe_complete(lines):
+                        reason = "incomplete title probe"
+                        break
                     if args.card_route == "live-load" and (
                         "LOAD result=0 time_matches=37" not in lines or
-                        "LIVE title natural" not in lines or
+                        ("LIVE title skip" if args.live_start else "LIVE title natural") not in lines or
+                        (args.live_start and "LIVE opening Start" not in lines) or
                         not any(line.startswith("LIVE codec=") for line in lines) or
                         any(line.startswith("CARD decision=5 ") for line in lines)
                     ):
@@ -699,8 +716,14 @@ if __name__ == "__main__":
     parser.add_argument("--card-images", action="store_true", help="separate untimed Yes/No/error capture run")
     parser.add_argument("--movie-image", choices=MOVIE_IMAGES, help="untimed opening capture")
     parser.add_argument("--cpu3", action="store_true", help="request CPU3 for the native PCM worker if available")
+    parser.add_argument("--title-probe", action="store_true", help="time offscreen held-title layer subsets")
+    parser.add_argument("--live-start", action="store_true", help="test Start after 60 movie draws on live-load")
     args = parser.parse_args()
     args.boot_dependencies |= args.boot_dispatch
+    if args.title_probe and args.card_route not in ("live", "live-load"):
+        parser.error("--title-probe requires live or live-load")
+    if args.live_start and args.card_route != "live-load":
+        parser.error("--live-start requires live-load")
     if args.card_route is None:
         args.card_route = "opening" if args.boot_dispatch and not args.reference_display else "capture"
     if args.movie_image and (args.card_route not in ("opening", "yes") or args.card_images):

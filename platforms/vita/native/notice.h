@@ -30,6 +30,8 @@ struct _HSD_TObjDesc;
 void model_texture(HSD_ImageDesc* image, struct _HSD_TObjDesc* texture, bool stage);
 bool stage_texture_ready(HSD_TObj* texture);
 void title_release(void);
+extern bool title_probe;
+void title_measure(void);
 void title_draw_object(HSD_DObj* object, Mtx model, float sx, float sy);
 extern unsigned title_draws, background_draws;
 void notice_material(HSD_MObj* material);
@@ -46,6 +48,7 @@ struct OpeningTimes {
     unsigned ticks, packets, skipped, cpu;
     unsigned background, bands, glow, lettering, hud, passes, culled;
     unsigned probe, layers;
+    unsigned unique, repeated, superseded, hidden;
 };
 void opening_codec(int stage, int code);
 extern struct OpeningTimes opening_times;

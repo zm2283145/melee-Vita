@@ -9,6 +9,7 @@
 #include <dolphin/os.h>
 #include <string.h>
 #include <psp2/kernel/processmgr.h>
+#include <stdio.h>
 #include <vita2d.h>
 
 #define CHECK(x) do { if (!(x)) OSPanic(__FILE__, __LINE__, #x); } while (0)
@@ -123,12 +124,12 @@ void title_release(void)
     memset(models, 0, sizeof(models));
 }
 
-enum { Raw, Opaque, WhiteMask, SkyMask, SkyBlue, SkyRed };
+enum { Raw, Opaque, WhiteMask, SkyMask, SkyBlue, SkyRed, RayMask };
 
 // Draw descriptor order in the pinned Rev 2 TtlMoji and TtlBg trees.
 enum {
     PromptText = 2, Backplate, LowerBand, Credits, UnlockText, UpperBand,
-    Emblem, Outline, Shadow, Trademark, BlueSky = 29, RedSky
+    Emblem, Outline, Shadow, Trademark, BlueSky = 29, RedSky, FirstRay = 32, LastRay
 };
 
 static unsigned palette_for(unsigned model, unsigned layer)
@@ -136,6 +137,7 @@ static unsigned palette_for(unsigned model, unsigned layer)
     // The two sky gradients share image data with their coverage map.
     if (model == BlueSky || model == RedSky)
         return !layer ? SkyMask : model == BlueSky ? SkyBlue : SkyRed;
+    if ((model == FirstRay || model == LastRay) && !layer) return RayMask;
     if (model == PromptText) return Opaque;
     if (model == Credits || model == UnlockText || model == Trademark) return WhiteMask;
     return Raw;
@@ -194,8 +196,18 @@ void model_texture(HSD_ImageDesc* im, HSD_TObjDesc* tex, bool stage)
     uint32_t* dst = vita2d_texture_get_datap(image);
     if (wrap) {
         CHECK(melee_vita_swizzle_supported(w, h));
-        melee_vita_swizzle_rgba8(dst, pixels, w, h);
-        CHECK(!sceGxmTextureInitSwizzled(&image->gxm_tex, dst, SCE_GXM_TEXTURE_FORMAT_A8B8G8R8, w, h, 0));
+        SceGxmTextureFormat format = SCE_GXM_TEXTURE_FORMAT_A8B8G8R8;
+        if (palette == SkyMask || palette == RayMask) {
+            // The coverage pass writes only alpha. Keep all eight bits and
+            // the same bilinear filtering without fetching unused RGB.
+            format = SCE_GXM_TEXTURE_FORMAT_U8_RRRR;
+            for (unsigned y = 0; y < h; ++y)
+                for (unsigned x = 0; x < w; ++x)
+                    ((u8*)dst)[melee_vita_swizzle_index(x, y, w, h)] = pixels[y*w+x] >> 24;
+        } else {
+            melee_vita_swizzle_rgba8(dst, pixels, w, h);
+        }
+        CHECK(!sceGxmTextureInitSwizzled(&image->gxm_tex, dst, format, w, h, 0));
         CHECK(!sceGxmTextureSetUAddrMode(&image->gxm_tex, modes[wrap]));
         CHECK(!sceGxmTextureSetVAddrMode(&image->gxm_tex, modes[wrap]));
     } else {
@@ -256,8 +268,19 @@ static void programs(int color)
     }
 }
 
-static void submit(int pass, const float* projection, const void* data, unsigned part,
-                   vita2d_texture* image, GXColor c)
+bool title_probe;
+enum { Foreground = 1, Sky = 2, Rays = 4 };
+static struct ProbeDraw {
+    unsigned group, pass, part;
+    float projection[16];
+    const void* data;
+    vita2d_texture* image;
+    GXColor tint;
+} probe_draws[256];
+static unsigned probe_count, probe_group;
+
+static void draw_pass(int pass, const float* projection, const void* data, unsigned part,
+                      vita2d_texture* image, GXColor c)
 {
     int color = pass >= VertexColor;
     SceGxmContext* ctx = vita2d_get_context();
@@ -273,9 +296,64 @@ static void submit(int pass, const float* projection, const void* data, unsigned
         CHECK(!sceGxmSetUniformDataF(buffer, tint, 0, 4, rgba));
     }
     CHECK(!sceGxmSetVertexStream(ctx, 0, data));
-    ++opening_times.passes;
     CHECK(!sceGxmDraw(ctx, parts[part].type, SCE_GXM_INDEX_FORMAT_U16,
                       vita2d_get_linear_indices(), parts[part].count));
+}
+
+static void submit(int pass, const float* projection, const void* data, unsigned part,
+                   vita2d_texture* image, GXColor c)
+{
+    if (title_probe) {
+        CHECK(probe_count < COUNT(probe_draws));
+        struct ProbeDraw* d = &probe_draws[probe_count++];
+        *d = (struct ProbeDraw){probe_group, pass, part, {0}, data, image, c};
+        memcpy(d->projection, projection, sizeof(d->projection));
+    }
+    ++opening_times.passes;
+    draw_pass(pass, projection, data, part, image, c);
+}
+
+// Replay one immutable set of title draws before Vita2D recycles its vertex pool.
+// These scenes never go to the display. Finish measures outstanding work, not
+// a GPU timestamp, so also log the full submit-to-completion interval.
+void title_measure(void)
+{
+    title_probe = false;
+    CHECK(probe_count && probe_count == opening_times.passes);
+    vita2d_texture* target = vita2d_create_empty_texture_rendertarget(
+        960, 544, SCE_GXM_TEXTURE_FORMAT_A8B8G8R8);
+    CHECK(target);
+    FILE* log = fopen("ux0:data/MLNAT0001.txt", "a");
+    CHECK(log);
+    const unsigned groups[] = {7, 0, Foreground, Sky, Rays, Sky | Rays, 7};
+    for (unsigned k = 0; k < COUNT(groups); ++k) {
+        unsigned passes = 0;
+        uint64_t start = sceKernelGetProcessTimeWide();
+        vita2d_start_drawing_advanced(target, 0);
+        vita2d_clear_screen();
+        SceGxmContext* ctx = vita2d_get_context();
+        sceGxmSetCullMode(ctx, SCE_GXM_CULL_CCW);
+        sceGxmSetFrontDepthFunc(ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+        sceGxmSetFrontDepthWriteEnable(ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
+        for (unsigned i = 0; i < probe_count; ++i) {
+            struct ProbeDraw* d = &probe_draws[i];
+            if (!(d->group & groups[k])) continue;
+            draw_pass(d->pass, d->projection, d->data, d->part, d->image, d->tint);
+            ++passes;
+        }
+        sceGxmSetCullMode(ctx, SCE_GXM_CULL_NONE);
+        sceGxmSetFrontDepthWriteEnable(ctx, SCE_GXM_DEPTH_WRITE_ENABLED);
+        vita2d_end_drawing();
+        uint64_t sent = sceKernelGetProcessTimeWide();
+        vita2d_wait_rendering_done();
+        uint64_t done = sceKernelGetProcessTimeWide();
+        CHECK(fprintf(log, "TITLE PROBE groups=%u passes=%u submit_us=%u wait_us=%u total_us=%u\n",
+                      groups[k], passes, (unsigned)(sent-start), (unsigned)(done-sent), (unsigned)(done-start)) > 0);
+    }
+    CHECK(!fclose(log));
+    vita2d_free_texture(target);
+    probe_count = 0;
+    opening_times.layers |= 0x10;
 }
 
 // Reject a whole strip only if every vertex lies outside the same clip plane.
@@ -299,6 +377,7 @@ void title_draw_object(HSD_DObj* object, Mtx m, float sx, float sy)
     while (id < model_count && models[id].key != object->pobj->display) ++id;
     CHECK(id < model_count);
     Model* model = &models[id];
+    if (title_probe) probe_group = !model->background ? Foreground : id >= FirstRay ? Rays : Sky;
     HSD_MObj* mat = object->mobj;
     HSD_TObj* tex = mat->tobj;
     int colors = !!(mat->rendermode & RENDER_VERTEX);
@@ -363,8 +442,10 @@ void title_draw_object(HSD_DObj* object, Mtx m, float sx, float sy)
                     t->mtx[0][0]*uv[0] + t->mtx[0][1]*uv[1] + t->mtx[0][3],
                     t->mtx[1][0]*uv[0] + t->mtx[1][1]*uv[1] + t->mtx[1][3]};
             }
-            vita2d_texture* image = lookup(t->imagedesc, t->wrap_s, palette_for(id, t->id));
+            unsigned palette = palette_for(id, t->id);
+            vita2d_texture* image = lookup(t->imagedesc, t->wrap_s, palette);
             int pass = t->next ? Mask : t == tex ? Translucent : Masked;
+            CHECK((palette != SkyMask && palette != RayMask) || pass == Mask);
             if (pass == Masked && model->background && tobj_alphamap(t))
                 submit(MultiplyMask, projection, v, part, image, (GXColor){255,255,255,255});
             if (additive && pass != Mask)

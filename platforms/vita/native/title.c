@@ -928,6 +928,10 @@ void menu_draw_object(HSD_DObj* object, Mtx view, Mtx model, float sx, float sy,
     GXColor color = mat->mat->diffuse;
     color.a = mat->mat->alpha * 255 + 0.5f;
     if (!color.a) return;
+    // The curved strip fades at its ends. Fill 960 pixels from its solid
+    // inner 640, leaving both animated lettering meshes at their original size.
+    if (menu_active == CharacterSelect && object->pobj && object->pobj->display == css_ready_backdrop)
+        sx *= 1.5f;
     // ConTop retracts its glints to 1e-5. HSD clamps animated scales to
     // 1e-3, leaving subpixel strips that can still hit a GXM sample.
     if (mat->tobj && mat->tobj->imagedesc->width == 8 && mat->tobj->imagedesc->height == 32 &&

@@ -45,6 +45,7 @@ extern bool title_probe;
 void title_measure(void);
 void title_draw_object(HSD_DObj* object, Mtx model, float sx, float sy);
 extern unsigned title_draws, background_draws;
+extern const void* css_ready_backdrop;
 extern int menu_active;
 enum { SharedMenu = 1, CharacterSelect = 2, TrophyLottery = 3 };
 extern bool lottery_timing;

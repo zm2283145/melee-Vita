@@ -685,6 +685,8 @@ static void title_joints(HSD_Archive* a, struct ModelData* data, HSD_Joint* j,
     if (anim || mat || shape) OSPanic(__FILE__, __LINE__, "extra title animation");
 }
 
+const void* css_ready_backdrop;
+
 static void css_scene(HSD_Archive* a, struct MnSelectChrDataTable* table)
 {
     if (a->header.file_size != 3811401 || a->header.data_size != 0x397c24)
@@ -721,6 +723,10 @@ static void css_scene(HSD_Archive* a, struct MnSelectChrDataTable* table)
     }
     if (data.joints != 305 || data.draws != 409 || data.images != 1842 || data.tracks != 529)
         OSPanic(__FILE__, __LINE__, "incomplete character select archive");
+    HSD_Joint* strip = m->press_start.joint->child;
+    if (!strip || !strip->u.dobjdesc || strip->u.dobjdesc->mobjdesc->texdesc)
+        OSPanic(__FILE__, __LINE__, "character select ready backdrop");
+    css_ready_backdrop = strip->u.dobjdesc->pobjdesc->display;
 }
 
 static void menu_lights(HSD_Archive* a, const char* symbol, unsigned ambient, unsigned count, unsigned type)

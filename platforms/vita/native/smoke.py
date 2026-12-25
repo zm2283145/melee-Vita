@@ -735,11 +735,15 @@ def launch(args, root, data, command, env, mode, route):
                                                for r in samples)):
                                     raise ValueError("invalid CSS live timing")
                             if route == "menu-css" and args.css_watch:
-                                costs = [int(row.split()[2].split("=")[1]) for row in lines
-                                         if row.startswith("CSS COST pipelined=")]
+                                costs = [dict(re.findall(r"(\w+)=(\d+)", row)) for row in lines
+                                         if row.startswith("CSS COST ")]
+                                windows = [r for r in live if "scene" in r]
                                 if ("CSS live watch" not in lines or "LIVE title skip" not in lines
                                         or not {"empty", "hover", "selected"} <= {r["state"] for r in samples}
-                                        or costs != [int(r["intervals"]) for r in live if "scene" in r]):
+                                        or len(costs) != len(windows)
+                                        or any(c["pipelined"] != w["intervals"] or
+                                               (w["scene"] == "css" and int(c["backdrop_wait_us"]))
+                                               for c, w in zip(costs, windows))):
                                     raise ValueError("incomplete live CSS pipeline or preview states")
                                 for phase in ("empty", "enter", "hover", "selected", "leave", "cleared"):
                                     sample = re.search(rf"^CSS {phase} intervals=(\d+) us=(\d+) worst_us=(\d+) "

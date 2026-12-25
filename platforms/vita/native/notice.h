@@ -24,7 +24,7 @@ void notice_fog(HSD_CObj* camera, HSD_Fog* fog);
 void notice_lights(HSD_CObj* camera, HSD_LObj* lights);
 void notice_movie_load(int entry, void* header);
 void notice_clear(GXColor color);
-enum { NoticeDisplayModes = 1, NoticeFrameBytes = 1024 * 1024 };
+enum { NoticeDisplayModes = 1, NoticeFrameBytes = 1024 * 1024, CssFrameBanks = 3 };
 void vita_input_schedule(s64 period, void (*sample)(void));
 void notice_begin(void);
 void notice_camera(Mtx44 projection);

@@ -181,7 +181,8 @@ void notice_material(HSD_MObj* m)
 
 void notice_init(void)
 {
-    CHECK(vita2d_init_advanced(card_route == 3 ? 2 * NoticeFrameBytes : NoticeFrameBytes));
+    unsigned banks = live_css ? CssFrameBanks : card_route == 3 ? 2 : 1;
+    CHECK(vita2d_init_advanced(banks * NoticeFrameBytes));
     vita2d_set_clear_color(RGBA8(0,0,0,255));
     atlas = vita2d_create_empty_texture(576, 648);
     CHECK(atlas && vita2d_texture_get_stride(atlas) == 576 * 4);
@@ -720,8 +721,6 @@ void notice_present(void)
     vita2d_swap_buffers();
     if (overlap) {
         queued = true;
-        // CSS resolves a cleared backdrop before its first full-size draw.
-        // That fence retires the previous vertex bank even without reduced draws.
         queued_geometry = menu_active == CharacterSelect || opening_times.reduced_passes != 0;
     } else CHECK(!sceGxmDisplayQueueFinish());
     if (title_return.start && !menu_active && opening_times.layers) {

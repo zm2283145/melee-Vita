@@ -476,6 +476,24 @@ static void prepare_backdrop(void)
 
 void title_begin(bool overlap, bool standalone)
 {
+    if (menu_active == CharacterSelect) {
+        // CSS has no reduced meshes. Clear the display target directly instead
+        // of fencing and upscaling a black texture before the first draw.
+        static unsigned bank;
+        if (overlap) {
+            // Vita2D queues at most two pending swaps. The third swap retires
+            // the oldest frame before its vertex bank is reused.
+            CHECK(live_css && vita2d_pool_free_space() >= (CssFrameBanks - bank - 1) * NoticeFrameBytes);
+            bank = (bank + 1) % CssFrameBanks;
+            ++opening_times.pipelined;
+        } else {
+            bank = 0;
+        }
+        vita2d_pool_reset();
+        if (bank) CHECK(vita2d_pool_malloc(bank * NoticeFrameBytes));
+        begin_target(NULL);
+        return;
+    }
     if (menu_active || standalone) prepare_backdrop();
     if (overlap) {
         CHECK(backdrop);
@@ -493,7 +511,7 @@ void title_begin(bool overlap, bool standalone)
     // Alternate whole-frame banks. The backdrop fence retires the preceding
     // frame before its bank comes around again, including the HUD vertices.
     second_bank = overlap && !second_bank;
-    if (second_bank) CHECK(vita2d_pool_free_space() >= NoticeFrameBytes);
+    if (second_bank) CHECK(vita2d_pool_free_space() >= (live_css ? CssFrameBanks - 1 : 1) * NoticeFrameBytes);
     vita2d_pool_reset();
     if (second_bank) CHECK(vita2d_pool_malloc(NoticeFrameBytes));
     begin_target(backdrop);

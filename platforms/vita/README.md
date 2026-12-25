@@ -242,6 +242,11 @@ capture is required. Compare `state=empty`, `hover` and `selected` separately;
 intervals and totals draw and backdrop wait times in microseconds. The scripted
 `menu-css --css-watch` probe uses the same live path with automated input.
 
+Character select draws directly at 960x544. Its archive has no reduced
+background meshes, so `backdrop_wait_us` should be zero there. The live
+CSS route rotates three 1 MiB vertex banks for Vita2D's two pending
+display swaps. The shared menu and title still use their reduced backdrop.
+
 The menu also uses the smaller target for the background only. On the
 hardware live route, `MENU LIVE` reports window totals for rendering,
 display retirement and mixing. `background` counts background passes and

@@ -27,13 +27,14 @@ static inline void vita_hps_block(void* header)
     vita_hps_pairs((u16*)(words + 3), 8);
 }
 
-static inline void vita_ssm_header(u32* header, u32 available)
+static inline void vita_ssm_header(u32* header, u32 available, int entry, int bank)
 {
     for (int i = 0; i < 4; ++i) header[i] = __builtin_bswap32(header[i]);
     if (!header[2] || header[2] > 0x10000 || header[3] > 0x10000 - header[2] ||
         header[0] < 72 * header[2] || header[0] > 136 * header[2] ||
         (header[0] & 7) || !header[1] || (header[1] & 31) || header[1] > available)
-        OSPanic(__FILE__, __LINE__, "invalid SSM header");
+        OSPanic(__FILE__, __LINE__, "invalid SSM entry=%d bank=%d available=%u header=%u,%u,%u,%u",
+                entry, bank, available, header[0], header[1], header[2], header[3]);
 }
 
 static inline void vita_ssm_records(u32* words, const u32* header)

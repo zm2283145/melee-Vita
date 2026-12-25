@@ -678,6 +678,17 @@ static inline long DVDGetDriveStatus(void) { return vita_dvd_pending() ? 1 : 0; 
         text = text.replace("    DVDClose(&fileInfo);", """    DVDClose(&fileInfo);
     vita_sem(AXDriver_804D7798, AXDriver_804D779C);""")
         driver.write_text('#include "sound_data.h"\n' + text, encoding="utf-8")
+        audio = root / "src/melee/lb/lbaudio_ax.c"
+        text = audio.read_text(encoding="utf-8")
+        # Restoring interrupts can deliver the entire DVD/ARQ chain before
+        # HSD_SynthSFXLoad returns. Publish the slot before its callback runs.
+        queue = "lbl_80433A64[slot] = HSD_SynthSFXLoad(cur_ssm_file, 2, fn_80026C04, 0);"
+        if text.count(queue) != 2:
+            raise ValueError("unexpected asynchronous sound loads")
+        text = text.replace(queue, f"""BOOL previous = OSDisableInterrupts();
+        {queue}
+        OSRestoreInterrupts(previous);""")
+        audio.write_text('#include <dolphin/os.h>\n' + text, encoding="utf-8")
         synth = root / "src/sysdolphin/baselib/synth.c"
         text = synth.read_text(encoding="utf-8")
         # SSM relocation uses numeric u32 nibble addresses, AX consumes hi/lo pairs.
@@ -728,7 +739,8 @@ static inline long DVDGetDriveStatus(void) { return vita_dvd_pending() ? 1 : 0; 
     vita_stream_packet(HSD_Synth_804D7780, HSD_Synth_804D7768,
                        pstHakoHeader[HSD_Synth_804D7768].x0, pstHakoHeader[HSD_Synth_804D7768].x4);
 """ + text[start:]
-        text = text.replace("        HSD_ASSERTREPORT(0xCD,", """        vita_ssm_header(hsd_SynthSFXLoadBuf, hsd_SynthSFXBankHead[bankID + 1] - hsd_SynthSFXBank[bankID]);
+        text = text.replace("        HSD_ASSERTREPORT(0xCD,", """        vita_ssm_header(hsd_SynthSFXLoadBuf, hsd_SynthSFXBankHead[bankID + 1] - hsd_SynthSFXBank[bankID],
+                        HSD_Synth_804C2A60[0].entrynum, bankID);
         HSD_ASSERTREPORT(0xCD,""")
         text = text.replace("        bankID = HSD_Synth_804C2A60[0].bankID;", """        vita_ssm_records(HSD_Synth_804D7734, hsd_SynthSFXLoadBuf);
         bankID = HSD_Synth_804C2A60[0].bankID;""")

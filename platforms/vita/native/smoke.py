@@ -622,6 +622,16 @@ def launch(args, root, data, command, env, mode, route):
                     if lines.count("LIVE main menu") != 2:
                         reason = "missing repeated live menu visit"
                         break
+                    batches = [line for line in lines if line.startswith("LIVE deferred ")]
+                    pairs = [dict(re.findall(r"(\w+)=(\d+)", line)) for line in lines
+                             if line.startswith("MENU AB ")]
+                    if (len(batches) != 2 or any(not re.fullmatch(r"LIVE deferred bytes=[1-9]\d* lost=0", line)
+                                                 for line in batches)
+                            or [(r["ram"], r["to_main"]) for r in pairs] !=
+                               [("0", "0"), ("0", "1"), ("1", "0"), ("1", "1")]
+                            or any(int(r["frames"]) != 120 or not 0 < int(r["peak"]) <= int(r["us"]) for r in pairs)):
+                        reason = "incomplete Main/1P logging comparison"
+                        break
                     reason = None
                     for visit in (1, 2):
                         def samples(label):
@@ -633,7 +643,8 @@ def launch(args, root, data, command, env, mode, route):
                                 or len(first) != 1 or int(first[0]["background"]) == 0
                                 or first[0]["background"] != first[0]["reduced"]
                                 or not recovery or int(recovery[-1]["elapsed_us"]) < 3000000
-                                or any(int(r["frames"]) < 1 or int(r["partial"]) for r in recovery)
+                                or any(int(r["frames"]) < 1 or int(r["partial"]) or r["deferred"] != "1"
+                                       or int(r["peak_write_us"]) for r in recovery)
                                 or sum(int(r["us"]) for r in recovery) != int(recovery[-1]["elapsed_us"])):
                             reason = f"invalid title recovery visit {visit}"
                             break
@@ -648,7 +659,9 @@ def launch(args, root, data, command, env, mode, route):
                     if (not windows or len(windows) != len(pcm)
                             or not any(int(row["background"]) > 0 and row["background"] == row["reduced"]
                                        for row in windows if row["kind"] == "0" and row["mixed"] == "0")
-                            or any(not {"prev_write_us", "log_wait_us", "gpu_wait_us", "pipelined"} <= row.keys()
+                            or sum(row["mixed"] == "1" and row["deferred"] == "1" for row in windows) != 12
+                            or any(not {"prev_write_us", "log_wait_us", "gpu_wait_us", "pipelined", "peak_write_us"} <= row.keys()
+                                   or int(row["peak_write_us"]) > min(int(row["peak"]), int(row["prev_write_us"]))
                                    or int(row["audio_us"]) >= 2**32
                                    or row["pipelined"] != row["frames"]
                                    or int(row["gpu_wait_us"]) + int(row["backdrop_wait_us"]) > int(row["finish"])

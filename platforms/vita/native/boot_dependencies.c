@@ -77,17 +77,22 @@ static void write_report(const char* message)
 static struct {
     SceUID ready, done;
     bool pending;
-    unsigned write_us;
-    char text[768];
+    uint64_t begin, end;
+    char text[16384];
 } telemetry;
+static struct {
+    bool active;
+    unsigned used, lost;
+    char text[sizeof(telemetry.text)];
+} deferred;
 
 static int telemetry_worker(SceSize size, void* args)
 {
     for (;;) {
         if (sceKernelWaitSema(telemetry.ready, 1, NULL) < 0) sceKernelExitProcess(1);
-        uint64_t before = sceKernelGetProcessTimeWide();
+        telemetry.begin = sceKernelGetProcessTimeWide();
         write_report(telemetry.text);
-        telemetry.write_us = sceKernelGetProcessTimeWide() - before;
+        telemetry.end = sceKernelGetProcessTimeWide();
         if (sceKernelSignalSema(telemetry.done, 1) < 0) sceKernelExitProcess(1);
     }
 }
@@ -99,7 +104,7 @@ static void flush_report(void)
     telemetry.pending = false;
 }
 
-static void queue_report(const char* first, const char* second)
+static void queue_report(const char* first, const char* second, uint64_t peak_end, unsigned peak)
 {
     uint64_t before = sceKernelGetProcessTimeWide();
     if (!telemetry.ready) {
@@ -111,10 +116,38 @@ static void queue_report(const char* first, const char* second)
     }
     flush_report();
     unsigned wait = sceKernelGetProcessTimeWide() - before;
+    uint64_t left = peak_end - peak, right = peak_end;
+    if (left < telemetry.begin) left = telemetry.begin;
+    if (right > telemetry.end) right = telemetry.end;
     int n = snprintf(telemetry.text, sizeof(telemetry.text),
-                     "%s prev_write_us=%u log_wait_us=%u\n%s", first, telemetry.write_us, wait, second);
-    if (n < 0 || (size_t)n >= sizeof(telemetry.text) ||
-        sceKernelSignalSema(telemetry.ready, 1) < 0) sceKernelExitProcess(1);
+                     "%s prev_write_us=%u log_wait_us=%u peak_write_us=%u deferred=%d\n%s",
+                     first, (unsigned)(telemetry.end - telemetry.begin), wait,
+                     right > left ? (unsigned)(right-left) : 0, deferred.active, second);
+    if (n < 0 || (size_t)n >= sizeof(telemetry.text)) sceKernelExitProcess(1);
+    if (deferred.active) {
+        if (deferred.used + n + 64 >= sizeof(deferred.text)) {
+            ++deferred.lost;
+            return;
+        }
+        memcpy(deferred.text + deferred.used, telemetry.text, n);
+        deferred.used += n;
+        deferred.text[deferred.used++] = '\n';
+        telemetry.begin = telemetry.end = 0;
+        return;
+    }
+    if (sceKernelSignalSema(telemetry.ready, 1) < 0) sceKernelExitProcess(1);
+    telemetry.pending = true;
+}
+
+static void submit_deferred(void)
+{
+    flush_report();
+    memcpy(telemetry.text, deferred.text, deferred.used);
+    snprintf(telemetry.text + deferred.used, sizeof(telemetry.text) - deferred.used,
+             "LIVE deferred bytes=%u lost=%u", deferred.used, deferred.lost);
+    deferred.active = false;
+    deferred.used = deferred.lost = 0;
+    if (sceKernelSignalSema(telemetry.ready, 1) < 0) sceKernelExitProcess(1);
     telemetry.pending = true;
 }
 #endif
@@ -795,7 +828,7 @@ static void add_cost(struct OpeningTimes* t)
 static void live_sample(uint64_t now, unsigned delta)
 {
     static struct OpeningTimes t;
-    static uint64_t start, audio;
+    static uint64_t start, audio, peak_end;
     static unsigned frames, peak, batch, previous, previous_audio, layers;
     static unsigned consumed, bypassed;
     unsigned phase = live_start ? 4 : background_draws ? 3 : gm_804D67EC >= 5130 ? 2 : 1;
@@ -816,7 +849,7 @@ static void live_sample(uint64_t now, unsigned delta)
     consumed += opening_times.packets;
     bypassed += opening_times.skipped;
     ++frames;
-    if (delta > peak) peak = delta;
+    if (delta > peak) { peak = delta; peak_end = now; }
     if (opening_times.ticks > batch) batch = opening_times.ticks;
     if (!mixed && now - start < 3000000 && !opening_times.probe) return;
     char line[384];
@@ -847,7 +880,7 @@ static void live_sample(uint64_t now, unsigned delta)
         snprintf(cpu, sizeof(cpu), "TITLE CPU us background=%u bands=%u glow=%u lettering=%u hud=%u passes=%u culled=%u "
                  "backdrop_wait_us=%u pipelined=%u gpu_wait_us=%u",
                  t.background, t.bands, t.glow, t.lettering, t.hud, t.passes, t.culled, t.backdrop_wait, t.pipelined, t.gpu_wait);
-        if (periodic) queue_report(line, cpu);
+        if (periodic) queue_report(line, cpu, peak_end, peak);
         else report(cpu);
     }
     previous = phase;
@@ -953,7 +986,7 @@ void live_menu_exit(void)
 }
 
 static struct {
-    uint64_t first, start, audio, last_audio;
+    uint64_t first, start, audio, last_audio, peak_end;
     unsigned frames, peak, slow;
     struct OpeningTimes total;
 } recovery;
@@ -975,7 +1008,8 @@ static void begin_recovery(uint64_t now)
              opening_times.background_passes, opening_times.reduced_passes);
     r->start = 0;
     recovery = (typeof(recovery)){ .first = now, .start = now, .audio = costs.audio };
-    queue_report(line, frame);
+    deferred.active = true;
+    queue_report(line, frame, 0, 0);
 }
 
 static void sample_recovery(uint64_t now, unsigned delta, bool leaving)
@@ -984,7 +1018,7 @@ static void sample_recovery(uint64_t now, unsigned delta, bool leaving)
         add_cost(&recovery.total);
         recovery.last_audio = costs.audio;
         ++recovery.frames;
-        if (delta > recovery.peak) recovery.peak = delta;
+        if (delta > recovery.peak) { recovery.peak = delta; recovery.peak_end = now; }
         recovery.slow += delta > 20000;
     }
     if (!leaving && now - recovery.start < 1000000) return;
@@ -999,9 +1033,10 @@ static void sample_recovery(uint64_t now, unsigned delta, bool leaving)
                  "TITLE COST visit=%u draw=%u finish=%u backdrop_wait_us=%u swap=%u audio_us=%llu pipelined=%u",
                  visit, t->draw, t->finish, t->backdrop_wait, t->submit,
                  (unsigned long long)(recovery.last_audio-recovery.audio), t->pipelined);
-        queue_report(line, detail);
+        queue_report(line, detail, recovery.peak_end, recovery.peak);
     }
     bool done = leaving || now - recovery.first >= 3000000;
+    if (done) submit_deferred();
     recovery = (typeof(recovery)){ .first = done ? 0 : recovery.first, .start = now, .audio = costs.audio };
     if (done && !leaving) {
         live_sample(now, 0);
@@ -1059,7 +1094,7 @@ static void capture_choice(unsigned age)
 static void live_menu_sample(uint64_t now)
 {
     static struct OpeningTimes t;
-    static uint64_t start, previous, audio;
+    static uint64_t start, previous, audio, peak_end;
     static unsigned frames, peak, kind;
     if (menu_frames == 1) {
         t = (struct OpeningTimes){0};
@@ -1073,7 +1108,7 @@ static void live_menu_sample(uint64_t now)
     }
     add_cost(&t);
     ++frames;
-    if (now - previous > peak) peak = now - previous;
+    if (now - previous > peak) { peak = now - previous; peak_end = now; }
     previous = now;
     bool mixed = kind != mn_804A04F0.cur_menu;
     bool reset_costs = scripted_menu && !sweep_done && menu_frames == 60;
@@ -1091,7 +1126,7 @@ static void live_menu_sample(uint64_t now)
     snprintf(sound, sizeof(sound),
              "MENU PCM blocks=%u silent=%u rail_samples=%u peak=%u late=%u max_gap_us=%u starved=%u max_wait_us=%u",
              pcm.blocks, pcm.silent, pcm.clipped, pcm.peak, pcm.late, pcm.max_gap_us, pcm.starved, pcm.max_wait_us);
-    queue_report(line, sound);
+    queue_report(line, sound, peak_end, peak);
     start = now;
     audio = reset_costs ? 0 : costs.audio;
     kind = mn_804A04F0.cur_menu;
@@ -1291,6 +1326,53 @@ static void css_presented(uint64_t now)
     previous = now;
 }
 
+static void compare_menu_logging(uint64_t now)
+{
+    enum { Settle = 60, Step = 20, Changes = 12, Window = Step * Changes };
+    static unsigned frame;
+    static uint64_t previous;
+    static struct { unsigned peak, slow, count; uint64_t us; } sample[2][2];
+    unsigned pass = frame / (Settle + Window + 1);
+    unsigned age = frame++ % (Settle + Window + 1);
+    if (pass > 1) {
+        card_buttons = SCE_CTRL_CIRCLE;
+        return;
+    }
+    if (age < Settle) return;
+    unsigned elapsed = age - Settle;
+    unsigned step = elapsed / Step;
+    if (!elapsed) {
+        flush_report();
+        deferred.active = pass == 1;
+    } else {
+        unsigned delta = now - previous;
+        typeof(sample[0][0])* s = &sample[pass][((elapsed - 1) / Step) % 2];
+        ++s->count;
+        s->us += delta;
+        if (delta > s->peak) s->peak = delta;
+        s->slow += delta > 20000;
+    }
+    previous = now;
+    if (elapsed % Step == 0 &&
+        (mn_804A04F0.cur_menu != (step % 2 ? MENU_KIND_1P : MENU_KIND_MAIN) ||
+         (!(step % 2) && mn_804A04F0.hovered_selection != SEL_MAIN_1P)))
+        fail("Main/1P comparison sequence");
+    if (elapsed < Window) {
+        if (elapsed % Step < 3) card_buttons = step % 2 ? SCE_CTRL_CIRCLE : SCE_CTRL_CROSS;
+    } else if (pass) {
+        for (unsigned i = 0; i < 2; ++i) {
+            char lines[2][144];
+            for (unsigned j = 0; j < 2; ++j) {
+                typeof(sample[0][0])* s = &sample[i][j];
+                snprintf(lines[j], sizeof(lines[j]),
+                         "MENU AB ram=%u to_main=%u frames=%u us=%llu peak=%u over20=%u",
+                         i, j, s->count, (unsigned long long)s->us, s->peak, s->slow);
+            }
+            queue_report(lines[0], lines[1], 0, 0);
+        }
+    }
+}
+
 static void menu_presented(uint64_t now)
 {
     static const struct { unsigned menu, selection, button; } steps[] = {
@@ -1346,7 +1428,7 @@ static void menu_presented(uint64_t now)
             ++visit;
             if (gm_GetPreviousGameMode() != GM_TITLE && gm_GetPreviousGameMode() != GM_OPENING_MV)
                 fail("live menu source");
-            queue_report("MENU timing start", "LIVE main menu");
+            queue_report("MENU timing start", "LIVE main menu", 0, 0);
         } else if (!loaded || !demo_start || gm_GetPreviousGameMode() != GM_TITLE) fail("menu dispatch");
         entry = now - route_last;
         menu_entry_costs.draw = costs.draw - menu_entry_costs.draw;
@@ -1367,7 +1449,8 @@ static void menu_presented(uint64_t now)
     card_buttons = 0;
     if (card_route == 11 || (card_route == 3 && !scripted_menu)) return;
     if (sweep_done) {
-        if (visit == 1 || menu_frames >= 90) card_buttons = SCE_CTRL_CIRCLE;
+        if (visit == 1) compare_menu_logging(now);
+        else if (menu_frames >= 90) card_buttons = SCE_CTRL_CIRCLE;
         return;
     }
     if (menu_frames == 60) memset(&costs, 0, sizeof(costs));
@@ -1446,7 +1529,7 @@ static void menu_presented(uint64_t now)
     }
     if (scripted_menu) {
         sweep_done = true;
-        card_buttons = SCE_CTRL_CIRCLE;
+        card_buttons = 0;
         return;
     }
     AIReset();

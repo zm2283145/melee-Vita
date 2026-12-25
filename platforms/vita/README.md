@@ -62,8 +62,19 @@ harness stops after 600 title presentations (150-second timeout). Use
 and the ISO under `ux0:data/melee`. It requires natural playback unless
 `--live-start` requests Start after 60 movie draws and checks the skip.
 `--live-menu` adds a second Start after 600 title presentations and runs
-the navigation sweep below on the same live route. It returns to the title,
-reopens the menu and returns again, checking both recovery periods.
+the navigation sweep below on the same live route. It then compares logging
+on Main and 1P, returns to the title, reopens the menu and returns again,
+checking both recovery periods.
+
+`--live-start --live-menu` uses diagnostic route bytes `03 00 00 06`.
+Use only with a disposable card: this runs scripted input and exits.
+After the sweep, each `MENU AB` pass settles for 60 presentations and runs
+six Main to 1P round trips, 20 intervals per button. `to_main=1` measures
+the 120 intervals following Back; `to_main=0` measures the 120 following
+Confirm. `ram=0` runs first with normal worker writes. `ram=1` keeps the
+same rendering and reporting in memory. Compare these totals, not the
+`mixed` rows, which can include the settling period. This is a fixed-order
+comparison, not a randomized test.
 `--card-route yes`, `no` and `error` replay buttons
 before PAD mapping. No declines creation, retries from the warning, then
 continues without saving. Error opens a missing file without create flags.
@@ -236,6 +247,13 @@ Periodic live title and menu rows are written in pairs on a worker.
 `prev_write_us` measures the previous pair's file I/O, not time to subtract
 from this frame. `log_wait_us` measures the game thread's wait to reuse the
 single snapshot, including worker setup on the first submission.
+`peak_write_us` measures how much of the slowest frame interval overlapped
+that write, not how much delay it caused. `deferred=1` marks buffered rows,
+including both comparison summaries. The RAM pass and title recovery rows
+share a 16 KiB buffer. The worker writes it after recovery ends, including
+on early menu reentry. `LIVE deferred` reports bytes and lost pairs; the
+smoke test rejects any loss. Closing the app before submission loses the
+buffered rows.
 
 The live menu can mix up to 50 ms ahead into six 10 ms stereo PCM slots.
 `MENU PCM` counts completed output calls, silent packets, samples at either

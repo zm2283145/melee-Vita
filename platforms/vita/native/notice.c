@@ -126,11 +126,13 @@ static unsigned texture_index(HSD_TObj* t)
     return materials;
 }
 
+static vita2d_texture* mark_texture;
+
 void notice_material(HSD_MObj* m)
 {
     HSD_TObj* t = m->tobj;
     if (!t) return;
-    if (movie_packets) return; // Title textures are prepared with the archive, including keyframes.
+    if (mark_texture) return; // Title textures are prepared with the archive, including keyframes.
     CHECK(!t->next && tobj_colormap(t) == TEX_COLORMAP_MODULATE);
     CHECK(tobj_alphamap(t) == TEX_ALPHAMAP_MODULATE || !tobj_alphamap(t));
     HSD_ImageDesc* im = t->imagedesc;
@@ -211,7 +213,7 @@ static unsigned ink(GXColor c) { return RGBA8(c.r,c.g,c.b,c.a); }
 
 void notice_draw_object(HSD_DObj* d, Mtx view, Mtx model)
 {
-    if (movie_packets) {
+    if (mark_texture) {
         title_draw_object(d, model, scale_x, scale_y);
         return;
     }
@@ -353,7 +355,6 @@ static vita2d_texture* movie_frame;
 enum { MovieTop = 19, MovieHeight = 444 };
 static const float movie_scale = 544.0f / MovieHeight;
 static const float movie_left = (960 - 640 * (544.0f / MovieHeight)) / 2;
-static vita2d_texture* mark_texture;
 unsigned mark_draws;
 unsigned movie_draws;
 static DVDFileInfo movie_file;
@@ -441,11 +442,19 @@ void notice_movie_next(unsigned index)
     ++movie_packets;
 }
 
+static void close_title(void)
+{
+    vita2d_free_texture(mark_texture);
+    title_release();
+    mark_texture = NULL;
+}
+
 void notice_movie_close(void)
 {
+    vita2d_wait_rendering_done();
     CHECK(DVDClose(&movie_file) && !tjDestroy(decoder));
     vita2d_free_texture(movie_frame);
-    vita2d_free_texture(mark_texture);
+    close_title();
     movie_frame = NULL;
 }
 
@@ -507,5 +516,6 @@ void notice_present(void)
 
 void notice_finish(void)
 {
+    if (!movie_frame && mark_texture) close_title();
     if (!card_route) CHECK(frames == 278 && objects && glyphs && loaded == 13);
 }

@@ -78,9 +78,26 @@ At tick 950 the guest checks the 31 joints and 29 draw descriptors created
 by `gmTitle_801A12C4`. This early overlay is removed at tick 974. The test
 checks both rate changes (packets 1250 and 1644), then the original slide
 starts at tick 5130. The game hides the video when the animated background
-starts. The guest stops at the movie completion flag (tick 5678, all 3036
-packets), before demo preload. The corrupt route stops at the warning.
-Skip, demo matches and general world lighting/fog shading are not linked.
+starts. The default route stops at the movie completion flag (tick 5678,
+all 3036 packets), before demo preload. The corrupt route stops at the warning.
+
+For attract-mode setup, append `--card-route demo` to the direct dispatch
+command. It loads the same isolated save, presses Start after 60 movie draws,
+and leaves the standalone title idle until the game selects the demo.
+`--card-route demo-full` instead plays the entire opening, checks the same
+movie and audio milestones, and waits for the original exit at tick 6130.
+Neither route selects a stage, fighters or rules in the harness.
+
+Both routes run `gm_PreloadTitleDemo`, `onEnterVs` and the first part of
+`gm_Scene_Vs_OnEnter`. `NATIVE PASS demo setup` checks the completed file
+cache, sound queue, four level-9 CPU slots against the selected costumes
+and characters, and the common particle banks and player data. It stops
+before `Stage_802251E8`: the stage and fighter files are cached, not live
+models. Stage activation, match ticks, gameplay rendering and return to
+title are not covered. `DEMO title` measures title presentation intervals
+after the preload request; `slow30_us` is the longest 30-interval window.
+`to_setup_us` measures from the last title presentation to that VS boundary,
+not a gameplay frame. No gameplay FPS is reported.
 
 `title.c` decodes the pinned rigid meshes and texture frames at archive load.
 Native GXM uses the animated HSD transforms, texture selection, color and

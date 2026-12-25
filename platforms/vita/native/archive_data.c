@@ -51,6 +51,11 @@ void vita_prepare_archive(u32* words, size_t size)
 
 #ifdef DIRECT_NOTICE
 #include "notice.h"
+#include <melee/ef/types.h>
+#include <melee/lb/lbrefract.h>
+#include <melee/pl/player.h>
+#include <melee/pl/types.h>
+#include <sysdolphin/baselib/psstructs.h>
 #endif
 static void require_range(HSD_Archive* archive, const void* ptr, size_t size)
 {
@@ -536,8 +541,94 @@ static void title_scene(HSD_Archive* archive, HSD_CameraDescPerspective* camera)
     }
 }
 
+#ifdef DIRECT_NOTICE
+// The nested offsets are relative to the particle banks, not HSD relocations.
+// Leave them relative for psInitDataBankLocate, and leave bytecode untouched.
+static void effect_banks(HSD_Archive* archive, EffectDataTable* table, unsigned bank)
+{
+    require_range(archive, table, sizeof(*table));
+    u32* cmd = (u32*)table->cmd_bank;
+    u32* tex = (u32*)table->tex_bank;
+    require_range(archive, cmd, 12);
+    require_range(archive, tex, 4);
+    u16* version = (u16*)cmd;
+    version[0] = __builtin_bswap16(version[0]);
+    version[1] = __builtin_bswap16(version[1]);
+    swap_words(cmd + 1, 2);
+    swap_words(tex, 1);
+    if ((uintptr_t)tex <= (uintptr_t)cmd || version[0] != 0x42 || version[1] != bank ||
+        cmd[1] != bank * 1000 ||
+        cmd[2] != (bank ? 5 : 592) || tex[0] != (bank ? 1 : 36))
+        OSPanic(__FILE__, __LINE__, "unexpected demo effect bank");
+    require_range(archive, cmd + 3, cmd[2] * 4);
+    swap_words(cmd + 3, cmd[2]);
+    unsigned end = (uintptr_t)tex - (uintptr_t)cmd;
+    unsigned previous = (3 + cmd[2]) * 4;
+    for (unsigned i = 0; i < cmd[2]; ++i) {
+        u32 offset = cmd[3 + i];
+        if (offset < previous || offset >= end || end - offset < sizeof(HSD_PSCmdList))
+            OSPanic(__FILE__, __LINE__, "particle command range");
+        HSD_PSCmdList* list = (void*)((u8*)cmd + offset);
+        require_range(archive, list, sizeof(*list));
+        list->type = __builtin_bswap16(list->type);
+        list->texGroup = __builtin_bswap16(list->texGroup);
+        list->genLife = __builtin_bswap16(list->genLife);
+        list->life = __builtin_bswap16(list->life);
+        swap_words(&list->kind, (offsetof(HSD_PSCmdList, cmdList) - offsetof(HSD_PSCmdList, kind)) / 4);
+        previous = offset + sizeof(*list);
+    }
+    require_range(archive, tex + 1, tex[0] * 4);
+    swap_words(tex + 1, tex[0]);
+    end = archive->header.data_size - ((uintptr_t)tex - (uintptr_t)archive->data);
+    previous = (1 + tex[0]) * 4;
+    for (unsigned i = 0; i < tex[0]; ++i) {
+        u32 offset = tex[i + 1];
+        if (offset < previous || offset >= end || end - offset < sizeof(HSD_PSTexGroup))
+            OSPanic(__FILE__, __LINE__, "particle texture range");
+        HSD_PSTexGroup* group = (void*)((u8*)tex + offset);
+        require_range(archive, group, sizeof(*group));
+        swap_words(group, 5);
+        if (group->palnum || group->palflag || group->fmt > 9 || !group->num ||
+            group->num > (end - offset - 24) / 4)
+            OSPanic(__FILE__, __LINE__, "unexpected particle texture group");
+        unsigned count = group->num * (group->fmt >= 8 ? 2 : 1);
+        require_range(archive, group->texTable, count * 4);
+        swap_words(group->texTable, count);
+        u32* offsets = (u32*)((u8*)group + offsetof(HSD_PSTexGroup, texTable));
+        for (unsigned j = 0; j < count; ++j)
+            if (offsets[j] >= end)
+                OSPanic(__FILE__, __LINE__, "particle image offset");
+        previous = offset + 24 + count * 4;
+    }
+}
+#endif
+
 void vita_notice_camera(HSD_Archive* archive)
 {
+#ifdef DIRECT_NOTICE
+    struct plLoadCommonData* player = HSD_ArchiveGetPublicAddress(archive, "plLoadCommonData");
+    if (player) {
+        require_range(archive, player, sizeof(*player));
+        require_range(archive, player->x0, sizeof(*player->x0));
+        swap_words(player->x0, offsetof(pl_804D6470_t, xC0) / 4);
+        swap_words(&player->x0->xC4, (sizeof(*player->x0) - offsetof(pl_804D6470_t, xC4)) / 4);
+        return;
+    }
+    EffectDataTable* common = HSD_ArchiveGetPublicAddress(archive, "effCommonDataTable");
+    EffectDataTable* menu = HSD_ArchiveGetPublicAddress(archive, "effMenuDataTable");
+    if (common || menu) {
+        effect_banks(archive, common ? common : menu, common ? 0 : 31);
+        return;
+    }
+    struct refract_data_t* refract = HSD_ArchiveGetPublicAddress(archive, "lbRefData");
+    if (refract) {
+        require_range(archive, refract, sizeof(*refract));
+        if (refract->x0 != 3) OSPanic(__FILE__, __LINE__, "unexpected refraction count");
+        require_range(archive, refract->x4, 2 * refract->x0 * sizeof(float));
+        swap_words(refract->x4, 2 * refract->x0);
+        return;
+    }
+#endif
     HSD_CameraDescPerspective* title = HSD_ArchiveGetPublicAddress(archive, "ScTitle_cam_int1_camera");
     if (title) {
         title_scene(archive, title);

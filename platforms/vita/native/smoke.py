@@ -362,6 +362,10 @@ def stage_boot_disc(iso, data):
         ("MnMaAll.usd", 2155311, "6f0e758044170a5110d0602a1a6ff1d1f6599606e02d36fb7732c78800dcdb26"),
         ("SdMenu.usd", 87557, "a5990aa3caa1644c96ad7b1443ac543924959ca4d19eaa18e84ad34c0b9c4589"),
         ("SdToy.dat", 37096, "b85848efe459c9f4a6fa2eafbdcb0fbc562d0b9843ac9b378ace9faa37ed3cf4"),
+        ("LbRf.dat", 86, "e8c275128fd0ff3c16f29e672b6df014eefc286c842950e86771175795df5ba8"),
+        ("PdPm.dat", 453, "240fc477461bcc20707be84c9cf82a465ed03cd080c6781cd5de6288102d94ea"),
+        ("EfCoData.dat", 1334111, "996d78e2c0f4f550f968e2bd8f5e0d18fb8a7525f7e1cb7849a0c836bd7691c0"),
+        ("EfMnData.dat", 1665, "7abf74e11ebe6e898356da9e8201a5d2762f5921e06917d3f3853b1db4509982"),
     ):
         archive = read_archive(iso, name, size)
         if hashlib.sha256(archive).hexdigest() != digest:
@@ -442,9 +446,9 @@ def run(args, root):
         "-B", "Vulkan", "-r", "MLNAT0001",
     ]
     card = data / "MLNAT0001-card"
-    if args.card_route not in ("opening", "restart"):
+    if args.card_route not in ("opening", "demo", "demo-full", "restart"):
         return launch(args, root, data, command, env, mode, args.card_route)
-    if args.card_route == "opening":
+    if args.card_route != "restart":
         saved = Path(__file__).resolve().parents[3] / "build-vita" / "native" / "opening-card"
         if not os.path.lexists(saved):
             if launch(args, root, data, command, env, mode, "seed"):
@@ -460,7 +464,7 @@ def run(args, root):
                     or any(p.is_symlink() or not p.is_file() for p in saved.iterdir())):
                 raise ValueError(f"invalid isolated opening save; left unchanged: {saved}")
             shutil.copytree(saved, card)
-        routes = ("load",)
+        routes = ("load" if args.card_route == "opening" else args.card_route,)
     else:
         if launch(args, root, data, command, env, mode, "seed"):
             return 1
@@ -470,7 +474,7 @@ def run(args, root):
             payload = card / "game.bin"
             payload.write_bytes(bytes(payload.stat().st_size))
         before = {p.name: p.read_bytes() for p in card.iterdir()}
-        if route == "load":
+        if route != "corrupt":
             print("Opening save SHA-256:", hashlib.sha256(before["game.bin"]).hexdigest())
         if launch(args, root, data, command, env, mode, route):
             return 1
@@ -513,6 +517,8 @@ def launch(args, root, data, command, env, mode, route):
                                     "NATIVE PASS GM_OPENING_MV GS_MOVIE_OPENING MvOpen title")
                         if route == "corrupt":
                             expected = "NATIVE PASS corrupt warning"
+                        if route in ("demo", "demo-full"):
+                            expected = "NATIVE PASS demo setup"
                         if args.movie_image and image_id:
                             expected = "NATIVE PASS movie image"
                         if (status or not lines or lines[-1] != expected
@@ -636,12 +642,18 @@ def launch(args, root, data, command, env, mode, route):
                 process.kill()
             process.wait()
     for log in root.rglob("*.log"):
-        print("\n".join(log.read_text(errors="replace").splitlines()[-15:]))
+        messages = log.read_text(errors="replace").splitlines()
+        for index, message in enumerate(messages):
+            if "ArmDynarmicCallback::Memory" in message and "Invalid" in message:
+                print("\n".join(messages[max(0, index - 4):index + 14]))
+                break
+        else:
+            print("\n".join(messages[-15:]))
     print("NATIVE FAIL", reason, lines)
     return 1
 
 
-CARD_ROUTES = ("capture", "yes", "no", "live", "error", "seed", "load", "corrupt")
+CARD_ROUTES = ("capture", "yes", "no", "live", "error", "seed", "load", "corrupt", "demo", "demo-full")
 MOVIE_IMAGES = ("video", "mark", "model", "slide", "title")
 
 if __name__ == "__main__":
@@ -668,7 +680,7 @@ if __name__ == "__main__":
     parser.add_argument("--interactive", type=int, nargs="?", const=30, metavar="SECONDS",
                         help="show guest FPS and frame time for 1-255 seconds (default 30)")
     parser.add_argument("--timeout", type=int)
-    parser.add_argument("--card-route", choices=(*CARD_ROUTES[:5], "restart", "opening"),
+    parser.add_argument("--card-route", choices=(*CARD_ROUTES[:5], "restart", "opening", "demo", "demo-full"),
                         help="direct dispatch defaults to opening with a reusable isolated test save")
     parser.add_argument("--card-images", action="store_true", help="separate untimed Yes/No/error capture run")
     parser.add_argument("--movie-image", choices=MOVIE_IMAGES, help="untimed opening capture")

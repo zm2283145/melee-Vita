@@ -26,6 +26,11 @@
 #ifdef DIRECT_NOTICE
 #include "notice.h"
 #include <melee/gm/gmopening.h>
+#include <melee/lb/lbdvd.h>
+#include <melee/lb/types.h>
+#include <melee/pl/player.h>
+#include <melee/pl/types.h>
+#include <sysdolphin/baselib/particle.h>
 #endif
 #include <sysdolphin/baselib/hsd_393C.h>
 #include <sysdolphin/baselib/id.h>
@@ -458,6 +463,79 @@ static uint64_t first, last, longest;
 int card_route = 3;
 static int route_capture;
 unsigned card_buttons;
+static struct GameCache demo_cache;
+static unsigned demo_start;
+static uint64_t demo_first, demo_last, demo_worst, demo_window, demo_recent[30];
+static unsigned demo_frames;
+const PreloadCache* test_demo_cache(void);
+
+void test_demo_preload(void)
+{
+    if ((card_route != 8 && card_route != 9) || demo_start) fail("unexpected demo preload");
+    demo_cache = lbDvd_GetPreloadCacheScene()->game_cache;
+    demo_start = presents;
+    report(card_route == 8 ? "DEMO GS_TITLE preload requested" : "DEMO opening preload requested");
+}
+
+__attribute__((noreturn)) void test_demo_entry(StartMeleeData* md)
+{
+    uint64_t setup = sceKernelGetProcessTimeWide();
+    if (!demo_start || demo_frames < 31 || (card_route == 8 && demo_frames < 600) ||
+        gm_GetCurrentGameMode() != GM_OPENING_MV || gm_GetCurrentSceneIndex() != 1 ||
+        (card_route == 9 && gm_804D67EC != 6130) || !title_draws || !background_draws || !md ||
+        md->rules.stkind != demo_cache.stkind || md->rules.game_speed != 1.0f ||
+        !md->rules.disable_pausing || md->rules.timer_enabled || md->rules.time_limit ||
+        !md->rules.on_match_start)
+        fail("demo title timeout or rules");
+    for (int i = 0; i < 4; ++i) {
+        if (md->players[i].ckind != demo_cache.entries[i].char_id ||
+            md->players[i].color != demo_cache.entries[i].color ||
+            md->players[i].slot_type != Gm_PKind_Cpu || md->players[i].cpu_level != 9 ||
+            md->players[i].cpu_kind != 4 || Player_GetPlayerSlotType(i) != Gm_PKind_Cpu ||
+            Player_GetPlayerCharacter(i) != md->players[i].ckind ||
+            Player_GetCostumeId(i) != md->players[i].color ||
+            Player_GetCpuLevel(i) != 9 || Player_GetCpuType(i) != 4)
+            fail("demo CPU selection");
+    }
+    if (Player_GetPlayerSlotType(4) != Gm_PKind_NA || Player_GetPlayerSlotType(5) != Gm_PKind_NA)
+        fail("extra demo players");
+    if (!pl_804D6470 || pl_804D6470->x0 != 2.5f || pl_804D6470->x180 != 90.0f)
+        fail("player common data");
+    if (psNumCmdList[0] != 592 || psNumCmdList[31] != 31005 ||
+        psFormGroupArray[0] != 36 || psFormGroupArray[31] != 1 ||
+        !ptclref_804D0E5C[0][591] || !ptclref_804D0E5C[31][31004])
+        fail("demo particle banks");
+    char line[160];
+    const PreloadCache* cache = test_demo_cache();
+    unsigned count = 0, bytes = 0, mask = 0;
+    for (unsigned i = 0; i < ARRAY_SIZE(cache->entries); ++i) {
+        const PreloadEntry* e = &cache->entries[i];
+        if (!e->state || e->load_score <= 0 || !e->type) continue;
+        if ((e->state != 3 && e->state != 4) || !e->raw_data || !e->size)
+            fail("incomplete demo preload");
+        mask |= e->unknown004;
+        bytes += e->size;
+        ++count;
+    }
+    snprintf(line, sizeof(line), "DEMO cache files=%u bytes=%u groups=%02x", count, bytes, mask);
+    report(line);
+    if ((mask & 0x5F) != 0x5F || HSD_SynthSFXGetPendingLoadCount())
+        fail("demo asset groups or sound banks");
+    snprintf(line, sizeof(line), "DEMO GS_VS setup stage=%d kind=%d CPUs=%d,%d,%d,%d title_frames=%u",
+             md->rules.stkind, md->rules.match_kind, md->players[0].ckind, md->players[1].ckind,
+             md->players[2].ckind, md->players[3].ckind, presents - demo_start);
+    report(line);
+    snprintf(line, sizeof(line), "DEMO title intervals=%u us=%llu max_us=%llu slow30_us=%llu to_setup_us=%llu",
+             demo_frames - 1, (unsigned long long)(demo_last - demo_first),
+             (unsigned long long)demo_worst, (unsigned long long)demo_window,
+             (unsigned long long)(setup - demo_last));
+    report(line);
+    if (sceGxmDisplayQueueFinish() < 0) fail("display queue");
+    AIReset();
+    report("NATIVE PASS demo setup");
+    sceKernelExitProcess(0);
+    __builtin_unreachable();
+}
 static int decision = -1, choice = -1;
 static unsigned since, visited, confirmations;
 static uint64_t route_first, route_last, route_max;
@@ -483,7 +561,7 @@ void test_load_result(int result)
     if (card_route == 5) {
         if (result != LbCardResult_NoFile || *matches) fail("seed defaults");
         *matches = 37;
-    } else if (card_route == 6) {
+    } else if (card_route == 6 || card_route == 8 || card_route == 9) {
         if (result != LbCardResult_Ready || *matches != 37) fail("save restoration");
         loaded = 1;
     } else if (card_route == 7) {
@@ -581,13 +659,13 @@ void test_title_pose(HSD_JObj* root)
         fail("opening title pose");
 }
 
-__attribute__((noreturn)) void test_opening(HSD_Archive* archive)
+void test_opening(HSD_Archive* archive)
 {
     if (HSD_SynthSFXGetPendingLoadCount() || movie_draws < 2 || !mark_draws ||
         movie_packets != 3036 || gm_804D67EC != 5678 || !movie_interval ||
         !visible || !title_draws || !background_draws)
         fail("opening sound bank or movie draw");
-    notice_movie_close();
+    if (card_route != 9) notice_movie_close();
     if (!archive || !HSD_ArchiveGetPublicAddress(archive, "TtlMoji_Top_joint") ||
         !HSD_ArchiveGetPublicAddress(archive, "ScTitle_cam_int1_camera") ||
         !HSD_ArchiveGetPublicAddress(archive, "TitleMark_sobjdesc") ||
@@ -595,7 +673,7 @@ __attribute__((noreturn)) void test_opening(HSD_Archive* archive)
         gm_GetPreviousGameMode() != GM_BOOT || leave_data.mode_id != GM_OPENING_MV ||
         gm_GetCurrentSceneIndex() != 0 ||
         decision != 20 || test_init_count != 25 || (card_route != 3 && !loaded && !bank_pairs) ||
-        (card_route == 6 && (!loaded || (visited & (1u << 5)) || !leave_data.x0)) ||
+        ((card_route == 6 || card_route == 9) && (!loaded || (visited & (1u << 5)) || !leave_data.x0)) ||
         ((card_route == 1 || card_route == 5) && (!(visited & (1u << 7)) || !leave_data.x0)) ||
         (card_route == 2 && (confirmations != 2 || leave_data.x0)) ||
         (card_route == 4 && (!(visited & (1u << 8)) || !confirmations || leave_data.x0)))
@@ -604,7 +682,7 @@ __attribute__((noreturn)) void test_opening(HSD_Archive* archive)
     snprintf(line, sizeof(line), "ROUTE intervals=%u us=%llu max_us=%llu peak_frame=%u over20=%u first_movie_interval_us=%llu",
              presents ? presents - 1 : 0, (unsigned long long)(route_last - route_first), (unsigned long long)route_max,
              route_peak, route_slow, (unsigned long long)movie_interval);
-    AIReset();
+    if (card_route != 9) AIReset();
     for (unsigned i = 0; i < event_count; ++i) report(route_events[i]);
     report(line);
     snprintf(line, sizeof(line), "TITLE joints=%u descriptors=%u visible=%08x draws=%u background=%u tick=%u",
@@ -657,6 +735,7 @@ __attribute__((noreturn)) void test_opening(HSD_Archive* archive)
     snprintf(line, sizeof(line), "PCM cpu3_requested=%d setter=%08x read=%08x mask=%08x",
              vita_cpu3, vita_pcm_set, vita_pcm_read, vita_pcm_mask);
     report(line);
+    if (card_route == 9) return;
     report("NATIVE PASS GM_OPENING_MV GS_MOVIE_OPENING MvOpen title");
     sceKernelExitProcess(0);
     __builtin_unreachable();
@@ -669,6 +748,15 @@ void test_presented(uint64_t now)
 #ifdef DIRECT_NOTICE
     if (card_route) {
         unsigned age = presents - since;
+        if (demo_start) {
+            if (!demo_frames) demo_first = now;
+            else if (now - demo_last > demo_worst) demo_worst = now - demo_last;
+            unsigned index = demo_frames % 30;
+            if (demo_frames >= 30 && now - demo_recent[index] > demo_window)
+                demo_window = now - demo_recent[index];
+            demo_recent[index] = demo_last = now;
+            ++demo_frames;
+        }
         if (!route_last) {
             route_first = now;
         } else {
@@ -710,6 +798,13 @@ void test_presented(uint64_t now)
         if (save_start && !save_frame) save_frame = now;
         if (route_capture) capture_choice(age);
         card_buttons = 0;
+        static unsigned skip_start;
+        if (card_route == 8 && movie_draws >= 60 && !skip_start) {
+            if (!loaded || (visited & (1u << 5))) fail("demo save load");
+            skip_start = presents;
+            report("DEMO opening Start");
+        }
+        if (skip_start && presents - skip_start < 2) card_buttons = SCE_CTRL_START;
         unsigned press = route_capture ? 48 : 152;
         if (card_route == 2 && decision == 5 && age >= 8 && age < 14)
             card_buttons = SCE_CTRL_CIRCLE;
@@ -753,7 +848,7 @@ int test_card_update(void);
 void check_card_model(int frame)
 {
 #ifdef DIRECT_NOTICE
-    if (gm_GetCurrentGameMode() == GM_OPENING_MV) return;
+    if (gm_GetCurrentGameMode() != GM_BOOT) return;
 #endif
     HSD_GObj* object = HSD_GObjPLinkHead[HSD_GOBJ_PLINK_MEMCARD];
     HSD_JObj* root = NULL;
@@ -874,7 +969,7 @@ int main(int argc, char** argv)
         if (route_capture != 0 && route_capture != 7 && route_capture != 8 &&
             route_capture != 19 && (route_capture < 20 || route_capture > 24))
             fail("card image route");
-        if (card_route < 0 || card_route > 7 || fclose(route)) fail("card route");
+        if (card_route < 0 || card_route > 9 || fclose(route)) fail("card route");
     }
 #endif
     vita_launch(argc, argv);

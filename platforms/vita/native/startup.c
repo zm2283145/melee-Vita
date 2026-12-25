@@ -300,6 +300,9 @@ void DVDInit(void)
     info->FSTLocation = table;
     info->FSTMaxLength = size;
     info->arenaHi = OSGetArenaHi();
+    // Dolphin OSInit enables long filenames before DVDFS handles disc paths.
+    extern unsigned long __DVDLongFileNameFlag;
+    __DVDLongFileNameFlag = 1;
     __DVDFSInit();
 }
 

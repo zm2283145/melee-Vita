@@ -107,6 +107,13 @@ static struct {
 } images[96];
 static unsigned image_count;
 
+void title_release(void)
+{
+    while (image_count) vita2d_free_texture(images[--image_count].texture);
+    model_count = part_count = point_count = 0;
+    memset(models, 0, sizeof(models));
+}
+
 enum { Raw, Opaque, WhiteMask, SkyMask, SkyBlue, SkyRed };
 
 // Draw descriptor order in the pinned Rev 2 TtlMoji and TtlBg trees.

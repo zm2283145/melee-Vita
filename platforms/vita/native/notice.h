@@ -26,6 +26,7 @@ void notice_camera(Mtx44 projection);
 void title_mesh(HSD_Archive* archive, HSD_PObjDesc* polygon, int background);
 struct _HSD_TObjDesc;
 void title_texture(HSD_ImageDesc* image, struct _HSD_TObjDesc* texture);
+void title_release(void);
 void title_draw_object(HSD_DObj* object, Mtx model, float sx, float sy);
 extern unsigned title_draws, background_draws;
 void notice_material(HSD_MObj* material);

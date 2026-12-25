@@ -40,6 +40,48 @@ void PSMTXTrans(Mtx m, f32 x, f32 y, f32 z)
     (root / "scalar_math.c").write_text("\n".join(parts), encoding="utf-8")
 
 
+def demo_preload_sources(root):
+    # Retain only the filename field read by Ground_801C06B8. The other
+    # descriptor fields pull in every stage's live match callbacks.
+    gr = root / "src/melee/gr"
+    ground = (gr / "ground.c").read_text(encoding="utf-8")
+    start = ground.index("static StageData* stage_datas[111]")
+    table = ground[start:ground.index("};", start) + 2]
+    names = set(re.findall(r"&(\w+)", table))
+    files = {}
+    for path in gr.glob("*.c"):
+        source = path.read_text(encoding="utf-8")
+        for name, fields in re.findall(r"StageData (\w+) = \{(.*?)\};", source, re.S):
+            if name not in names:
+                continue
+            filename = fields.split(",")[2].strip()
+            if filename != "NULL" and not filename.startswith('"'):
+                filename = re.search(rf'char {filename}\[\] = ("[^"]+");', source)[1]
+            files[name] = filename
+    if files.keys() != names:
+        raise ValueError(f"missing stage descriptors: {names - files.keys()}")
+    table = re.sub(r"&(\w+)", lambda m: "&(StageData){ .data1 = " + files[m[1]] + " }", table)
+    start = ground.index("void Ground_801C06B8(")
+    end = ground.index("\n}", start)
+    preload = (table + "\n\n" + ground[start:end]).replace("stage_datas", "preload_stages")
+    (gr / "ground.c").write_text(ground[:start] + preload + ground[end:], encoding="utf-8")
+    for unit in ("grizumi", "grpstadium"):
+        path = gr / f"{unit}.c"
+        # RGB565 allocations use complete 4x4 tiles.
+        source = re.sub(r"GXGetTexBufferSize\((\w+), (\w+), 4, (?:0|'\\0'), 0\)",
+                        r"(((\1 + 3) & ~3) * ((\2 + 3) & ~3) * 2)", path.read_text(encoding="utf-8"))
+        path.write_text(source, encoding="utf-8")
+    fighters = [p.relative_to(root) for p in sorted((root / "src/melee/ft/kinds").rglob("*.c"))
+                if "_Init_DatFilename[" in p.read_text(encoding="utf-8")]
+    return fighters + [Path("src/melee") / name for name in (
+        "gr/ground.c", "gr/grizumi.c", "gr/grpstadium.c", "gr/grbigblue.c", "gr/grcorneria.c",
+        "gr/grinishie1.c", "gr/grvenom.c", "mp/mplib.c", "ft/ftcpuattack.c",
+        "pl/player.c", "pl/plstale.c", "pl/plbonus.c", "pl/plattack.c", "pl/pl_040D.c", "gm/gm_16A2.c",
+        "ft/ftdata.c", "ft/kinds/ftKirby/ftkirby.c", "ef/efasync.c", "lb/lbrefract.c", "lb/lb_00F9.c",
+        "ef/efdata.c", "ef/eflib.c", "mp/mpcoll.c", "ft/ftdevice.c",
+        "cm/camera.c", "ft/ftlib.c", "ft/ft_0877.c", "ft/kinds/ftCommon/ftCo_0A01.c")]
+
+
 def bound_dispatch(root, direct):
     gm = root / "src/melee/gm"
     # Only the test ELF slices off references beyond its stopping point.
@@ -52,13 +94,15 @@ def bound_dispatch(root, direct):
     def project(match):
         fields = re.findall(r"(\w+),", match[1])
         if len(fields) == 6:
-            if fields[1] == "GM_BOOT" or (direct and fields[1] == "GM_OPENING_MV"):
+            if fields[1] == "GM_BOOT" or (direct and fields[1] in ("GM_OPENING_MV", "GM_TITLE")):
                 return match[0]
             return "    { %s, %s, .on_init = %s }," % (fields[0], fields[1], fields[4])
         if len(fields) != 5:
             raise ValueError(fields)
-        if direct and fields[0] == "GS_MOVIE_OPENING":
-            return "    { GS_MOVIE_OPENING, .on_frame = %s, .on_enter = %s }," % (fields[1], fields[2])
+        if direct and fields[0] in ("GS_MOVIE_OPENING", "GS_TITLE"):
+            return match[0]
+        if direct and fields[0] == "GS_VS":
+            return "    { GS_VS, .on_enter = %s }," % fields[2]
         if fields[0] == "GS_MEMCARD":
             if direct:
                 return match[0]
@@ -78,13 +122,14 @@ def bound_dispatch(root, direct):
     if direct:
         opening = gm / "gmopeningmode.c"
         table = opening.read_text(encoding="utf-8")
-        second = table.index("    {\n        1,", table.index("GameModeState gm_Mode_Opening_States[]"))
-        opening.write_text(table[:second] + table[table.index("    { -1 },", second):], encoding="utf-8")
+        third = table.index("    {\n        2,", table.index("GameModeState gm_Mode_Opening_States[]"))
+        table = table[:third] + table[table.index("    { -1 },", third):]
+        opening.write_text(table, encoding="utf-8")
         movie = root / "src/melee/lb/lbmthp.c"
         cleanup = movie.read_text(encoding="utf-8")
         busy = cleanup.index("        MoviePlayer.unk_70 = 0;", cleanup.index("void lbMthp_8001F800(void)\n{"))
-        movie.write_text(cleanup[:busy] + '        OSPanic(__FILE__, __LINE__, "movie already running");\n'
-                         + cleanup[busy:], encoding="utf-8")
+        movie.write_text(cleanup[:busy] + '        notice_movie_close();\n'
+                         + cleanup[cleanup.index("        MoviePlayer.power = 0;", busy):], encoding="utf-8")
         start = text.index("    if (gmMainLib_8046B0F0.resetting) {", text.index("    lbMthp_8001F800();", start))
         text = text[:start] + """    if (gmMainLib_8046B0F0.resetting)
         OSPanic(__FILE__, __LINE__, "unexpected reset");
@@ -96,6 +141,8 @@ def bound_dispatch(root, direct):
         frame = source.index("    if (lbLang_IsSettingUS()", stop)
         model = source.index("    if ((gm_804D67D8 != NULL)", frame)
         preload = source.index("    if (lbMthp_8001F604()", model)
+        menu = source.index("            gm_80173EEC();", preload)
+        skip = source.index("\n        }", menu)
         entry.write_text('#include "notice.h"\nstatic HSD_Archive* opening_title;\n' +
                          source[:start] + "    opening_title = " + source[start:stop].lstrip() + """
     HSD_SObj* sprite = temp_r3_3->hsd_obj;
@@ -110,14 +157,15 @@ def bound_dispatch(root, direct):
         test_title_pose(gm_804D67D8->hsd_obj);
     }
 """ + source[model:preload] + """
-    if (lbMthp_8001F604() && gm_804D67D0) {
-        extern void test_opening(HSD_Archive*) __attribute__((noreturn));
+    if (lbMthp_8001F604() && !gm_804D67DC && gm_804D67D0) {
+        extern void test_opening(HSD_Archive*);
         test_opening(opening_title);
     }
-    if (gmMainLib_8046B0F0.xC ||
-        (gm_GetButtonsTriggered(PAD_MAX_CONTROLLERS) & (HSD_PAD_START | HSD_PAD_A)))
-        OSPanic(__FILE__, __LINE__, "opening skip not linked");
-""" + source[source.index("\n}", frame):], encoding="utf-8")
+""" + source[preload:menu].replace("        gm_PreloadTitleDemo();", """        gm_PreloadTitleDemo();
+        extern void test_demo_preload(void);
+        test_demo_preload();""") + """
+            OSPanic(__FILE__, __LINE__, "menu not linked");
+""" + source[skip:], encoding="utf-8")
         text = text.replace("    gm_801A4D34(scene->on_frame, info);", """    gm_801A4D34(scene->on_frame, info);
     extern int card_route;
     extern void test_scene(GameMode*, GameModeState*, GameScene*) __attribute__((noreturn));
@@ -131,7 +179,7 @@ def bound_dispatch(root, direct):
     if (mode_kind != GM_BOOT) OSPanic(__FILE__, __LINE__, "unexpected cold boot mode");
     mode = findMode(mode_kind);""")
     if direct:
-        text = text.replace("mode_kind != GM_BOOT)", "mode_kind != GM_BOOT && mode_kind != GM_OPENING_MV)")
+        text = text.replace("mode_kind != GM_BOOT)", "mode_kind != GM_BOOT && mode_kind != GM_OPENING_MV && mode_kind != GM_TITLE)")
     text = text.replace("            modes[i].on_init();", """            modes[i].on_init();
             extern unsigned test_init_count;
             ++test_init_count;""")
@@ -224,8 +272,12 @@ int test_card_archives(void)
                         text[start:], encoding="utf-8")
     dvd = root / "src/melee/lb/lbdvd.c"
     text = dvd.read_text(encoding="utf-8")
-    for name in ("Stage_802251B4", "Player_80031CB0", "Player_80031D2C",
-                 "efAsync_OnLoad", "grDatFiles_801C5FC0"):
+    guards = ["grDatFiles_801C5FC0"]
+    if direct:
+        text += "\nconst PreloadCache* test_demo_cache(void) { return &preloadCache; }\n"
+    else:
+        guards.extend(("Stage_802251B4", "Player_80031CB0", "Player_80031D2C", "efAsync_OnLoad"))
+    for name in guards:
         text, n = re.subn(rf"\b{name}\([^;]*\);",
                           f'OSPanic(__FILE__, __LINE__, "unexpected cold preload: {name}");', text)
         if not n:
@@ -264,7 +316,51 @@ def direct_notice(root, main):
     # The handheld has no selectable component-video cable or fog state.
     adapt(gm / "gm_1A3F.c", [("VIGetDTVStatus() != 0", "NoticeDisplayModes > 1")])
     adapt(gm / "gmcameramode.c", [("GXGetTexBufferSize(640, 480, 4, 0, 0)", "640 * 480 * sizeof(u16)")])
+    adapt(gm / "gmvs.c", [
+        ("    Stage_802251E8(arg0->rules.stkind, NULL);", "\n}", """    extern void test_demo_entry(StartMeleeData*) __attribute__((noreturn));
+    test_demo_entry(arg0);""")])
+    adapt(root / "src/melee/ef/efasync.c", [
+        ("    lbArchive_InitializeDAT(archive, data, length);", """    if (index != 0 && index != 31)
+        OSPanic(__FILE__, __LINE__, "unconverted fighter effects: %d", index);
+    lbArchive_InitializeDAT(archive, data, length);""")])
+    effects = root / "src/melee/ef/eflib.c"
+    source = effects.read_text(encoding="utf-8")
+    for callback in ("render_callback", "particles_proc_main", "particles_proc_aux",
+                     "Cb_SPtcl", "Cb_DPtcl", "Cb_PtclAppSRTHook"):
+        start = source.index("\n{", source.rindex(f"\nvoid efLib_{callback}(")) + 2
+        guard = f'\n    OSPanic(__FILE__, __LINE__, "unlinked effect {callback}");'
+        source = source[:start] + guard + source[source.index("\n}", start):]
+    effects.write_text(source, encoding="utf-8")
+    adapt(root / "src/melee/lb/lbrefract.c", [
+        ("    struct lbRefract_DataLayout* data =", "    size_t i;", ""),
+        ("data->imagedesc0;", "imagedesc0;"),
+        ("GXGetTexBufferSize(image_width, image_height, GX_TF_RGB565, 0, 0)",
+         "image_width * image_height * sizeof(u16)"),
+        ("GXGetTexBufferSize(32, 32, GX_TF_IA8, 0, 0)", "32 * 32 * sizeof(u16)"),
+        ("GXGetTexBufferSize(width, height, format, 0, 0)",
+         "((width + 3) & ~3) * ((height + 3) & ~3) * (format == GX_TF_RGBA8 ? 4 : 2)"),
+        ("        lbRefract_8002219C(&cb, buf, GX_TF_IA8, 32, 32);",
+         """        if (!buf || lbRefract_8002219C(&cb, buf, GX_TF_IA8, 32, 32))
+            OSPanic(__FILE__, __LINE__, "refraction texture");"""),
+        ("        lbl_804336D0.imagedesc[(s32) i].height = 32;", """        lbl_804336D0.imagedesc[(s32) i].height = 32;
+        if (!lbl_804336D0.tobj_list[i] || !lbl_804336D0.tobj_list[i]->next)
+            OSPanic(__FILE__, __LINE__, "refraction texture chain");""")])
+    adapt(root / "src/melee/db/dbinit.c", [
+        ("        fn_SetupCpuHandicapInfo();", "\n    }",
+         '        OSPanic(__FILE__, __LINE__, "debug VS setup");'),
+        ("    if (ftLib_IsMasterHandPresent() || ftLib_IsCrazyHandPresent()) {", "\n}",
+         '    OSPanic(__FILE__, __LINE__, "debug VS tick");')])
+    adapt(root / "src/melee/cm/camera.c", [
+        ("    if (cm_803BCB18.callback[game_camera.mode]) {", "\n}",
+         '    OSPanic(__FILE__, __LINE__, "VS camera tick before match initialization");'),
+        ("    s64 prio8_a;", "\n}",
+         '    OSPanic(__FILE__, __LINE__, "VS camera draw before match initialization");')])
     adapt(gm / "gmtitle.c", [
+        ("    gm_PreloadTitleDemo();", """    gm_PreloadTitleDemo();
+    extern void test_demo_preload(void);
+    test_demo_preload();"""),
+        ("        HSD_SisLib_803A611C(", "\n    }",
+         '        OSPanic(__FILE__, __LINE__, "debug title timestamp");'),
         ("        HSD_SetEraseColor(erase_color.r,", "        HSD_CObjEndCurrent();",
          "        notice_clear(erase_color);\n")])
     adapt(base / "fog.c", [
@@ -576,6 +672,12 @@ static inline long DVDGetDriveStatus(void) { return vita_dvd_pending() ? 1 : 0; 
                 addr.loopAddressLo = hi;
                 AXSetVoiceAddr(voices[voice_idx], &addr);""")
         text = text.replace("static u32 hsd_SynthSFXLoadBuf[", "static _Alignas(32) u32 hsd_SynthSFXLoadBuf[")
+        # The retail linker placed the bank cursors immediately after the
+        # group heads. Vita LTO can place an unrelated DVD queue there.
+        cursor = "HSD_Synth_804C2AE0[bank_id + 0x80 / 4] = (void*) offset;"
+        if text.count(cursor) != 1:
+            raise ValueError("unexpected synth bank cursor")
+        text = text.replace(cursor, "hsd_SynthSFXBank[bank_id] = offset;")
         if direct:
             text = text.replace("static struct pstHakoHeader_t {", "static _Alignas(32) struct pstHakoHeader_t {")
             text = text.replace("*(u32*) ((u8*) node->voice[0] + 0x1B2)",
@@ -778,10 +880,13 @@ int test_group(int bank, int entry, int first, int count, int bytes)
             if dispatch:
                 sources.append(Path("src/melee/gr/stage.c"))
                 if direct:
+                    sources.extend(demo_preload_sources(root))
+                    sources.extend(Path("src/sysdolphin/baselib") / f"{name}.c"
+                                   for name in ("particle", "generator", "psappsrt"))
                     sources.append(Path("src/melee/lb/lbspdisplay.c"))
                     sources.append(Path("src/melee/mn/mn_22EC.c"))
                     sources.extend(Path("src/melee/gm") / f"{name}.c" for name in (
-                        "gmmenu", "gmopening", "gmtitle"))
+                        "gmmenu", "gmopening", "gmtitle", "gmtitlemode", "gm_181A"))
                 sources.extend(Path("src/melee/gm") / f"{name}.c" for name in (
                     "gm_16F1", "gm_1736", "gm_1884", "gmscdata", "gmscene", "gm_1A36", "gmvsmelee", "gm_1ADD",
                     "gmscmemcard", "gmclassic", "gmadventure", "gmallstar", "gmcameramode",

@@ -133,6 +133,7 @@ void notice_material(HSD_MObj* m)
     HSD_TObj* t = m->tobj;
     if (!t) return;
     if (mark_texture) return; // Title textures are prepared with the archive, including keyframes.
+    if ((card_route == 8 || card_route == 9) && stage_texture_ready(t)) return;
     CHECK(!t->next && tobj_colormap(t) == TEX_COLORMAP_MODULATE);
     CHECK(tobj_alphamap(t) == TEX_ALPHAMAP_MODULATE || !tobj_alphamap(t));
     HSD_ImageDesc* im = t->imagedesc;

@@ -34,6 +34,14 @@
 #include <melee/it/item.h>
 #include <melee/mp/types.h>
 #include <melee/mp/mplib.h>
+#include <sysdolphin/baselib/aobj.h>
+#include <sysdolphin/baselib/dobj.h>
+#include <sysdolphin/baselib/tobj.h>
+#include <sysdolphin/baselib/jobj.h>
+#include <sysdolphin/baselib/spline.h>
+#include <sysdolphin/baselib/wobj.h>
+#include <sysdolphin/baselib/fog.h>
+#include <sysdolphin/baselib/lobj.h>
 #include <sysdolphin/baselib/archive.h>
 #include <sysdolphin/baselib/mobj.h>
 #include <melee/lb/lbdvd.h>
@@ -487,6 +495,23 @@ void test_demo_preload(void)
     report(card_route == 8 ? "DEMO GS_TITLE preload requested" : "DEMO opening preload requested");
 }
 
+static void check_stage_tree(HSD_JObj* joint, unsigned* joints, unsigned* draws)
+{
+    for (; joint; joint = joint->next) {
+        if (++*joints > 64) fail("demo stage joint chain");
+        for (HSD_DObj* draw = joint->u.dobj; draw; draw = draw->next) {
+            if (++*draws > 34 || !draw->pobj || !draw->mobj || !draw->mobj->tobj ||
+                !draw->mobj->tobj->imagedesc)
+                fail("demo stage draw");
+            HSD_TObj* tex = draw->mobj->tobj;
+            if (!stage_texture_ready(tex)) fail("demo stage texture upload");
+            if (tex->imagedesc->format == GX_TF_C8 && (!tex->tlut || tex->tlut->n_entries != 256))
+                fail("demo stage palette");
+        }
+        check_stage_tree(joint->child, joints, draws);
+    }
+}
+
 __attribute__((noreturn)) void test_demo_entry(StartMeleeData* md)
 {
     uint64_t setup = sceKernelGetProcessTimeWide();
@@ -562,6 +587,49 @@ __attribute__((noreturn)) void test_demo_entry(StartMeleeData* md)
         if (mpGetGroundCollLine()[i].inner != &coll->lines[i]) fail("demo live lines");
     for (int i = 0; i < coll->joint_count; ++i)
         if (mpGetGroundCollJoint()[i].inner != &coll->joints[i]) fail("demo live joints");
+    HSD_GObj* light_obj = Ground_801C498C();
+    HSD_GObj* fog_obj = Ground_801C1E84();
+    if (!light_obj || !light_obj->proc || !light_obj->render_cb || !light_obj->hsd_obj)
+        fail("demo light object");
+    unsigned lights = 0, animated = 0, points = 0;
+    for (HSD_LObj* light = light_obj->hsd_obj; light; light = light->next) {
+        if (light->aobj) ++animated;
+        if (light->position && light->position->aobj && light->position->aobj->jobj) {
+            HSD_JObj* joint = light->position->aobj->jobj;
+            if (!(joint->flags & JOBJ_SPLINE) || !joint->u.spline) fail("demo light path");
+            points = joint->u.spline->numcv;
+        }
+        if (++lights > 3) fail("demo light chain");
+    }
+    bool moving = stage_info.grkind == Gr_Kind_Izumi || stage_info.grkind == Gr_Kind_Corneria;
+    bool fogged = stage_info.grkind != Gr_Kind_Izumi && stage_info.grkind != Gr_Kind_PStadium &&
+                  stage_info.grkind != Gr_Kind_Story;
+    if (lights != (moving ? 3 : 2) || !!animated != moving || !!fog_obj != fogged)
+        fail("demo light or fog selection");
+    if (fog_obj) {
+        HSD_Fog* fog = fog_obj->hsd_obj;
+        if (!fog_obj->render_cb || !fog || fog->type != GX_FOG_LIN || !(fog->end > fog->start))
+            fail("demo fog object");
+    }
+    if (stage_info.grkind == Gr_Kind_Izumi && points != 33) fail("demo light spline binding");
+    snprintf(line, sizeof(line), "DEMO lights=%u animated=%u fog=%d path_points=%u", lights, animated, !!fog_obj, points);
+    report(line);
+    int id = stage_info.grkind == Gr_Kind_Corneria ? 7 : 0;
+    HSD_GObj* object = stage_info.map_gobjs[id];
+    if (!object || !object->proc || !object->user_data || !object->hsd_obj)
+        fail("demo first stage object");
+    HSD_JObj* root = object->hsd_obj;
+    if (!root->child || root->scale.x != param->y || root->scale.y != param->y ||
+        root->scale.z != param->y) fail("demo stage scale");
+    unsigned joints = 0, draws = 0, registered = 0;
+    check_stage_tree(root->child, &joints, &draws);
+    for (unsigned i = 0; i < ARRAY_SIZE(stage_info.x280); ++i)
+        if (stage_info.x280[i]) ++registered;
+    if (id == 7 ? (draws != 3 || joints != 8) : !registered)
+        fail("demo first stage hierarchy");
+    snprintf(line, sizeof(line), "DEMO object=%d joints=%u registered=%u draw_objects=%u",
+             id, joints, registered, draws);
+    report(line);
     snprintf(line, sizeof(line), "DEMO stage=%d descriptors=%d vertices=%d lines=%d joints=%d externs=%u particles=%d item_limit=%d",
              md->rules.stkind, map->unkC, coll->vert_count, coll->line_count, coll->joint_count,
              slot->unk0->header.nb_extern, psNumCmdList[64] - 30000, it_804D6D28->x0);
@@ -591,8 +659,9 @@ __attribute__((noreturn)) void test_demo_entry(StartMeleeData* md)
              (unsigned long long)(setup - demo_last));
     report(line);
     if (sceGxmDisplayQueueFinish() < 0) fail("display queue");
+    title_release();
     AIReset();
-    report("NATIVE PASS demo collision setup");
+    report("NATIVE PASS demo first stage object");
     sceKernelExitProcess(0);
     __builtin_unreachable();
 }

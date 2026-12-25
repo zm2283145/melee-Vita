@@ -89,7 +89,7 @@ movie and audio milestones, and waits for the original exit at tick 6130.
 Neither route selects a stage, fighters or rules in the harness.
 
 Both routes run `gm_PreloadTitleDemo`, `onEnterVs` and the first part of
-`gm_Scene_Vs_OnEnter`. `NATIVE PASS demo collision setup` checks the file
+`gm_Scene_Vs_OnEnter`. `NATIVE PASS demo first stage object` checks the file
 cache, sound queue, four level-9 CPU slots, costumes, common player data,
 stage parameters, particle banks and item pools. The game loads its selected
 map through `Stage_802251E8` and builds live collision tables in `mpLibLoad`.
@@ -97,9 +97,13 @@ The guest checks every scaled vertex, line and joint against that map.
 The test links the eight stage choices for the retained save; other picks
 stop with an error rather than substituting a different stage.
 
-The guest stops after `mpLib_80058820`, before fog, lights and stage object
-creation. The item task is guarded against running. Fighter spawning,
-match ticks, gameplay rendering and return to title are not covered.
+The guest loads the selected fog and lights, then stops when the stage's
+first `Ground_GetStageGObj` returns. It checks the scaled joint hierarchy
+and registered map points. Corneria starts with object 7 instead of the
+point tree: the guest checks its three draw objects and uploaded textures,
+including the indexed palette. This is object creation, not a rendered
+stage. Per-object callbacks, later objects, fighter spawning, match ticks
+and return to title are not covered. The item task cannot run in this test.
 `DEMO title` measures title presentation intervals
 after the preload request; `slow30_us` is the longest 30-interval window.
 `to_setup_us` measures from the last title presentation to that VS boundary,

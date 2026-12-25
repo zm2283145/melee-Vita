@@ -518,7 +518,7 @@ def launch(args, root, data, command, env, mode, route):
                         if route == "corrupt":
                             expected = "NATIVE PASS corrupt warning"
                         if route in ("demo", "demo-full"):
-                            expected = "NATIVE PASS demo collision setup"
+                            expected = "NATIVE PASS demo first stage object"
                         if args.movie_image and image_id:
                             expected = "NATIVE PASS movie image"
                         if (status or not lines or lines[-1] != expected

@@ -70,9 +70,16 @@ void title_mesh(HSD_Archive* a, HSD_PObjDesc* poly, int background)
             Point* v = &points[point_count++];
             for (HSD_VtxDescList* attr = poly->verts; attr->attr != GX_VA_NULL; ++attr) {
                 if (attr->attr == GX_VA_CLR0) {
-                    CHECK(attr->attr_type == GX_DIRECT && attr->comp_type == GX_RGBA8 && end - p >= 4);
-                    memcpy(&v->color, p, 4);
-                    p += 4;
+                    CHECK(attr->attr_type == GX_DIRECT);
+                    if (attr->comp_type == GX_RGBA4) {
+                        CHECK(end - p >= 2);
+                        v->color = (GXColor){(p[0] >> 4)*17, (p[0]&15)*17, (p[1] >> 4)*17, (p[1]&15)*17};
+                        p += 2;
+                    } else {
+                        CHECK(attr->comp_type == GX_RGBA8 && end - p >= 4);
+                        memcpy(&v->color, p, 4);
+                        p += 4;
+                    }
                     continue;
                 }
                 CHECK(attr->attr_type == GX_INDEX8 || attr->attr_type == GX_INDEX16);
@@ -104,6 +111,7 @@ static struct {
     const void* data;
     unsigned w, h, format, wrap, palette;
     vita2d_texture* texture;
+    const void* lut;
 } images[96];
 static unsigned image_count;
 
@@ -132,28 +140,41 @@ static unsigned palette_for(unsigned model, unsigned layer)
     return Raw;
 }
 
-static vita2d_texture* lookup(HSD_ImageDesc* im, unsigned wrap, unsigned palette)
+static vita2d_texture* lookup_image(HSD_ImageDesc* im, unsigned wrap, unsigned palette, const void* lut)
 {
     for (unsigned i = 0; i < image_count; ++i)
         if (images[i].data == im->image_ptr && images[i].w == im->width &&
             images[i].h == im->height && images[i].format == im->format && images[i].wrap == wrap &&
-            images[i].palette == palette)
+            images[i].palette == palette && images[i].lut == lut)
             return images[i].texture;
     return NULL;
 }
 
-void title_texture(HSD_ImageDesc* im, HSD_TObjDesc* tex)
+static vita2d_texture* lookup(HSD_ImageDesc* im, unsigned wrap, unsigned palette)
+{
+    return lookup_image(im, wrap, palette, NULL);
+}
+
+bool stage_texture_ready(HSD_TObj* tex)
+{
+    return lookup_image(tex->imagedesc, tex->wrap_s, Raw, tex->tlut ? tex->tlut->lut : NULL) != NULL;
+}
+
+void model_texture(HSD_ImageDesc* im, HSD_TObjDesc* tex, bool stage)
 {
     static const SceGxmTextureAddrMode modes[] = {
         SCE_GXM_TEXTURE_ADDR_CLAMP, SCE_GXM_TEXTURE_ADDR_REPEAT, SCE_GXM_TEXTURE_ADDR_MIRROR
     };
     unsigned w = im->width, h = im->height, wrap = tex->wrap_s;
     CHECK(wrap == tex->wrap_t && wrap < COUNT(modes));
-    unsigned palette = palette_for(model_count - 1, tex->id);
-    if (lookup(im, wrap, palette)) return;
+    unsigned palette = stage ? Raw : palette_for(model_count - 1, tex->id);
+    HSD_TlutDesc* tlut = tex->tlutdesc;
+    const void* lut = tlut ? tlut->lut : NULL;
+    if (lookup_image(im, wrap, palette, lut)) return;
     CHECK(image_count < COUNT(images));
     static uint32_t pixels[512 * 256];
-    CHECK(!melee_vita_decode_texture_raw(im->image_ptr, w, h, im->format, NULL, 0, 0,
+    CHECK(!melee_vita_decode_texture_raw(im->image_ptr, w, h, im->format, lut,
+                                         tlut ? tlut->fmt : 0, tlut ? tlut->n_entries : 0,
                                          pixels, COUNT(pixels)));
     for (unsigned i = 0; i < w*h; ++i) {
         unsigned x = pixels[i] & 255;
@@ -182,7 +203,7 @@ void title_texture(HSD_ImageDesc* im, HSD_TObjDesc* tex)
         for (unsigned y = 0; y < h; ++y) memcpy(dst + pitch*y, pixels + w*y, w*4);
     }
     vita2d_texture_set_filters(image, SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
-    images[image_count++] = (typeof(images[0])){im->image_ptr, w, h, im->format, wrap, palette, image};
+    images[image_count++] = (typeof(images[0])){im->image_ptr, w, h, im->format, wrap, palette, image, lut};
 }
 
 // Title letters and background layers have independent mask and color UVs.

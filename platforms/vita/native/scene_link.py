@@ -49,25 +49,46 @@ def demo_preload_sources(root):
     table = ground[start:ground.index("};", start) + 2]
     stages = ("grcastle", "grkongo", "grgreatbay", "grzebes", "grstory",
               "grizumi", "grcorneria", "grpstadium")
-    names = set()
+    names = {}
     for unit in stages:
         path = gr / f"{unit}.c"
         source = path.read_text(encoding="utf-8")
         match = re.search(r"StageData (\w+_StageData) = \{(.*?)\};", source, re.S)
         if not match or "&" + match[1] not in table:
             raise ValueError(f"missing stage descriptor: {unit}")
-        names.add(match[1])
         fields = [field.strip() for field in match[2].split(",")]
-        # Only the callbacks installed before fog, lights and object creation.
+        # Keep each original fog/light selector without linking object ticks.
+        callbacks = re.search(rf"StageCallbacks {fields[1]}\[.*?\] = \{{(.*?)\n\}};", source, re.S)
+        if not callbacks:
+            raise ValueError(f"missing stage callbacks: {unit}")
+        rows = re.findall(r"\{([^{}]*)\}", callbacks[1])
+        flags = [row.strip().rstrip(",").split(",")[-1].strip() for row in rows]
+        names[match[1]] = len(flags)
+        selectors = ",\n".join(f"    {{ .x10.flags = {flag} }}" for flag in flags)
         source = (source[:match.start(2)] + f"""
-    .grkind = {fields[0]}, .data1 = {fields[2]},
+    .grkind = {fields[0]}, .callbacks = {fields[1]}, .data1 = {fields[2]}, .on_init = {fields[3]},
     .on_touch_line = {fields[8]}, .on_check_shadow_render = {fields[9]},
 """ + source[match.end(2):])
+        source = source.replace(callbacks[1], "\n" + selectors)
+        # Run on_init until its first Ground_GetStageGObj returns. Per-object
+        # actions and render callbacks are outside this setup-only guest.
+        init = source.index(f"void {fields[3]}(void)\n{{")
+        end = source.index("\n}", init)
+        first = re.search(r"\n    (gr\w+)\(\d+\);", source[init:end])
+        if not first:
+            raise ValueError(f"missing first stage object: {unit}")
+        source = source[:init + first.end()] + source[end:]
+        helper = re.search(rf"\b{first[1]}\([^\n]*\)\n\{{", source)
+        start = source.index("gobj = Ground_GetStageGObj(", helper.end())
+        source = source[:source.index(";", start) + 1] + "\n    return gobj;" + source[source.index("\n}", start):]
         # RGB565 allocations use complete 4x4 tiles.
         source = re.sub(r"GXGetTexBufferSize\((\w+), (\w+), 4, (?:0|'\\0'), 0\)",
                         r"(((\1 + 3) & ~3) * ((\2 + 3) & ~3) * 2)", source)
         path.write_text(source, encoding="utf-8")
-    ground = ground.replace(table, re.sub(r"&(\w+)", lambda m: m[0] if m[1] in names else "NULL", table))
+    limits = re.sub(r"&(\w+)", lambda m: str(names.get(m[1], 0)), table)
+    limits = limits.replace("StageData* stage_datas", "const u8 selector_counts").replace("NULL", "0")
+    ground = ground.replace(table, limits + "\n" + re.sub(
+        r"&(\w+)", lambda m: m[0] if m[1] in names else "NULL", table))
     ground = ground.replace("    if (stage_datas[arg0] == NULL) {\n        return;",
                             '    if ((unsigned)arg0 >= ARRAY_SIZE(stage_datas) || !stage_datas[arg0]) {\n'
                             '        OSPanic(__FILE__, __LINE__, "unlinked demo ground %d", arg0);')
@@ -79,13 +100,16 @@ def demo_preload_sources(root):
         raise ValueError("unexpected stage weight layout")
     header.write_text(layout.replace(weights, "    s32 item_weights[35];"), encoding="utf-8")
     ground = ground.replace("&stage_info.xA0", "stage_info.item_weights")
+    # PPC numbers bitfields from the high bit. Override entries are raw bytes.
+    for field, mask in zip("abc", ("0x80", "0x40", "0x20")):
+        ground = ground.replace(f"= arr[i].{field};", f"= (((u8*)&arr[i])[4] & {mask}) != 0;")
     (gr / "ground.c").write_text(ground, encoding="utf-8")
     fighters = [p.relative_to(root) for p in sorted((root / "src/melee/ft/kinds").rglob("*.c"))
                 if "_Init_DatFilename[" in p.read_text(encoding="utf-8")]
     return fighters + [Path("src/melee/gr") / f"{unit}.c" for unit in stages] + [Path("src/melee") / name for name in (
         "gr/ground.c", "gr/grdatfiles.c", "gr/grbigblue.c",
         "it/item.c", "it/iteffect.c", "it/it_3F14.c", "it/itspawn.c", "it/it_26B1.c",
-        "gr/grdynamicattr.c", "mp/mpisland.c",
+        "gr/grdynamicattr.c", "gr/grmaterial.c", "mp/mpisland.c", "lb/lbcommand.c", "lb/lb_0219.c",
         "gr/grinishie1.c", "gr/grvenom.c", "mp/mplib.c", "ft/ftcpuattack.c",
         "pl/player.c", "pl/plstale.c", "pl/plbonus.c", "pl/plattack.c", "pl/pl_040D.c", "gm/gm_16A2.c",
         "ft/ftdata.c", "ft/kinds/ftKirby/ftkirby.c", "ef/efasync.c", "lb/lbrefract.c", "lb/lb_00F9.c",
@@ -331,7 +355,24 @@ def direct_notice(root, main):
         ("    Camera_80030730(Ground_801C20D0());", "\n}", """    extern void test_demo_entry(StartMeleeData*) __attribute__((noreturn));
     test_demo_entry(arg0);""")])
     adapt(root / "src/melee/gr/ground.c", [
-        ("    Ground_801C1E94();\n    Ground_801C466C();\n    stage_data->on_init();", "")])
+        ("        temp_r23 = HSD_JObjLoadJoint(temp_r24);", """        extern void vita_stage_model(UnkArchiveStruct*, HSD_Joint*);
+        vita_stage_model(archive, temp_r24);
+        temp_r23 = HSD_JObjLoadJoint(temp_r24);"""),
+        ("        if (stage_datas[stageinfo->grkind]", "        HSD_GObjObject_80390A70(gobj, HSD_GObj_JObjKind, new_var);",
+         """        if ((stage_datas[stageinfo->grkind]->callbacks[map_id].x10.flags & 0x20000000u) &&
+            archive->unk4->unk8[map_id].x10)
+            OSPanic(__FILE__, __LINE__, "unconverted stage camera");
+"""),
+        ("phi_r29->x10.x0.flags_b1 == 1", "phi_r29->x10.flags & 0x40000000u"),
+        ("callbacks->x10.x0.flags_b0 == 1", "callbacks->x10.flags & 0x80000000u"),
+        ("    HSD_LObj_803668EC(gobj->hsd_obj);", "\n}",
+         "    notice_lights(HSD_CObjGetCurrent(), gobj->hsd_obj);"),
+        ("        HSD_FogSet(gobj->hsd_obj);", "        notice_fog(HSD_CObjGetCurrent(), gobj->hsd_obj);"),
+        ("    Ground_801C1E94();", """    extern void vita_stage_environment(UnkArchiveStruct*, StageCallbacks*);
+    if (grDatFiles_GetArchive()->unk4->unkC > selector_counts[pair->grkind])
+        OSPanic(__FILE__, __LINE__, "stage selector count");
+    vita_stage_environment(grDatFiles_GetArchive(), stage_data->callbacks);
+    Ground_801C1E94();""")])
     # The test ends before the first scheduled item tick.
     adapt(root / "src/melee/it/itspawn.c", [
         ("    RandomItemSpawner* alloc = &it_804A0E30;\n    it_8026C88C_inline(alloc);",

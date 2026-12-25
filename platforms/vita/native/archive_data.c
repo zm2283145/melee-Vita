@@ -14,6 +14,7 @@
 #include <sysdolphin/baselib/pobj.h>
 #include <sysdolphin/baselib/tobj.h>
 #include <sysdolphin/baselib/sobjlib.h>
+#include <sysdolphin/baselib/spline.h>
 
 // Convert metadata and pointer slots before HSD relocates them.
 void vita_prepare_archive(u32* words, size_t size)
@@ -64,6 +65,7 @@ void vita_prepare_archive(u32* words, size_t size)
 #include "notice.h"
 #include <melee/ef/types.h>
 #include <melee/gr/types.h>
+#include <melee/gr/ground.h>
 #include <melee/it/it_3F14.h>
 #include <melee/mp/types.h>
 #include <melee/lb/lbrefract.h>
@@ -371,12 +373,13 @@ static void perspective(HSD_Archive* archive, HSD_CameraDescPerspective* camera)
 }
 
 #ifdef DIRECT_NOTICE
-struct TitleData {
+struct ModelData {
     void* tables[34];
     unsigned joints, draws, tracks, images;
+    bool stage;
 };
 
-static void title_image(HSD_Archive* a, struct TitleData* data, HSD_ImageDesc* image)
+static void model_image(HSD_Archive* a, struct ModelData* data, HSD_ImageDesc* image)
 {
     require_range(a, image, sizeof(*image));
     image->width = __builtin_bswap16(image->width);
@@ -384,32 +387,63 @@ static void title_image(HSD_Archive* a, struct TitleData* data, HSD_ImageDesc* i
     swap_words(&image->format, 4);
     if (++data->images > 502 || image->mipmap || !image->width || !image->height ||
         image->width > 512 || image->height > 256)
-        OSPanic(__FILE__, __LINE__, "invalid title image");
+        OSPanic(__FILE__, __LINE__, "invalid model image");
     unsigned rows = 8;
     switch (image->format) {
     case GX_TF_I4: case GX_TF_CMPR: break;
     case GX_TF_I8: case GX_TF_IA4: rows = 4; break;
-    default: OSPanic(__FILE__, __LINE__, "title texture format");
+    case GX_TF_C8:
+        if (!data->stage) OSPanic(__FILE__, __LINE__, "indexed title texture");
+        rows = 4;
+        break;
+    default: OSPanic(__FILE__, __LINE__, "model texture format");
     }
     require_range(a, image->image_ptr, ((image->width + 7) / 8) *
                   ((image->height + rows - 1) / rows) * 32);
 }
 
-static void title_tracks(HSD_Archive* a, struct TitleData* data, HSD_AObjDesc* anim)
+static void light_path(HSD_Archive* a, HSD_Joint* joint)
+{
+    require_range(a, joint, sizeof(*joint));
+    swap_words(&joint->flags, 1);
+    if (!(joint->flags & JOBJ_SPLINE) || joint->class_name || joint->child ||
+        joint->next || joint->mtx || joint->robjdesc)
+        OSPanic(__FILE__, __LINE__, "unsupported light joint");
+    swap_words(&joint->rotation, 9);
+    HSD_Spline* path = joint->u.spline;
+    require_range(a, path, sizeof(*path));
+    path->numcv = __builtin_bswap16(path->numcv);
+    if (path->type || path->numcv < 2 || path->segPoly)
+        OSPanic(__FILE__, __LINE__, "unsupported light spline");
+    swap_words(&path->tension, 1);
+    swap_words(&path->totalLength, 1);
+    require_range(a, path->cv, path->numcv * sizeof(*path->cv));
+    require_range(a, path->segLength, path->numcv * sizeof(*path->segLength));
+    swap_words(path->cv, path->numcv * 3);
+    swap_words(path->segLength, path->numcv);
+    for (int i = 1; i < path->numcv; ++i)
+        if (!(path->segLength[i] > path->segLength[i - 1]))
+            OSPanic(__FILE__, __LINE__, "light path segment");
+}
+
+static void animation_tracks(HSD_Archive* a, unsigned* tracks, HSD_AObjDesc* anim, bool position)
 {
     if (!anim) return;
     require_range(a, anim, sizeof(*anim));
     swap_words(&anim->flags, 2);
-    if (anim->obj_id) OSPanic(__FILE__, __LINE__, "title track binding");
+    if (anim->obj_id) {
+        if (!position) OSPanic(__FILE__, __LINE__, "unexpected track binding");
+        light_path(a, (HSD_Joint*)anim->obj_id);
+    }
     for (HSD_FObjDesc* f = anim->fobjdesc; f; f = f->next) {
         require_range(a, f, sizeof(*f));
         swap_words(&f->length, 2);
-        if (++data->tracks > 175 || !f->length) OSPanic(__FILE__, __LINE__, "title keys");
+        if (++*tracks > 175 || !f->length) OSPanic(__FILE__, __LINE__, "animation keys");
         require_range(a, f->ad, f->length);
     }
 }
 
-static void title_draw(HSD_Archive* a, struct TitleData* data, HSD_DObjDesc* d)
+static void model_draw(HSD_Archive* a, struct ModelData* data, HSD_DObjDesc* d)
 {
     require_range(a, d, sizeof(*d));
     HSD_MObjDesc* m = d->mobjdesc;
@@ -418,21 +452,33 @@ static void title_draw(HSD_Archive* a, struct TitleData* data, HSD_DObjDesc* d)
     require_range(a, p, sizeof(*p));
     if (++data->draws > 34 || d->class_name || m->class_name || m->renderdesc ||
         p->class_name || p->next || p->u.joint)
-        OSPanic(__FILE__, __LINE__, "title draw layout");
+        OSPanic(__FILE__, __LINE__, "model draw layout");
     require_range(a, m->mat, sizeof(*m->mat));
     if (m->pedesc) require_range(a, m->pedesc, sizeof(*m->pedesc));
     swap_words(&m->rendermode, 1);
     swap_words(&m->mat->alpha, 2);
     for (HSD_TObjDesc* t = m->texdesc; t; t = t->next) {
         require_range(a, t, sizeof(*t));
-        if (t->class_name || t->tlutdesc || t->lod) OSPanic(__FILE__, __LINE__, "title texture");
+        if (t->class_name || t->lod || (t->tlutdesc && !data->stage))
+            OSPanic(__FILE__, __LINE__, "model texture");
         swap_words(&t->id, 13);
         swap_words(&t->blend_flags, 3);
         if (t->tev) {
             require_range(a, t->tev, sizeof(*t->tev));
             swap_words(&t->tev->active, 1);
         }
-        title_image(a, data, t->imagedesc);
+        model_image(a, data, t->imagedesc);
+        HSD_TlutDesc* palette = t->tlutdesc;
+        if (!!palette != (t->imagedesc->format == GX_TF_C8))
+            OSPanic(__FILE__, __LINE__, "model palette mismatch");
+        if (palette) {
+            require_range(a, palette, sizeof(*palette));
+            swap_words(&palette->fmt, 2);
+            palette->n_entries = __builtin_bswap16(palette->n_entries);
+            if (palette->n_entries != 256 || palette->fmt != GX_TL_RGB565)
+                OSPanic(__FILE__, __LINE__, "stage palette");
+            require_range(a, palette->lut, palette->n_entries * sizeof(*palette->lut));
+        }
     }
     p->flags = __builtin_bswap16(p->flags);
     p->n_display = __builtin_bswap16(p->n_display);
@@ -449,10 +495,33 @@ static void title_draw(HSD_Archive* a, struct TitleData* data, HSD_DObjDesc* d)
             if (v->attr_type != GX_DIRECT) require_range(a, v->vertex, v->stride);
         }
     }
-    title_mesh(a, p, data->joints > 31);
+    title_mesh(a, p, !data->stage && data->joints > 31);
+    if (data->stage)
+        for (HSD_TObjDesc* t = m->texdesc; t; t = t->next)
+            model_texture(t->imagedesc, t, true);
 }
 
-static void title_joints(HSD_Archive* a, struct TitleData* data, HSD_Joint* j,
+static void stage_joints(HSD_Archive* a, struct ModelData* data, HSD_Joint* j)
+{
+    for (; j; j = j->next) {
+        require_range(a, j, sizeof(*j));
+        swap_words(&j->flags, 1);
+        if (++data->joints > 64 || j->class_name || j->mtx || j->robjdesc ||
+            (j->flags & (JOBJ_SPLINE | JOBJ_PTCL)))
+            OSPanic(__FILE__, __LINE__, "unsupported stage joint");
+        swap_words(&j->rotation, 9);
+        for (HSD_DObjDesc* d = j->u.dobjdesc; d; d = d->next) model_draw(a, data, d);
+        stage_joints(a, data, j->child);
+    }
+}
+
+void vita_stage_model(UnkArchiveStruct* slot, HSD_Joint* root)
+{
+    struct ModelData data = { .stage = true };
+    stage_joints(slot->unk0, &data, root);
+}
+
+static void title_joints(HSD_Archive* a, struct ModelData* data, HSD_Joint* j,
                          HSD_AnimJoint* anim, HSD_MatAnimJoint* mat, HSD_ShapeAnimJoint* shape)
 {
     for (; j; j = j->next, anim = anim->next, mat = mat->next, shape = shape->next) {
@@ -465,29 +534,29 @@ static void title_joints(HSD_Archive* a, struct TitleData* data, HSD_Joint* j,
         swap_words(&j->flags, 1);
         swap_words(&j->rotation, 9);
         swap_words(&anim->flags, 1);
-        title_tracks(a, data, anim->aobjdesc);
+        animation_tracks(a, &data->tracks, anim->aobjdesc, false);
         HSD_MatAnim* m = mat->matanim;
         for (HSD_DObjDesc* d = j->u.dobjdesc; d; d = d->next) {
-            title_draw(a, data, d);
+            model_draw(a, data, d);
             require_range(a, m, sizeof(*m));
             if (m->renderanim) OSPanic(__FILE__, __LINE__, "title render animation");
-            title_tracks(a, data, m->aobjdesc);
+            animation_tracks(a, &data->tracks, m->aobjdesc, false);
             for (HSD_TObjDesc* tex = d->mobjdesc->texdesc; tex; tex = tex->next)
-                title_texture(tex->imagedesc, tex);
+                model_texture(tex->imagedesc, tex, false);
             for (HSD_TexAnim* t = m->texanim; t; t = t->next) {
                 require_range(a, t, sizeof(*t));
                 swap_words(&t->id, 1);
                 t->n_imagetbl = __builtin_bswap16(t->n_imagetbl);
                 if (t->tluttbl || t->n_tluttbl || t->n_imagetbl > 30)
                     OSPanic(__FILE__, __LINE__, "title image table");
-                title_tracks(a, data, t->aobjdesc);
+                animation_tracks(a, &data->tracks, t->aobjdesc, false);
                 if (t->n_imagetbl) require_range(a, t->imagetbl, t->n_imagetbl * sizeof(*t->imagetbl));
                 HSD_TObjDesc* tex = d->mobjdesc->texdesc;
                 while (tex && tex->id != t->id) tex = tex->next;
                 if (!tex) OSPanic(__FILE__, __LINE__, "title texture track");
                 for (unsigned i = 0; i < t->n_imagetbl; ++i) {
-                    title_image(a, data, t->imagetbl[i]);
-                    title_texture(t->imagetbl[i], tex);
+                    model_image(a, data, t->imagetbl[i]);
+                    model_texture(t->imagetbl[i], tex, false);
                 }
             }
             m = m->next;
@@ -517,7 +586,7 @@ static void title_scene(HSD_Archive* archive, HSD_CameraDescPerspective* camera)
         OSPanic(__FILE__, __LINE__, "unexpected opening mark");
     require_range(archive, image->image_ptr, image->width * image->height / 2);
     notice_mark_load(image);
-    struct TitleData data = { 0 };
+    struct ModelData data = { 0 };
     title_joints(archive, &data, HSD_ArchiveGetPublicAddress(archive, "TtlMoji_Top_joint"),
                  HSD_ArchiveGetPublicAddress(archive, "TtlMoji_Top_animjoint"),
                  HSD_ArchiveGetPublicAddress(archive, "TtlMoji_Top_matanim_joint"),
@@ -636,6 +705,60 @@ static void stage_array(HSD_Archive* archive, void* ptr, void* field, size_t str
     if (count) require_range(archive, ptr, count * stride);
 }
 
+void vita_stage_environment(UnkArchiveStruct* slot, StageCallbacks* callbacks)
+{
+    HSD_Archive* a = slot->unk0;
+    UnkStageDat* map = slot->unk4;
+    unsigned tracks = 0;
+    LightList** lights = NULL;
+    HSD_FogDesc* fog = NULL;
+    for (int i = 0; i < map->unkC; ++i) {
+        if (callbacks[i].x10.flags & 0x80000000u) lights = map->unk8[i].x18;
+        if (callbacks[i].x10.flags & 0x40000000u) fog = map->unk8[i].x1C;
+    }
+    if (fog) {
+        require_range(a, fog, sizeof(*fog));
+        swap_words(&fog->type, 1);
+        swap_words(&fog->start, 2);
+        if (fog->fogadjdesc || fog->type != GX_FOG_LIN || !(fog->end > fog->start))
+            OSPanic(__FILE__, __LINE__, "stage fog");
+    }
+    if (map->unk1C < 0 || (unsigned)map->unk1C > a->header.data_size / sizeof(LightOverrideEntry))
+        OSPanic(__FILE__, __LINE__, "stage light override count");
+    if (map->unk1C) require_range(a, map->unk18, map->unk1C * sizeof(LightOverrideEntry));
+    for (unsigned i = 0; ; ++i) {
+        require_range(a, lights, (i + 1) * sizeof(*lights));
+        LightList* entry = lights[i];
+        if (!entry) break;
+        require_range(a, entry, sizeof(*entry));
+        HSD_LightDesc* light = entry->desc;
+        require_range(a, light, sizeof(*light));
+        swap_halves(&light->flags, 2);
+        if (light->next || light->class_name || light->attnflags || light->interest ||
+            (light->flags != 4 && light->flags != 13 && light->flags != 14))
+            OSPanic(__FILE__, __LINE__, "stage light");
+        if (light->position) {
+            require_range(a, light->position, sizeof(*light->position));
+            swap_words(&light->position->pos, 3);
+            unsigned words = light->flags == 14 ? 3 : 1;
+            require_range(a, light->u.p, words * 4);
+            swap_words(light->u.p, words);
+        }
+        if (!entry->anims) continue;
+        require_range(a, entry->anims, sizeof(*entry->anims));
+        HSD_LightAnim* anim = entry->anims[0];
+        if (!anim) continue;
+        require_range(a, anim, sizeof(*anim));
+        if (anim->next || anim->interest_anim)
+            OSPanic(__FILE__, __LINE__, "stage light animation");
+        animation_tracks(a, &tracks, anim->aobjdesc, false);
+        if (anim->position_anim) {
+            require_range(a, anim->position_anim, sizeof(*anim->position_anim));
+            animation_tracks(a, &tracks, anim->position_anim->aobjdesc, true);
+        }
+    }
+}
+
 static void stage_archive(HSD_Archive* archive, UnkStageDat* map)
 {
     GroundParam* ground = HSD_ArchiveGetPublicAddress(archive, "grGroundParam");
@@ -653,6 +776,9 @@ static void stage_archive(HSD_Archive* archive, UnkStageDat* map)
         struct Ground_801C34AC_entry* entry = &map->unk0[i];
         stage_array(archive, entry->pairs, &entry->pair_count, sizeof(*entry->pairs));
         swap_halves(entry->pairs, 2 * entry->pair_count);
+        for (int j = 0; j < entry->pair_count; ++j)
+            if ((unsigned)entry->pairs[j].stage_joint_index >= ARRAY_SIZE(stage_info.x280))
+                OSPanic(__FILE__, __LINE__, "stage joint index");
     }
     for (int i = 0; i < map->unkC; ++i) {
         struct UnkStageDat_x8_t* obj = &map->unk8[i];

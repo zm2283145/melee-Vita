@@ -45,18 +45,12 @@ DerivePointerAlignment: false
 DisableFormat: false
 ForEachMacros: []
 IncludeCategories:
-  - Regex: '^<aurora/'
-    Priority: 1
   - Regex: '^<dolphin/'
-    Priority: 2
-  - Regex: '^<SDL3/'
-    Priority: 3
+    Priority: 1
   - Regex: '^<'
-    Priority: 4
-  - Regex: '^"pc/'
-    Priority: 5
+    Priority: 2
   - Regex: '^"'
-    Priority: 6
+    Priority: 3
 IndentCaseLabels: false
 IndentWidth: 4
 IndentWrappedFunctionNames: false

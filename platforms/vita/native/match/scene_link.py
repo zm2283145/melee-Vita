@@ -195,7 +195,7 @@ def demo_preload_sources(root, stock_link=False):
 def bound_dispatch(root, direct, stock_link=False, classic=False, classic_smoke=False, one_player=False):
     gm = root / "src/melee/gm"
     if stock_link:
-        # Compile the full port's dispatcher and update loop against the native HSD ABI.
+        # Apply the two local scene overrides before adapting the pinned sources.
         for unit in ("gm_1A3F.c", "gmscene.c"):
             shutil.copyfile(VITA.parents[1] / "src/melee/gm" / unit, gm / unit)
     # Only the test ELF slices off references beyond its stopping point.

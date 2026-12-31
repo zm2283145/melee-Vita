@@ -1,10 +1,7 @@
 #include <assert.h>
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <string.h>
 
-#include "pc/gx_texture_compat.h"
 #include "texture_decoder.h"
 
 #define GX_TF_RGB565 4U
@@ -31,31 +28,18 @@ static void test_poke_floats_toon_texture_byte_order(void)
         RGBA8(49, 150, 41, 255),
         RGBA8(16, 16, 33, 255),
     };
-    uint16_t pixels[16];
-    uint8_t normalized_bytes[sizeof(pixels)];
+    uint8_t pixels[sizeof(values)];
     uint32_t decoded[16];
-    bool normalized = false;
     size_t i;
     size_t j;
 
-    memcpy(pixels, values, sizeof(pixels));
-    assert(pc_normalize_gx_u16_texture(
-        pixels, sizeof(pixels) / sizeof(pixels[0]), &normalized));
-    assert(normalized);
-
-    for (i = 0; i < sizeof(pixels) / sizeof(pixels[0]); i++) {
-        const uint8_t* bytes = (const uint8_t*) pixels;
-        assert(bytes[i * 2] == (uint8_t) (values[i] >> 8));
-        assert(bytes[i * 2 + 1] == (uint8_t) values[i]);
+    for (i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        pixels[i * 2] = (uint8_t) (values[i] >> 8);
+        pixels[i * 2 + 1] = (uint8_t) values[i];
     }
 
-    memcpy(normalized_bytes, pixels, sizeof(pixels));
-    assert(!pc_normalize_gx_u16_texture(
-        pixels, sizeof(pixels) / sizeof(pixels[0]), &normalized));
-    assert(memcmp(normalized_bytes, pixels, sizeof(pixels)) == 0);
-
     assert(melee_vita_decode_texture_raw(
-               (const unsigned char*) pixels, 4, 4, GX_TF_RGB565,
+               pixels, 4, 4, GX_TF_RGB565,
                NULL, 0, 0, decoded,
                sizeof(decoded) / sizeof(decoded[0])) == 0);
     for (i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {

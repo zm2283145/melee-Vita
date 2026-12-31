@@ -1,5 +1,4 @@
 ---
-# Clang-Tidy configuration for melee-pc
 Checks: >
   -*,
   bugprone-argument-comment,
@@ -27,7 +26,7 @@ Checks: >
 
 WarningsAsErrors: ''
 
-HeaderFilterRegex: 'src/pc/.*'
+HeaderFilterRegex: 'platforms[/\\]vita[/\\].*'
 
 CheckOptions:
   - key: readability-redundant-declaration.IgnoreMacros

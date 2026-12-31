@@ -12,8 +12,6 @@ Credit: ConsoleMods Wiki contributors. The site's general disclaimer says
 its media is Creative Commons Attribution unless marked otherwise:
 https://consolemods.org/wiki/ConsoleMods_Wiki:General_disclaimer
 
-To regenerate the checked-in Vita-only IA4 texture, first extract GmPause.dat
-from your own Melee disc to build-vita/GmPause.dat, then run
-`python platforms/vita/generate_pause_exit_prompt.py`. The generator keeps
-the stock RESET and RETRY lettering from that archive. Normal builds only
-need the checked-in include; other platforms keep their original archive art.
+The native match build runs generate_pause_exit_prompt.py --buttons-only
+to create vita_pause_buttons.inc in the temporary source tree. Only the
+button rows are generated. The lettering comes from the disc at runtime.

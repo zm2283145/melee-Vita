@@ -1,51 +1,17 @@
-build/
-build-win/
-build-vita/
-dist/
-*.inc
-!platforms/vita/native/movie.inc
-!platforms/vita/native/dvd_io.inc
-!platforms/vita/native/match/ground_vertices.inc
+/build-vita/
 __pycache__/
+*.vpk
+*.elf
+*.velf
+eboot.bin
 
-# Internal working notes stay local; only the screenshots are published.
-docs/*
-!docs/screenshots/
-!docs/CODING_STYLE.md
-
-# Android build outputs (CI builds these from source).
-platforms/android/.gradle/
-platforms/android/.idea/
-platforms/android/local.properties
-platforms/android/*/build/
-platforms/android/app/libs/
-platforms/android/app/src/main/jniLibs/
-platforms/android/app/src/main/assets/
-
-# Release signing material stays local; CI reads it from repository secrets.
-platforms/android/melee-release.keystore
-platforms/android/release-signing.env
-
-# Proton/wine leavings from tools/run_proton.sh.
-vkd3d-proton.cache*
-steam_appid.txt
-
-# User-supplied retail game/disc data must never enter source control.
+# Local disc images, extracted archives and card data
 *.iso
 *.gcm
 *.ciso
 *.rvz
 *.wbfs
 *.dol
-
-# Generated Giga Bowser CSP textures are source assets for the Vita build.
-!src/melee/mn/giga_bowser_csp_re.inc
-!src/melee/mn/giga_bowser_csp_bu.inc
-!src/melee/mn/giga_bowser_csp_bk.inc
-!src/melee/mn/giga_bowser_csp_ye.inc
-!src/melee/mn/giga_bowser_csp_wh.inc
-# Vita-only pause prompt is a generated source texture.
-!src/melee/gm/vita_pause_exit_prompt.inc
-!platforms/vita/native/match/stage_fog.inc
-!platforms/vita/native/match/vortex.inc
-/build-ps5*/
+*.dat
+game.bin
+game.dir

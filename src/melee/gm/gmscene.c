@@ -1,7 +1,4 @@
 #include "gmscene.h"
-#ifdef TARGET_PC
-#include "pc/widescreen.h"
-#endif
 
 #include "gm_1A36.h"
 #include "gm_unsplit.h"
@@ -190,13 +187,6 @@ void gm_801A4B74(void)
 void gm_801A4B88(struct GameSceneInfo* info)
 {
     gm_804D6720 = info;
-#ifdef TARGET_PC
-    /* Every mode fights in a VS scene: Classic, Adventure, All-Star, Event,
-     * Stadium and Special Smash all arrive here with GS_VS. Menus, results and
-     * cutscenes keep the original aspect. */
-    pc_widescreen_set_scene(info && (info->scene_kind == GS_VS ||
-        info->scene_kind == GS_SUDDEN_DEATH || info->scene_kind == GS_TRAINING));
-#endif
 }
 
 /// @brief returns a pointer to the current scenes enter data

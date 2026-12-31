@@ -5,9 +5,9 @@ three before redistributing any part of it.
 
 ## 1. Game code — NOT licensed
 
-`src/melee/` and `src/sysdolphin/` are a decompilation of Super Smash Bros.
-Melee, derived from [doldecomp/melee](https://github.com/doldecomp/melee) and
-adapted here to a 64-bit little-endian data model.
+The scene overrides in `src/melee/gm/` and the game sources read from a
+separate [doldecomp/melee](https://github.com/doldecomp/melee) checkout
+derive from Super Smash Bros. Melee.
 
 Super Smash Bros. Melee is copyright Nintendo / HAL Laboratory. The upstream
 decompilation project publishes no license, and neither this repository nor
@@ -18,14 +18,13 @@ The GPL in `COPYING` does not, and cannot, apply to this code. Because these
 files cannot be relicensed, the repository as a whole is not distributable
 under the GPL — only the port code in section 2 is.
 
-No game assets are contained in this repository. Textures, audio, models,
-text, and the two HSD font atlases are all read at runtime from a disc image
-the user supplies; see `src/pc/discfont.c`.
+The disc image is not distributed here. Users must supply their own copy
+for runtime assets such as textures, audio and models.
 
 ## 2. Port code — GPL-3.0-or-later
 
-`src/pc/`, `tools/`, `platforms/`, `cmake/` and `.github/` are original work
-for this port.
+This license covers original port work in `platforms/vita/`, not the game
+code described above or third-party materials.
 
     Copyright (C) 2026 the melee-pc contributors
 
@@ -46,12 +45,7 @@ The full text is in [`COPYING`](COPYING).
 
 ## 3. Third-party components
 
-- `extern/aurora/` — aurora, MIT. See `extern/aurora/LICENSE`.
-- `resources/font.ttf`, `resources/font-bold.ttf` — Liberation Sans, SIL Open
-  Font License. See `resources/FONT-LICENSE.txt`.
-- `platforms/android/app/src/main/java/org/libsdl/` — SDL3, zlib license.
-- Dawn, SDL3, nod, RmlUi and the other dependencies are fetched at build time
-  under their own licenses.
-
-MIT, zlib and the SIL OFL are all GPL-3.0 compatible, so combining them with
-the port code in section 2 is fine.
+- The pause-button icons are credited to ConsoleMods Wiki contributors.
+  See the [artwork attribution and terms](platforms/vita/assets/buttons/README.txt).
+- External tools and libraries, including VitaSDK, vita2d and TurboJPEG,
+  retain their own licenses.

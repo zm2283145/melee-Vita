@@ -890,8 +890,8 @@ static inline long DVDGetDriveStatus(void) { return vita_dvd_pending() ? 1 : 0; 
         if not direct:
             sis.write_text('#include "gx_draw.h"\n' + text, encoding="utf-8")
         for name in ("startup.c", "crash.c", "gx_startup.c", "gx_draw.c", "gx_draw.h", "overlay.c", "display_copy.c", "display_copy.h",
-                     "notice.c", "notice.h", "audio_startup.c", "audio_startup.h", "ax_native.c", "reverb_std.h",
-                     "toy_storage.h", "sound_data.h", "card_storage.c", "archive_data.c"):
+                     "notice.c", "notice.h", "movie.inc", "dvd_io.inc", "audio_startup.c", "audio_startup.h", "ax_native.c", "reverb_std.h",
+                     "toy_storage.h", "trophy_metadata.h", "sound_data.h", "card_storage.c", "archive_data.c"):
             shutil.copyfile(native / name, root / name)
         toy = root / "src/melee/ty/toy.c"
         text = toy.read_text(encoding="utf-8")

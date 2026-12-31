@@ -1,0 +1,551 @@
+#include <dolphin.h>
+#include <dolphin/card.h>
+#include <dolphin/db.h>
+#include <dolphin/os.h>
+#include <dolphin/os/OSAlarm.h>
+#include <dolphin/pad.h>
+#include <dolphin/vi.h>
+#pragma push_macro("TRUE")
+#pragma push_macro("FALSE")
+#include <sysdolphin/baselib/sislib_font.h>
+#pragma pop_macro("FALSE")
+#pragma pop_macro("TRUE")
+#include <psp2/ctrl.h>
+#include <psp2/appmgr.h>
+#include <psp2/display.h>
+#include <psp2/io/fcntl.h>
+#include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/sysmem.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <db.inc>
+#ifdef DIRECT_NOTICE
+#include "notice.h"
+#include <psp2/kernel/threadmgr.h>
+#define live_css manual_vs
+static const bool css_stress = false;
+#endif
+#include "display_copy.h"
+#ifdef DIRECT_NOTICE
+struct TitleReturn title_return;
+#endif
+#include "audio_startup.h"
+
+DBInterface* __DBInterface;
+enum { MemSize = 24 * 1024 * 1024, DiscSize = 1459978240 };
+u8* vita_mem1;
+static OSTime epoch;
+static u32 first_vblank;
+static SceUID disc = -1;
+static const char disc_path[] = "ux0:data/GALE01.iso";
+static const char card_dir[] = "ux0:data/MLNAT0001-card";
+static unsigned long reset_code;
+static u32 progressive;
+
+u32 OSGetProgressiveMode(void) { return progressive; }
+
+void OSSetProgressiveMode(u32 mode)
+{
+    if (mode > 1) OSPanic(__FILE__, __LINE__, "invalid progressive preference");
+    progressive = mode;
+}
+
+void vita_launch(int argc, char** argv)
+{
+    for (int i = 0; i < argc; ++i)
+        if (!strcmp(argv[i], "--os-restart")) reset_code = 0x80000000;
+}
+
+unsigned long OSGetResetCode(void) { return reset_code; }
+
+void OSResetSystem(int reset, u32 code, BOOL force_menu)
+{
+    if (force_menu || code || (reset != OS_RESET_RESTART && reset != OS_RESET_HOTRESET))
+        OSPanic(__FILE__, __LINE__, "unsupported reset request");
+    char* args[] = { "app0:eboot.bin", reset == OS_RESET_RESTART ? "--os-restart" : NULL, NULL };
+    int result = sceAppMgrLoadExec(args[0], args, NULL);
+    OSPanic(__FILE__, __LINE__, "LoadExec returned %d", result);
+}
+
+void OSPanic(const char* file, int line, const char* format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    FILE* log = fopen("ux0:data/MLNAT0001.txt", "a");
+    if (log) {
+        fprintf(log, "NATIVE FAIL %s:%d ", file, line);
+        vfprintf(log, format, args);
+        fputc('\n', log);
+        fclose(log);
+    }
+    va_end(args);
+    exit(1);
+}
+
+static OSTime elapsed(void)
+{
+    return OSMicrosecondsToTicks(sceKernelGetProcessTimeWide());
+}
+
+void OSInit(void)
+{
+    if (vita_mem1) return;
+    SceUID block = sceKernelAllocMemBlock("MEM1", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,
+                                          MemSize, NULL);
+    void* base;
+    if (block < 0 || sceKernelGetMemBlockBase(block, &base) < 0)
+        OSPanic(__FILE__, __LINE__, "MEM1 allocation");
+    vita_mem1 = base;
+    memset(base, 0, MemSize);
+    __DBInterface = (DBInterface*) (vita_mem1 + OS_DBINTERFACE_ADDR);
+    OSBootInfo* info = base;
+    info->memorySize = MemSize;
+    info->arenaLo = vita_mem1 + 0x3100;
+    info->arenaHi = vita_mem1 + MemSize;
+    OSSetArenaLo(info->arenaLo);
+    OSSetArenaHi(info->arenaHi);
+    __OSBusClock = 162000000;
+    __OSCoreClock = 486000000;
+    time_t now = time(NULL);
+    if (now == (time_t) -1) OSPanic(__FILE__, __LINE__, "RTC");
+    epoch = OSSecondsToTicks((OSTime) now - 946684800) - elapsed();
+}
+
+u32 OSGetPhysicalMemSize(void) { return ((OSBootInfo*) vita_mem1)->memorySize; }
+u32 OSGetConsoleSimulatedMemSize(void) { return OSGetPhysicalMemSize(); }
+OSTime OSGetTime(void) { return epoch + elapsed(); }
+OSTick OSGetTick(void) { return (OSTick) OSGetTime(); }
+
+static OSTime deadline;
+static BOOL enabled, initialized, delivering;
+
+#ifdef DIRECT_NOTICE
+static void (*input_tick)(void);
+static uint64_t input_epoch, input_period, input_count;
+#if defined(VITA_REGULAR_ENDING) && !defined(VITA_STADIUM_BENCHMARK)
+static BOOL sampling_input, card_present;
+static SceUID card_monitor;
+#endif
+
+void vita_input_schedule(s64 period, void (*tick)(void))
+{
+    if (period < 0 || (!!period != !!tick)) OSPanic(__FILE__, __LINE__, "input timer");
+    input_tick = tick;
+    input_epoch = sceKernelGetProcessTimeWide();
+    input_period = period;
+    input_count = 1;
+}
+#endif
+
+static void SetTimer(OSAlarm* alarm) { deadline = alarm->fire; }
+static OSTime __OSGetSystemTime(void) { return elapsed(); }
+static OSTime __OSTimeToSystemTime(OSTime time) { return time - epoch; }
+
+#include <alarms.inc>
+
+void OSInitAlarm(void)
+{
+    if (initialized) return;
+    AlarmQueue.head = AlarmQueue.tail = NULL;
+    enabled = initialized = TRUE;
+}
+
+// Deliver only on the game thread. A handler may cancel or rearm itself.
+static void poll_alarms(void)
+{
+    if (!enabled || delivering) return;
+    delivering = TRUE;
+#ifdef DIRECT_NOTICE
+    // Retain fractional microseconds across samples. Never discard an elapsed tick.
+    uint64_t now = sceKernelGetProcessTimeWide();
+    while (input_tick && now - input_epoch >= OSTicksToMicroseconds(input_count * input_period)) {
+        ++input_count;
+#if defined(VITA_REGULAR_ENDING) && !defined(VITA_STADIUM_BENCHMARK)
+        sampling_input = TRUE;
+#endif
+        input_tick();
+#if defined(VITA_REGULAR_ENDING) && !defined(VITA_STADIUM_BENCHMARK)
+        sampling_input = FALSE;
+#endif
+    }
+#endif
+    while (AlarmQueue.head && elapsed() >= deadline) {
+        OSAlarm* alarm = AlarmQueue.head;
+        OSAlarmHandler handler = alarm->handler;
+        OSCancelAlarm(alarm);
+        if (alarm->period > 0) InsertAlarm(alarm, 0, handler);
+        handler(alarm, NULL);
+    }
+    delivering = FALSE;
+}
+
+BOOL OSDisableInterrupts(void)
+{
+    BOOL previous = enabled;
+    enabled = FALSE;
+    return previous;
+}
+
+#include "dvd_io.inc"
+
+BOOL OSRestoreInterrupts(BOOL level)
+{
+    BOOL previous = enabled;
+    enabled = level;
+    if (level) {
+        enabled = FALSE;
+        vita_card_dispatch();
+        enabled = TRUE;
+        dispatch_reads();
+        vita_ar_dispatch();
+        vita_audio_poll();
+    }
+    poll_alarms();
+    return previous;
+}
+
+#if defined(VITA_MIX_WORKER) || defined(VITA_REGULAR_ENDING)
+// Service only audio between draw passes. Input, reads and alarms keep their
+// existing delivery points.
+void vita_draw_pump(void)
+{
+    if (!enabled) return;
+    enabled = FALSE;
+    vita_audio_pump();
+    enabled = TRUE;
+}
+#endif
+
+static VIRetraceCallback PreCB, PostCB;
+#include <retrace.inc>
+
+void VIInit(void)
+{
+    int count = sceDisplayGetVcount();
+    if (count < 0) OSPanic(__FILE__, __LINE__, "display counter");
+    first_vblank = count;
+    PreCB = PostCB = NULL;
+}
+
+u32 VIGetRetraceCount(void)
+{
+    int count = sceDisplayGetVcount();
+    if (count < 0) OSPanic(__FILE__, __LINE__, "display counter");
+    return (u32) count - first_vblank;
+}
+
+void VIWaitForRetrace(void)
+{
+    MARK(start);
+    if (sceDisplayWaitVblankStart() < 0) OSPanic(__FILE__, __LINE__, "vblank");
+    CHARGE(wait, start);
+    u32 count = VIGetRetraceCount();
+    BOOL previous = OSDisableInterrupts();
+    if (PreCB) PreCB(count);
+#ifndef DIRECT_NOTICE
+    vita_vi_latch();
+#endif
+    if (PostCB) PostCB(count);
+    OSRestoreInterrupts(previous);
+}
+
+void __DVDFSInit(void);
+
+TextGlyphTexture HSD_SisLib_FontAtlas[287] __attribute__((aligned(32)));
+
+static void load_sis_atlas(u32 dol)
+{
+    // GALE01 symbols.txt: 0x8040CD40, 287 tiled 32x32 I4 glyphs.
+    const u32 address = 0x8040cd40, size = sizeof(HSD_SisLib_FontAtlas);
+    u32 sections[54];
+    if (dol > DiscSize - sizeof(sections) || sceIoPread(disc, sections, sizeof(sections), dol) != sizeof(sections))
+        OSPanic(__FILE__, __LINE__, "DOL header");
+    for (int i = 7; i < 18; ++i) {
+        u32 base = __builtin_bswap32(sections[18 + i]);
+        u32 length = __builtin_bswap32(sections[36 + i]);
+        if (base > address || length < size || address - base > length - size) continue;
+        uint64_t offset = (uint64_t) dol + __builtin_bswap32(sections[i]) + (address - base);
+        if (offset > DiscSize - size || sceIoPread(disc, HSD_SisLib_FontAtlas, size, offset) != (int)size)
+            OSPanic(__FILE__, __LINE__, "SIS atlas read");
+        u32 crc = ~0u;
+        for (u32 j = 0; j < size; ++j) {
+            crc ^= ((const u8*) HSD_SisLib_FontAtlas)[j];
+            for (int bit = 0; bit < 8; ++bit)
+                crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320u : 0);
+        }
+        if (~crc != 0xc51d945bu) OSPanic(__FILE__, __LINE__, "Rev 2 SIS atlas mismatch");
+        return;
+    }
+    OSPanic(__FILE__, __LINE__, "missing SIS atlas section");
+}
+
+void DVDInit(void)
+{
+    if (disc >= 0) return;
+    OSBootInfo* info = (OSBootInfo*) vita_mem1;
+    disc = sceIoOpen(disc_path, SCE_O_RDONLY, 0);
+    u32 header[3];
+    if (disc < 0 || sceIoLseek(disc, 0, SCE_SEEK_END) != DiscSize ||
+        sceIoPread(disc, &info->DVDDiskID, 32, 0) != 32 ||
+        memcmp(&info->DVDDiskID, "GALE01\0\2", 8) ||
+        sceIoPread(disc, header, sizeof(header), 0x420) != sizeof(header))
+        OSPanic(__FILE__, __LINE__, "GALE01 Rev 2 disc");
+    load_sis_atlas(__builtin_bswap32(header[0]));
+    u32 offset = __builtin_bswap32(header[1]), size = __builtin_bswap32(header[2]);
+    if (size < 12 || size > 1024 * 1024 || offset > DiscSize - size)
+        OSPanic(__FILE__, __LINE__, "disc table range");
+    u32* table = OSAllocFromArenaHi(size, 32);
+    if (sceIoPread(disc, table, size, offset) != (int)size)
+        OSPanic(__FILE__, __LINE__, "disc table read");
+    u32 count = __builtin_bswap32(table[2]);
+    if (!count || count > (size - 1) / 12 || __builtin_bswap32(table[0]) >> 24 != 1)
+        OSPanic(__FILE__, __LINE__, "disc root");
+    for (u32 i = 0; i < count; ++i) {
+        u32* entry = table + 3 * i;
+        for (int j = 0; j < 3; ++j) entry[j] = __builtin_bswap32(entry[j]);
+        u32 name = count * 12 + (entry[0] & 0xffffff);
+        if (name >= size || !memchr((u8*) table + name, 0, size - name))
+            OSPanic(__FILE__, __LINE__, "disc filename");
+        if (entry[0] >> 24) {
+            if (entry[1] > i || entry[2] <= i || entry[2] > count)
+                OSPanic(__FILE__, __LINE__, "disc directory");
+        } else if (entry[1] > DiscSize || entry[2] > DiscSize - entry[1]) {
+            OSPanic(__FILE__, __LINE__, "disc file");
+#ifdef DIRECT_NOTICE
+        } else if (entry[2] == 276257 && !strcmp((char*)table + name, "GmTtAll.usd")) {
+            title_address = entry[1];
+        } else if (entry[2] == 2155311 && !strcmp((char*)table + name, "MnMaAll.usd")) {
+            menu_address = entry[1];
+#if VITA_MENU_HANDOFF
+            css_files[0].address = menu_address;
+#endif
+        } else {
+            for (unsigned k = 0; k < ARRAY_SIZE(css_files); ++k)
+                if (entry[2] == css_files[k].size && !strcmp((char*)table + name, css_files[k].name))
+                    css_files[k].address = entry[1];
+#endif
+        }
+    }
+    info->FSTLocation = table;
+    info->FSTMaxLength = size;
+    info->arenaHi = OSGetArenaHi();
+    // Dolphin OSInit enables long filenames before DVDFS handles disc paths.
+    extern unsigned long __DVDLongFileNameFlag;
+    __DVDLongFileNameFlag = 1;
+    __DVDFSInit();
+#ifdef MANUAL_VS_HARDWARE
+    extern void vita_index_disc(void);
+    vita_index_disc();
+#endif
+}
+
+DVDDiskID* DVDGetCurrentDiskID(void) { return &((OSBootInfo*) vita_mem1)->DVDDiskID; }
+
+// ARQ and AX share CPU memory on Vita, not a separate DMA cache domain.
+void DCStoreRange(void* addr, u32 length)
+{
+    if (length && !addr) OSPanic(__FILE__, __LINE__, "invalid cache range");
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+}
+
+void DCInvalidateRange(void* addr, u32 length)
+{
+    if (length && !addr) OSPanic(__FILE__, __LINE__, "invalid cache range");
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+}
+
+void DCFlushRangeNoSync(void* addr, u32 length) { DCStoreRange(addr, length); }
+
+void DCFlushRange(void* addr, u32 length)
+{
+    DCStoreRange(addr, length);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+static u32 pad_spec = PAD_SPEC_5;
+static uint64_t sample_interval, next_sample;
+static SceCtrlData sample;
+
+void PADSetSpec(u32 spec)
+{
+    if (spec != PAD_SPEC_5) OSPanic(__FILE__, __LINE__, "unsupported PAD spec %u", spec);
+    pad_spec = spec;
+}
+
+unsigned long PADGetSpec(void) { return pad_spec; }
+
+void PADSetSamplingRate(unsigned long ms)
+{
+    if (ms > 11) OSPanic(__FILE__, __LINE__, "PAD sampling interval");
+    sample_interval = 1000 * ms;
+    next_sample = 0;
+}
+
+int PADReset(unsigned long mask)
+{
+    if (!(mask & PAD_CHAN0_BIT)) return FALSE;
+    next_sample = 0;
+    return sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE) >= 0;
+}
+
+BOOL PADInit(void)
+{
+    if (!PADReset(PAD_CHAN0_BIT))
+        OSPanic(__FILE__, __LINE__, "controller sampling");
+    return TRUE;
+}
+
+BOOL OSGetResetSwitchState(void)
+{
+    const u32 chord = SCE_CTRL_START | SCE_CTRL_SELECT | SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER;
+    return (sample.buttons & chord) == chord;
+}
+
+void PADControlMotor(s32 channel, u32 command)
+{
+    if (channel < 0 || channel >= PAD_MAX_CONTROLLERS || command > PAD_MOTOR_STOP_HARD)
+        OSPanic(__FILE__, __LINE__, "PAD motor request");
+    // Human VS selections request rumble even on a pad with no motor.
+#ifdef DIRECT_NOTICE
+    if (manual_vs) return;
+#endif
+    if (command == PAD_MOTOR_RUMBLE)
+        OSPanic(__FILE__, __LINE__, "no controller motor");
+}
+
+static s8 axis(int value) { return value < -127 ? -127 : value > 127 ? 127 : value; }
+
+#ifdef STOCK_CALLBACKS
+static bool wait_pad_release;
+
+void vita_wait_pad_release(void)
+{
+    wait_pad_release = true;
+}
+#endif
+
+u32 PADRead(PADStatus* pads)
+{
+    memset(pads, 0, sizeof(*pads) * PAD_MAX_CONTROLLERS);
+    for (int i = 1; i < PAD_MAX_CONTROLLERS; ++i) pads[i].err = PAD_ERR_NO_CONTROLLER;
+#ifdef VITA_STADIUM_BENCHMARK
+    return 0;
+#endif
+#if defined(VITA_MENU_HANDOFF) || defined(VITA_CLASSIC_SMOKE) || defined(VITA_ADVENTURE_BENCHMARK)
+    extern unsigned card_buttons;
+    SceCtrlData pad = {.buttons = card_buttons, .lx = 128, .ly = 128, .rx = 128, .ry = 128};
+#if defined(VITA_CLASSIC_SMOKE) || defined(VITA_ADVENTURE_BENCHMARK)
+    extern int test_css_right, test_css_vertical;
+    pad.lx += 127 * test_css_right;
+    pad.ly -= 127 * test_css_vertical;
+#endif
+#else
+    uint64_t now = sceKernelGetProcessTimeWide();
+    if (now >= next_sample) {
+        if (sceCtrlPeekBufferPositive(0, &sample, 1) != 1) {
+            pads->err = PAD_ERR_NOT_READY;
+            return 0;
+        }
+        next_sample = now + sample_interval;
+    }
+    SceCtrlData pad = sample;
+#endif
+#ifdef STOCK_CALLBACKS
+    if (wait_pad_release) {
+        if (pad.buttons || abs(pad.lx - 128) > 30 || abs(pad.ly - 128) > 30 ||
+            abs(pad.rx - 128) > 30 || abs(pad.ry - 128) > 30)
+            return 0;
+        wait_pad_release = false;
+    }
+#endif
+#ifdef DIRECT_NOTICE
+    extern unsigned card_buttons;
+    extern int test_css_right, test_css_vertical, test_stick_strength;
+    if (!manual_vs) {
+        if (test_css_right) pad.lx = 128 + test_css_right * test_stick_strength;
+        if (test_css_vertical) pad.ly = 128 - test_css_vertical * test_stick_strength;
+        pad.buttons |= card_buttons;
+    }
+#endif
+    static const struct { u32 key; u16 button; } map[] = {
+        {SCE_CTRL_UP, PAD_BUTTON_UP}, {SCE_CTRL_DOWN, PAD_BUTTON_DOWN},
+        {SCE_CTRL_LEFT, PAD_BUTTON_LEFT}, {SCE_CTRL_RIGHT, PAD_BUTTON_RIGHT},
+        {SCE_CTRL_CROSS, PAD_BUTTON_A}, {SCE_CTRL_CIRCLE, PAD_BUTTON_B},
+        {SCE_CTRL_SQUARE, PAD_BUTTON_X}, {SCE_CTRL_TRIANGLE, PAD_BUTTON_Y},
+        {SCE_CTRL_LTRIGGER, PAD_TRIGGER_L}, {SCE_CTRL_RTRIGGER, PAD_TRIGGER_R},
+        {SCE_CTRL_SELECT, PAD_TRIGGER_Z}, {SCE_CTRL_START, PAD_BUTTON_START},
+    };
+    for (unsigned i = 0; i < ARRAY_SIZE(map); ++i)
+        if (pad.buttons & map[i].key) pads->button |= map[i].button;
+    pads->stickX = axis(pad.lx - 128);
+    pads->stickY = axis(128 - pad.ly);
+    pads->substickX = axis(pad.rx - 128);
+    pads->substickY = axis(128 - pad.ry);
+    pads->triggerLeft = pads->button & PAD_TRIGGER_L ? 255 : 0;
+    pads->triggerRight = pads->button & PAD_TRIGGER_R ? 255 : 0;
+    pads->analogA = pads->button & PAD_BUTTON_A ? 255 : 0;
+    pads->analogB = pads->button & PAD_BUTTON_B ? 255 : 0;
+    return 0; // The built-in controls have no rumble motor.
+}
+
+#ifndef VITA_STADIUM_BENCHMARK
+static BOOL card_directory_present(void)
+{
+    struct stat st;
+    return !stat(card_dir, &st) && S_ISDIR(st.st_mode);
+}
+
+#ifdef VITA_REGULAR_ENDING
+// Each pad tick probes the same directory for both saves and snapshots.
+// A foreground stat can block behind ISO traffic for longer than the PCM queue.
+static int monitor_card(SceSize size, void* args)
+{
+    for (;;) {
+        if (sceKernelDelayThread(100000) < 0) OSPanic(__FILE__, __LINE__, "card monitor timer");
+        __atomic_store_n(&card_present, card_directory_present(), __ATOMIC_RELEASE);
+    }
+}
+#endif
+#endif
+
+BOOL CARDProbe(long channel)
+{
+#ifdef VITA_STADIUM_BENCHMARK
+    return FALSE;
+#else
+    if (channel != 0) return FALSE;
+#ifdef VITA_REGULAR_ENDING
+    if (sampling_input && card_monitor)
+        return __atomic_load_n(&card_present, __ATOMIC_ACQUIRE);
+#endif
+    return card_directory_present();
+#endif
+}
+
+s32 CARDProbeEx(s32 channel, s32* size, s32* sector)
+{
+    if (!CARDProbe(channel)) return CARD_RESULT_NOCARD;
+    if (size) *size = 64; // 8 MiB virtual card, reported in megabits.
+    if (sector) *sector = 8192;
+    return CARD_RESULT_READY;
+}
+
+void CARDInit(void)
+{
+#ifndef VITA_STADIUM_BENCHMARK
+    if ((mkdir(card_dir, 0700) && errno != EEXIST) || !CARDProbe(0))
+        OSPanic(__FILE__, __LINE__, "isolated card directory");
+#ifdef VITA_REGULAR_ENDING
+    if (manual_vs && !card_monitor) {
+        __atomic_store_n(&card_present, TRUE, __ATOMIC_RELEASE);
+        card_monitor = sceKernelCreateThread("Card monitor", monitor_card, 0x10000101,
+                                             0x10000, 0, 0, NULL);
+        if (card_monitor < 0 || sceKernelStartThread(card_monitor, 0, NULL) < 0)
+            OSPanic(__FILE__, __LINE__, "card monitor startup");
+    }
+#endif
+#endif
+}

@@ -163,8 +163,8 @@ static void decode_rgba8(const unsigned char* source, uint32_t width,
     }
 }
 
-static int texture_storage_size(uint32_t width, uint32_t height,
-                                uint32_t format, uint32_t* size)
+int melee_vita_texture_storage_size(uint32_t width, uint32_t height,
+                                    uint32_t format, uint32_t* size)
 {
     uint32_t block_width, block_height, block_bytes;
     if (format == GX_TF_I4 || format == GX_TF_C4 || format == GX_TF_CMPR) {
@@ -306,6 +306,11 @@ static void decode_ci(const unsigned char* source, uint32_t width,
     const uint32_t block_height = format == GX_TF_C4 ? 8u : 4u;
     const uint32_t blocks_x = (width + block_width - 1u) / block_width;
     const uint32_t blocks_y = (height + block_height - 1u) / block_height;
+    // CSS portraits reuse the same small palette across thousands of texels.
+    uint32_t colors[256];
+    const uint32_t count = format == GX_TF_C4 ? 16u : format == GX_TF_C8 ? 256u : 0u;
+    for (uint32_t i = 0; i < count; ++i)
+        colors[i] = palette_color(palette, i, palette_format, palette_entries);
     for (uint32_t by = 0; by < blocks_y; ++by) {
         for (uint32_t bx = 0; bx < blocks_x; ++bx) {
             const unsigned char* block = source + (by * blocks_x + bx) * 32u;
@@ -324,7 +329,7 @@ static void decode_ci(const unsigned char* source, uint32_t width,
                     const uint32_t px = bx * block_width + x;
                     const uint32_t py = by * block_height + y;
                     if (px < width && py < height)
-                        output[py * width + px] = palette_color(
+                        output[py * width + px] = count ? colors[index] : palette_color(
                             palette, index, palette_format, palette_entries);
                 }
             }
@@ -373,7 +378,7 @@ int melee_vita_decode_texture(const unsigned char* image_desc,
         (uint64_t) *width * *height > pixel_capacity)
         return -2;
     uint32_t storage_size;
-    if (!texture_storage_size(*width, *height, *format, &storage_size))
+    if (!melee_vita_texture_storage_size(*width, *height, *format, &storage_size))
         return -4;
     if (!in_archive(image_pointer, storage_size, archive_data, archive_size))
         return -3;

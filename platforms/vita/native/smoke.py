@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import zipfile
@@ -420,6 +421,8 @@ def check_css_frame(frame, phase):
 
 
 def save_scanout(path, frame):
+    if len(frame) != 960 * 544 * 4:
+        raise ValueError(f"Incomplete scanout for {path.name}: {len(frame)} bytes")
     # Display alpha is unused. Encode RGB so the pillarboxes remain opaque.
     def chunk(tag, data):
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
@@ -512,7 +515,13 @@ def run(args, root):
             2 if args.reflections else int(args.textured))
     if mode:
         (data / "MLNAT0001.textured").write_bytes(bytes([mode]))
-    app = profile / "ux0" / "app" / "MLNAT0001"
+    classic = args.card_route == "classic-smoke"
+    if classic and args.classic_images:
+        (data / "classic-images").write_bytes(bytes([args.classic_images_from]))
+    if classic and args.classic_extended:
+        (data / "classic-extended").write_bytes(bytes([args.classic_fox, args.classic_round]))
+    title = "MLVSM0001" if classic else "MLNAT0001"
+    app = profile / "ux0" / "app" / title
     with zipfile.ZipFile(args.vpk) as package:
         if sorted(f.filename for f in package.infolist() if not f.is_dir()) != ["eboot.bin", "sce_sys/param.sfo"]:
             raise ValueError("expected executable and SFO only")
@@ -534,19 +543,19 @@ def run(args, root):
         env[var] = str(root)
     command = [
         str(root / "Vita3K.exe"), "--frontend", "sdl",
-        "-B", "Vulkan", "-r", "MLNAT0001",
+        "-B", "Vulkan", "-r", title,
     ]
-    card = data / ("MLNAT0001-test" if args.card_route == "manual" else "MLNAT0001-card")
-    if args.card_route == "live-load":
+    card = data / ("MLNAT0001-test" if args.card_route == "manual" else title + "-card")
+    if args.card_route == "live-load" or classic:
         (data / "melee").mkdir()
         (data / "GALE01.iso").rename(data / "melee" / "GALE01.iso")
-    menu_routes = ("menu", "menu-live", "menu-css", "manual", "archives", *TROPHY_PROFILES)
+    menu_routes = ("menu", "menu-live", "menu-css", "manual", "archives", "classic-smoke", *TROPHY_PROFILES)
     if args.card_route not in ("opening", "demo", "demo-full", *menu_routes, "live-load", "restart"):
         return launch(args, root, data, command, env, mode, args.card_route)
     if args.card_route != "restart":
         saved = args.trophy_card or Path(__file__).resolve().parents[3] / "build-vita" / "native" / "opening-card"
         if not os.path.lexists(saved):
-            if args.trophy_card:
+            if args.trophy_card or classic:
                 raise ValueError(f"missing trophy card snapshot: {saved}")
             if launch(args, root, data, command, env, mode, "seed"):
                 return 1
@@ -604,9 +613,9 @@ def title_probe_complete(lines):
 
 
 def launch(args, root, data, command, env, mode, route):
-    marker = data / "MLNAT0001.txt"
+    marker = data / ("MLVSM0001.txt" if route == "classic-smoke" else "MLNAT0001.txt")
     marker.unlink(missing_ok=True)
-    if args.boot_dispatch:
+    if args.boot_dispatch and route != "classic-smoke":
         image_id = {"yes": 7, "no": 19, "error": 8}[route] if args.card_images else 0
         if args.movie_image and route != "seed":
             image_id = 20 + MOVIE_IMAGES.index(args.movie_image)
@@ -637,6 +646,38 @@ def launch(args, root, data, command, env, mode, route):
                 if any(line.startswith("NATIVE FAIL") for line in lines):
                     reason = "guest"
                     break
+                if route == "classic-smoke" and args.classic_entrances and "ux0:data/classic-381-884.rgba" in lines:
+                    if "CLASSIC boss crossed half HP" not in lines:
+                        reason = "missing Crazy Hand trigger"
+                        break
+                    print(*(line for line in lines if line.startswith("CLASSIC")), sep="\n")
+                    return 0
+                if route == "classic-smoke" and args.classic_extended and "NATIVE PASS Classic ending and menu return" in lines:
+                    required = ("CLASSIC probe mode=3 page=381", "CLASSIC boss crossed half HP",
+                                "CLASSIC attack Crazy Hand", "CLASSIC attack Master Hand",
+                                "CLASSIC probe mode=3 page=581", "MANUAL VS released",
+                                *(f"CLASSIC probe mode=21 page={page}" for page in range(600, 604)),
+                                "CLASSIC page=603 frames=", "CLASSIC probe mode=1 page=")
+                    events = iter(lines)
+                    if not all(any(line.startswith(item) for line in events) for item in required):
+                        reason = "incomplete Classic ending"
+                        break
+                    print(*(line for line in lines if line.startswith(("CLASSIC", "MANUAL", "NATIVE PASS"))), sep="\n")
+                    return 0
+                if route == "classic-smoke" and not args.classic_extended and "NATIVE PASS Classic team battle and menu return" in lines:
+                    required = ("CLASSIC probe mode=1 page=101", "CLASSIC probe mode=1 page=106",
+                                "CLASSIC probe mode=3 page=200", "CLASSIC probe mode=3 page=400",
+                                "CLASSIC first match", "VS countdown started", "CLASSIC probe CPU below blast zone",
+                                "CLASSIC probe mode=3 page=501", "MANUAL VS released",
+                                "CLASSIC probe mode=3 page=408", "CLASSIC doubles",
+                                "VS countdown started", "CLASSIC probe team battle 240 frames",
+                                "MANUAL VS released", "CLASSIC probe mode=1 page=106")
+                    events = iter(lines)
+                    if not all(item in events for item in required):
+                        reason = "incomplete Classic route"
+                        break
+                    print(*(line for line in lines if line.startswith(("CLASSIC", "MANUAL", "NATIVE PASS"))), sep="\n")
+                    return 0
                 if route == "manual" and status is None and "LIVE title 600 presentations" in lines:
                     if ("MANUAL natural opening" not in lines or "LOAD result=0 time_matches=37" not in lines
                             or "LIVE title natural" not in lines or "LIVE title skip" in lines
@@ -743,6 +784,9 @@ def launch(args, root, data, command, env, mode, route):
                         reason = "invalid menu rendering or PCM diagnostics"
                         break
                 if status is not None:
+                    if route == "classic-smoke":
+                        reason = f"Classic exited before its pass marker (status {status})"
+                        break
                     if route != "capture":
                         reason = None
                         print(*lines, sep="\n")
@@ -1030,6 +1074,14 @@ def launch(args, root, data, command, env, mode, route):
             if process.poll() is None:
                 process.kill()
             process.wait()
+            if route == "classic-smoke" and args.classic_images:
+                captures = Path(tempfile.mkdtemp(prefix="classic-", dir=args.vpk.parent))
+                print("Classic captures:", captures)
+                for frame in data.glob("classic-*.rgba"):
+                    if frame.stat().st_size != 960 * 544 * 4:
+                        print(f"Incomplete Classic capture: {frame.name}", file=sys.stderr)
+                        continue
+                    save_scanout(captures / (frame.stem + ".png"), frame.read_bytes())
             if route == "lottery-draw" and args.lottery_images:
                 captures = Path(tempfile.mkdtemp(prefix="lottery-", dir=args.vpk.parent))
                 print("Lottery captures:", captures)
@@ -1084,9 +1136,18 @@ if __name__ == "__main__":
     parser.add_argument("--interactive", type=int, nargs="?", const=30, metavar="SECONDS",
                         help="show guest FPS and frame time for 1-255 seconds (default 30)")
     parser.add_argument("--timeout", type=int)
-    parser.add_argument("--card-route", choices=(*CARD_ROUTES[:5], "restart", "opening", "live-load", *CARD_ROUTES[8:]),
+    parser.add_argument("--card-route", choices=(*CARD_ROUTES[:5], "restart", "opening", "live-load", "classic-smoke", *CARD_ROUTES[8:]),
                         help="direct dispatch defaults to opening with a reusable isolated test save")
     parser.add_argument("--card-images", action="store_true", help="separate untimed Yes/No/error capture run")
+    parser.add_argument("--classic-images", action="store_true", help="untimed Classic framebuffer captures")
+    parser.add_argument("--classic-entrances", action="store_true", help="stop round 11 captures after Crazy Hand's flyby")
+    parser.add_argument("--classic-images-from", type=int, choices=range(1, 13), default=1,
+                        help="first Classic stage to capture (12 for ending only), without skipping gameplay")
+    parser.add_argument("--classic-extended", action="store_true", help="win doubles and continue into Classic bonus stages")
+    parser.add_argument("--classic-fox", action="store_true",
+                        help="select Fox for the extended Classic route")
+    parser.add_argument("--classic-round", type=int, choices=range(1, 12), default=1,
+                        help="start at this Classic round using the in-game debug selector")
     parser.add_argument("--movie-image", choices=MOVIE_IMAGES, help="untimed opening capture")
     parser.add_argument("--menu-image", choices=MENU_IMAGES, help="untimed menu capture")
     parser.add_argument("--lottery-images", action="store_true")
@@ -1102,6 +1163,21 @@ if __name__ == "__main__":
     parser.add_argument("--live-menu", action="store_true", help="test Start after 600 title presentations and navigate menus")
     args = parser.parse_args()
     args.boot_dependencies |= args.boot_dispatch
+    if args.classic_images and args.card_route != "classic-smoke":
+        parser.error("--classic-images requires --card-route classic-smoke")
+    if args.classic_images_from == 12 and not args.classic_extended:
+        parser.error("ending captures require --classic-extended")
+    if args.classic_entrances and not (args.classic_images and args.classic_extended and
+                                      args.classic_round == 11 and args.classic_images_from <= 11):
+        parser.error("--classic-entrances requires --classic-images --classic-extended --classic-round 11")
+    if args.classic_images_from != 1 and not args.classic_images:
+        parser.error("--classic-images-from requires --classic-images")
+    if args.classic_extended and args.card_route != "classic-smoke":
+        parser.error("--classic-extended requires --card-route classic-smoke")
+    if args.classic_fox and not args.classic_extended:
+        parser.error("--classic-fox requires --classic-extended")
+    if args.classic_round != 1 and not args.classic_extended:
+        parser.error("--classic-round requires --classic-extended")
     if args.title_probe and args.card_route not in ("live", "live-load"):
         parser.error("--title-probe requires live or live-load")
     if (args.live_start or args.live_menu) and args.card_route != "live-load":

@@ -3,6 +3,580 @@
 For installation, controls, runtime requirements, and experimental status, see
 the [main Vita README](../../README.md).
 
+## Standalone NGS PCM probe
+
+```powershell
+.\platforms\vita\build-ngs-probe.ps1 -Decomp D:\Claude\melee -NgsInclude C:\vita-headers\include
+```
+
+Use the matching `psp2/ngs.h` and `psp2/ngs_internal.h` from VitaSDK
+`vita-headers` revision `727e7aaf4ae9521e731fbdae89710dc454d0b2b8`.
+The script builds `build-vita\ngs-probe\eboot.bin` and `param.sfo` without
+installing them. The probe writes `ux0:data/ngs-pcm-probe.log`, not speaker
+audio. `PASS` requires stereo output with 500 Hz on the left and 1 kHz on
+the right, including after looping. Vita3K can attenuate mono by 3 dB.
+
+Each timer covers eight seconds of eight dry looping PCM voices: 1,600 AX
+blocks at 32 kHz versus 1,500 NGS updates including master readback at 48 kHz.
+This excludes the gameplay worker, effects, decoding and output queue. AX
+remains the game mixer. The NGS player does not directly replace the GameCube
+ADPCM predictor and loop history. A game integration would need decoded PCM,
+pitch and aux routing checks, and buffering between 5 ms AX callbacks and
+256-sample NGS updates (the boundaries coincide every 80 ms).
+
+## Manual match target (experimental)
+
+```powershell
+.\platforms\vita\build-native.ps1 -Decomp D:\Claude\melee -ManualVsHardware
+```
+
+This builds `build-vita\native\manual-vs\native.vpk` without installing it.
+The match target uses the original scene scheduler and process masks with
+native GXM drawing. The manual build enables Training and an experimental
+**1P → Regular Match → Classic** route. Classic uses its own character select
+and matchup presentation. The manual route is limited to the opening rounds.
+The separate `-StockMovement` target runs a bounded diagnostic,
+not the manual loop.
+
+To check effect conversion against a local GALE01 Rev 2 disc, install
+`pyelftools` and `unicorn` in your Python environment and run:
+
+```powershell
+python .\platforms\vita\tests\effect_archive_test.py .\build-vita\native\manual-vs\native.elf D:\path\GALE01.iso
+```
+
+The test runs the linked ARM archive loader and particle relocation code.
+It requires all 33 fighter files, 35 named effect banks, 25 Kirby copy files
+and 25 replacement costumes. It checks all 82 original and 28 copied article
+slots and compares selected nested fields with the original big-endian data,
+including the Samus copy palette repair. It intercepts GPU uploads, so it
+does not establish how a move looks or behaves in a match.
+
+`-ClassicSmoke` builds a separate test package under `build-vita\native\classic-smoke`.
+Use `smoke.py` with `--boot-dispatch --card-route classic-smoke --classic-extended`
+to advance through the original rounds using test-only CPU blast-zone KOs.
+`--classic-fox` selects Fox. `--classic-round 11` uses the debug round selector
+and Normal difficulty for the final fight. The extended probe lowers Master Hand
+below half HP, waits for Crazy Hand to enter, then sets each target to 1 HP
+and positions the player for a neutral-air attack, Crazy Hand first. It does
+not force a hit or a win. Omit `--classic-round` to start at round one. For screenshots,
+add `--classic-images --classic-images-from 6` to start at Snag. Leave captures
+off for frame timing: framebuffer readback can dominate the measured time.
+With `--classic-round 11 --classic-images`, add `--classic-entrances` to stop
+after both hand flybys, before the scripted attacks. This does not test the ending.
+Use `--classic-images --classic-images-from 12` to record only the ending
+without slowing down the boss fight with framebuffer readbacks. Staff roll
+captures (`classic-601-*`) use the game's animation frame, not the number of
+frames presented. The extended probe waits for the montage and Congratulations
+screen, presses Start, and checks that the game returns to the menu.
+
+The manual game and Classic benchmark request 444 MHz CPU and 222 MHz GPU
+at launch, without changing system settings. `CLOCK` logs setter results
+and readback in CPU/GPU/bus/xbar order. Stadium tune files still override
+the defaults; a zero clock setting leaves that clock alone.
+
+Classic uses the existing ISO worker to warm the intro, route, clear and
+common fighter archives. During a VS intro it also reads the next round's
+already selected opponent animations in 128 KiB chunks, up to two 2 MiB
+files. It does not choose fighters or costumes. Missing, oversized or
+unfinished reads use the normal ISO path; no repacked assets are needed.
+
+The manual build and Classic benchmark service AX between 64 KiB foreground
+DevCom reads and during model and texture preparation. A loading image can
+stay on screen while the game thread fills the existing four-packet audio
+queue. DevCom still delivers one completion per original request. Pad ticks
+use a background check of the virtual card directory every 100 ms instead
+of blocking on storage twice per tick. Mounts still check the directory directly.
+Routine diagnostics use a bounded writer queue. `log_us` measures time spent
+by the game thread, not background storage time.
+
+`-ClassicBenchmark` builds a separate automated hardware package in
+`build-vita\native\classic-benchmark`. It uses `ux0:data/MLVSM0001-classic-card`
+and logs to `ux0:data/MLVSM0001-classic.txt`. Start with a copy of a working
+card. It starts at round one on Normal, ignores the smoke-test markers and
+does not capture frames. Ordinary battles get 180 active presentation intervals
+before forced falls. The benchmark presses Start after 300 frames of
+Congratulations, follows the save's reward route and holds after confirming
+the return to the shared menu. Pages 610, 611 and 612 are the challenger
+notice, fight and prize respectively. A prize alone does not test the fight.
+
+`PCM` rows cover output since the previous sample, including scene changes,
+starting with the first nonzero packet. `gap` and `wait` are peak completion
+interval and queue wait in microseconds. `late` counts intervals over 15 ms,
+`starved` counts waits over 10 ms and `silent` counts all-zero packets.
+`at` timestamps the longest interval's end on the same microsecond clock as
+`EVENT` setup markers. These counters measure delivery, not audible quality.
+
+Use `SAMPLE phase=play` rows for gameplay, not the general `PACE` windows.
+Pages 301 through 381 in steps of eight identify rounds 1 through 11.
+Sum frames and divide by summed `us` in seconds. `ticks` measures simulation
+updates, not presentations. `max_us` and `over20ms` describe frame intervals.
+Phase boundaries omit the crossing interval. Keep `scene`, `intro`, `result`,
+`forced`, `entrance` and `death` separate from active play. Clocks are readings
+in MHz, not requested settings.
+
+On page 381, compare `death` windows separately for Crazy Hand (phase 6)
+and Master Hand (phase 7). Match the number of `CLASSIC attack Master Hand`
+lines and Crazy Hand's motion at the start of phase 7. A later hit can
+leave fewer overlapping effects even when the defeat lasts just as long.
+Large particle lists on Final Destination use the renderer workers for
+vertex preparation. The game thread still submits draws in list order.
+Corneria and Final Destination reuse decoded particle pixels across frames.
+Loading a particle bank or releasing the scene clears the cache. Draw order,
+per-frame colors and GPU texture lifetimes are unchanged.
+
+The Classic benchmark buffers `BOSS_FRAME` rows until menu return. The
+`BOSS_COLUMNS` header lists the fields. `age` is the presentation number
+on page 381, `ticks` counts updates, and `sprites` and `runs` count particles
+visited and batched draws. Times are in microseconds. `ready` (waiting for
+particle chunks) and `join` (renderer worker completion) overlap draw time.
+DVD and logging can overlap other counters. The first death frame includes
+the crossing interval omitted from `SAMPLE`; both Hands share that sample phase.
+
+The manual build uses the opening movie worker and tries SceJpeg first.
+If decoding is unavailable it switches to TurboJPEG in the same executable.
+Check `ux0:data/MLVSM0001.txt` for `LIVE codec=` and the error stage and code.
+During the opening, the manual mixer uses the existing AX clock and
+four-slot queue. Start and natural completion wait for queued output. Opening
+`PACE` lines and `INTRO PCM` appear on the next regular log write, not
+during playback. `blocks` counts 10 ms output packets, `late` counts gaps
+over 15 ms between output completions, and `starved` counts waits over
+10 ms for a packet. Neither counter measures sound at the speakers.
+For comparisons, collect the log after playback without polling over FTP.
+
+`LIVE scene=` reports elapsed microseconds and frames using rotating vertex
+banks for title (0), shared menus (1), character select (2) and stage select
+(3). `css` and `menu`
+count cached bytes and `relay` counts combined preload reads, cumulatively.
+These timings do not measure gameplay. Saves use `ux0:data/MLVSM0001-card/`.
+
+`PACE` reports complete 120-presentation windows within each scene, including
+results (`menu=4`). Divide `frames` by `us` in seconds for presented FPS.
+`ticks` counts scheduler updates, not rendered frames. `update` and `draw`
+are elapsed microseconds summed over the window, excluding time waiting for
+input before updates. The draw breakdown includes offscreen cameras (`feed`),
+main ground, fighters, objects, particles, world GPU wait, HUD, final GPU
+wait (`finish`) and display submission (`swap`). In results, `feed` includes
+portrait preparation, `world_wait` fences the portraits and `fighters` times
+the winner. Shared menus use a GPU dependency between the backdrop and
+display passes, so `finish` no longer measures that work. The fields
+do not include every setup step. `arm`, `gpu`, `bus` and `xbar` are clock
+readings in MHz at the end of each window, not requested clock settings.
+
+For `menu=1`, `main_n` and `vs_n` count consecutive presentation intervals
+on each page. Divide each count by the corresponding `main_us` or `vs_us`
+in seconds for that page's rate. `main_worst12` and `vs_worst12` give the
+longest rolling 12 intervals in microseconds (zero if unavailable). For
+example, 288000 means 41.67 FPS. A span can cross a report boundary but not
+a page change. `transition_max` records the longest page change separately.
+These are CPU submission intervals, not measurements of display scanout.
+
+`HANDOFF` measures the last outgoing submission to the first incoming one
+for shared menu to character select (1 to 2) and character select to stage
+select (2 to 3). `leave`, `drain`, `teardown`, `setup`, `update` and `draw`
+split the gap in microseconds. DVD and upload times overlap these phases.
+`CSS event=hover`, `pick` and `after` report the worst interval in each
+category, including the five presentations following a pick.
+
+`-MenuHandoff control` and `-MenuHandoff pooled` build separate scripted
+manual tests in `menu-control` and `menu-pooled`. Use a disposable valid
+card in `ux0:data/MLVSM0001-menu-card/`, not the manual save directory.
+Both replace pad input, keep the normal UI passes and truncate only
+`ux0:data/MLVSM0001-menu.txt` at launch. After `MENU START control` or
+`MENU START pooled`, expect `HANDOFF` pairs 0→1, 1→2, 2→1, 1→0 twice
+(title, shared menu, character select, shared menu, title), followed by
+`MENU DONE cycles=2` and exit. Allow 120 seconds externally; a missing
+completion marker is not a pass. Compare each direction and cycle separately
+at matching `arm`, `gpu`, `bus` and `xbar` clocks.
+
+The pooled trial prefetches the main menu ahead of character select on
+the existing ISO worker, defers the outgoing title log, and packs small
+textures into scene-owned 256 KiB pages. `images`, `pooled` and `pages`
+describe the outgoing texture cache. `retire` is display queue time within
+teardown. `archive` counts incoming scene conversion time, including title
+texture loads. `menu_bytes` and `css_bytes` count cached reads during the
+gap. These diagnostics overlap the phase totals; don't add them to `us`.
+
+Stadium orders the world and display passes on the GPU. In manual matches
+the next simulation update can run before the GPU finishes. The cameras,
+world and HUD share one pool, so rendering waits before reusing it, writing
+the glyph atlas or releasing resources. Trace and capture builds still
+wait at presentation. `slot_reuses` counts deferred frames retired, including
+early drains, and `slot_wait` measures the remaining wait in microseconds.
+Compare `finish` plus `slot_wait`, total `draw` and FPS, not `finish` alone.
+For indexed model batches, `elements` counts triangle
+indices, `unique` counts vertices processed and `lit` counts the subset
+with normals. `fighter_lit` counts the subset processed by the single-layer
+indexed fighter loop, excluding camera cache hits. `reused` counts vertices reused across camera passes in the
+same frame, including results portraits and the winner.
+`bone_saved` counts live fighter envelope influences that skipped a joint
+search after their first draw. Each costume batch retains the matrix
+addresses and weights, not pose values. Attached models still resolve
+against their temporary bones each draw.
+On two-fighter Stadium passes, `worker_lit` counts the second fighter's
+lit vertices prepared in parallel with the first fighter. `worker_wait`
+is main-thread join time in microseconds, included in fighters, feed or
+`early_us`. Before the previous frame retires, both CPUs can prepare
+vertices in alternating 384 KiB GPU-readable buffers. `early_us` measures
+this work and `early_lit` counts submitted vertices prepared before the
+fence. `direct_lit` counts those submitted without a frame-pool copy.
+Each fighter qualifies independently. A cloaked fighter still uses the
+refraction pass while the other fighter can prepare before the fence.
+With mapped streams, one cloaked fighter can also prepare its world-view
+vertices in parallel. `early_refract` counts those actually submitted with
+the same displacement map, projection and view. The capture still finishes
+before the world samples it.
+If mapping fails, CPU scratch is copied only after the pool retires.
+Compare total draw time, not just `slot_wait` or `fighters`. All pool
+allocation and GXM submission stay on the main thread.
+
+On Stadium, `ground_saved` counts world-space vertex transforms skipped
+and `ground_indices` counts 16-bit indices submitted from persistent memory
+instead of copied into the frame pool. `fighter_indices` counts the same
+for fighters in matches and results. `ground_dynamic` counts vertices
+transformed by the unlit indexed loop when moving ground misses the cache.
+`ground_refresh` counts vertices rewritten in a rigid stream after the
+previous frame retires. Once any camera submits the stream, a different
+pose or baked color uses the frame pool until the next retirement.
+These are work counts, not timings.
+Rigid batches reuse their cached stream only for an identical world matrix
+and baked color. Camera projection and texture tint are independent of this cache.
+The renderer fences and discards temporary form buffers on form changes
+and all stage buffers at match exit. Sudden Death builds new buffers from
+the retained native descriptors, not from the previous match's GPU pointers.
+
+Lit items reuse packed model-space vertices from the common archive for
+one match. The CPU cache holds up to 128 meshes or 8,192 vertices. A miss
+that does not fit uses the original frame-pool path. Each draw still uses
+the current pose, lights, material and texture matrix. `item_reused` counts
+main-view vertices reused from this cache or the current mirror pass;
+`item_lit` includes those vertices.
+
+`indexed` counts model draws tracked for shader reuse. `matrix_saved` and
+`tint_saved` count unchanged uniform uploads skipped within a model.
+`adjacent` counts neighboring draws with matching programs, uniforms and
+texture identity in those runs. It does not imply contiguous geometry;
+draws are not merged. The direct float4 upload path checks the shader
+layout against the SDK writer at setup. In menus and results, clamped intensity and mask
+images use one byte per texel, or two for separate intensity and alpha.
+Stage textures read by the CPU retain RGBA storage.
+
+In manual matches, `samples` counts sampled scheduler passes (one in 17).
+Divide each `proc_*` total by `samples` for approximate callback microseconds
+per sampled pass: ground (`gr`), fighters (`ft`), items (`it`), effects (`ef`)
+and other links. These samples exclude work outside callbacks and are not
+whole-window totals like `update`.
+
+### Unattended Stadium benchmark
+
+`.\platforms\vita\build-native.ps1 -Decomp D:\Claude\melee -StadiumBenchmark`
+builds `build-vita\native\stadium-benchmark\eboot.bin` and `native.vpk`
+separately. This diagnostic uses the **same MLVSM0001 title ID** as manual VS.
+Keep the manual executable for restoration. The benchmark reports no card,
+ignores pad input and skips boot menus. It uses the manual renderer and
+`PACE` counters, without trace or capture. No clock changes are requested.
+
+Each launch replaces `ux0:data/MLVSM0001-bench.txt`. The watchdog writes
+separately to `ux0:data/MLVSM0001-bench.watch`. Collect both files.
+The normal VS controller runs Stadium (3), stock
+mode, three stocks, no teams, item frequency 2, CPU kinds 8 and 0, both
+level 9 and color 0. The default initial match seed is `09219a62`. For a
+seed comparison only, put exactly four little-endian binary bytes in
+`ux0:data/MLVSM0001-bench.seed`; remove it to return to the control.
+Scheduling can still change the sequence. Both modes drain the display queue before
+logging success and exiting. Require a fresh run log and process exit
+before restoring the manual executable.
+
+- With `ux0:data/MLVSM0001-bench.mode` absent, `BENCH START stadium-v4 short`
+  measures through the first presentation at or beyond simulation frame
+  5400 (90 seconds of gameplay). The last `PACE` window can be partial;
+  sum `frames` and `us` across windows. `BENCH SHORT DONE sim=... presents=...`
+  does **not** verify a full match or results.
+- With exactly four ASCII bytes `full` in that file (no newline),
+  `BENCH START stadium-v4 full` runs through the match. `BENCH RESULTS`
+  marks results entry. Only `BENCH DONE results=240` indicates success.
+
+The following optional diagnostics use separate build directories and
+the normal v4 mode, seed and log paths. Run only one at a time.
+
+`-StadiumProfile` adds a `PROFILE` line after each match `PACE` window.
+`run_us` covers all game-object dispatches. `item_update_us` and `item_calls`
+cover item callbacks on every tick, including sampled ticks. `item_us`,
+`accessory_us` and `effect_us` split world object drawing, not simulation.
+`sprites`, `sprite_vertices`, `decode_px`, `ramp_px` and `copy_px` include
+all cameras. `hot0` through `hot5` rank sampled callback totals as
+`address:link:calls:us`. Link 9 is items. Relocate addresses by subtracting
+`anchor` and adding the matching ELF's `manual_present_end` address; clear
+the Thumb bit before symbol lookup. `dropped` counts unrecorded samples.
+
+`-StadiumAngles` tests exact sine/cosine reuse during `HSD_MtxSRT`.
+`angle_hit` counts avoided pairs (including signed zero); `angle_miss`
+counts pairs evaluated by the original math library. Compare `update` per
+tick and full-match FPS against normal v4, not the instrumented profile.
+
+`-StadiumConcat` builds `stadium-concat` with the normal v4 workload and
+`CONCAT scalar delayed stores` marker. It evaluates all twelve scalar matrix
+outputs before writing them, avoiding an extra copy for in-place joint
+transforms. Compare full-match FPS, update time per tick and draw time per
+presentation against normal v4. It does not enable angle caching.
+
+`-StadiumHot` builds `stadium-hot` with `HOT animation=4 collision=3 O3`.
+It compiles the animation interpreters, joint and fighter animation code,
+fighter collision callbacks and map collision routines for speed instead of
+size. It keeps floating-point contraction off and does not enable fast math,
+angle caching or the matrix experiment. Compare `update` per tick and
+full-match FPS against normal v4 at stock clocks.
+
+`-StadiumPrep before` and `-StadiumPrep after` build `stadium-prep-before`
+and `stadium-prep-after` on the same `-StadiumHot` workload at 960x544.
+`PREP v1 before` moves CPU preparation ahead of `retire_stadium_frame`;
+`PREP v1 after` does the same work immediately after the fence. Both use
+one presentation of CPU scratch for clean rigid stage transforms and decoded
+item, accessory and effect meshes. Pose setup, material animation, cameras,
+pool writes and submissions remain in draw order. Stage reuse requires a
+matching matrix and baked color; misses use the normal path.
+
+Compare stock-clock runs with the same seed and full/short setting. Check
+`prep_frames` (eligible pending frames), `prep_us` (total preparation time),
+`prep_stage` and `prep_objects` (vertices prepared), `stage_used` and
+`objects_used` (vertices consumed, including repeated draws), and `prep_full`
+(scratch capacity misses). Compare `slot_wait`, `draw` and `us / frames`
+against both `after` and the original hot build. A shorter wait alone does
+not establish an FPS gain.
+
+`-Stadium480` builds `stadium-480`, a separate `-StadiumHot` trial without
+the preparation experiment. Only the two Stadium gameplay world targets
+change to 848x480. The existing full-screen quad scales the scene linearly
+to 960x544 before HUD drawing. Camera framing, auxiliary cameras, menus and
+game timing stay unchanged. Compare with native `-StadiumHot` at stock
+clocks using the same seeds. Discard `WORLD v1` timings: unsigned height
+negation stretched the world vertically while the HUD still rendered.
+`WORLD v2` negates the floating-point half-height. Confirm
+`world_w=848 world_h=480` from the bound target and `upscales=frames` in
+gameplay `PACE` rows. `composite_us` measures CPU time to begin the display
+pass and submit the quad, not GPU duration or the incremental cost of scaling.
+Check total `us / frames`, `slot_wait`, framing, HUD sharpness and the
+Stadium monitor during camera changes.
+
+Before timing, run `-Stadium480Check` (`stadium-480-check`). It drains GXM
+and the display queue after the first presentations at or beyond simulation
+frames 180 and 720. `PIXELS sample=0` and `1` count pixels with at least
+one RGB component above 15, not a visibility verdict. Inspect both
+`ux0:data/MLVSM0001-bench-pixels-0.bin` and `-1.bin`: each contains a
+tightly packed 848x480 RGBA8 pre-HUD world followed by the 960x544 RGBA8
+display (3,717,120 bytes total). Check that the display fills the frame
+with the same upright scene, plus the native HUD. `PIXELS DONE samples=2`
+confirms capture and exit, not visual correctness. Never time this build.
+
+During benchmark gameplay each `PACE` window has a `COST` row. The five
+frame counts are disjoint bins ending at 16667, 20000, 33333 and 50000 us,
+then above 50000 us. `max_us` is the longest interval. They cover the same
+window as `PACE`, from the first update to the last present end, not GPU
+execution or scanout time. `item_us`, `accessory_us` and `effect_us` split
+main-view object drawing; do not add them to `objects` or `draw`.
+For Fountain of Dreams, `fountain_setup`, `fountain_bind`, `fountain_stars`
+and `fountain_halo` measure main-view geometry and light setup, mesh binding
+outside the halo pass, star drawing and the entire deferred halo pass
+(including its binding). These are microseconds within `ground`, not the
+reflection `feed` or separate GPU timings.
+
+In the playable build, Fountain's moving lights can invalidate cached star
+colors. The render workers and game thread split large star lists into
+256-point ranges for clipping and lighting. The game thread joins the workers
+and restores input order before expanding the visible points into quads.
+Small lists, cloak capture and busy workers use the serial path.
+
+Fountain still renders the water reflection every frame. The main view reuses
+the mirror's fighter bone and normal matrices for the same skinned batches.
+Each camera supplies its own projection, lighting and material settings.
+Missing batches and poses that exceed the 2,048-matrix cache use the normal
+per-draw calculation. The cache is cleared before the next camera pass.
+
+`-StadiumCpu` builds `stadium-cpu` from normal v4, without scheduling changes.
+After `CPU v1 run=runClocks boundaries=PACE`, each match `PACE` window has
+two `CPU` rows (`main` and `fighter`, the vertex worker). `run` is the
+64-bit `sceKernelGetThreadInfo` runClocks delta in kernel units, not wall
+time. Compare with the preceding `us`, `worker_wait`, `world_wait`, `finish`,
+`slot_wait` and `swap`. The two threads can run concurrently; don't sum their
+times as frame time. `start_cpu` and `last` are last-executed core IDs at
+the boundaries; `cpu`, `mask`, `status` and `wait` are end snapshots.
+`moves` and `preempt` are changes in CPU migration and thread preemption
+counts, not durations. These samples cannot separate runnable time off CPU
+from all blocking time or measure per-core residency. `new=1` counts a
+worker created during the window from zero. `run=-1` means unavailable:
+check `id`/`start_id` (zero means absent), `rc`/`start_rc` and counter resets.
+
+`-StadiumMotion` builds a separate `stadium-motion` diagnostic using the
+same stock mode, seed, watchdog and log paths. It disables ground refresh
+to match the earlier parallel-cloak run. It also replaces
+`ux0:data/MLVSM0001-bench-motion.bin`. Check for `MOTION v1 slot=0 bytes=92`
+and `MOTION DONE ticks=... draws=...` in the benchmark log. Each record
+is little-endian (`struct.iter_unpack('<5I4i2I12f', data)`), in this order:
+
+- Match number, completed scene tick, simulation frame, microseconds since
+  startup, one-based presentation (zero if no world vertex was sampled).
+- Motion ID, ground/air (0/1), held and secondary item kinds (-1 if absent).
+- Flags and batch index relative to the costume. Bits 0–6 are sleeping,
+  invisible, cloak, metal, bunny hood, special held item and `x221E_b5`;
+  bits 8–15 count jumps used.
+- World X/Y/Z, self Y velocity, knockback Y velocity, previous Y, animation
+  frame, hitlag frames, damage, root world Y, projected root Y (pixels),
+  and the first submitted vertex's world Y.
+
+`RISE` log lines identify upward air-to-ground transitions. `final` is the
+end-of-tick floor. When `snaps` is nonzero, `first` is the first line passed
+to the floor snap routine that tick (`bits` includes platform bit `0x100`).
+Add each `bottom` offset to its `root` Y to recover the collision box sweep
+before remapping. `ignore` indicates a root-only correction; `remap` indicates
+the remap check, not necessarily a moving line. `segment` gives the current
+line endpoints. A zero count means no call to that routine was observed.
+`ECB rise=` lines show up to four collision substeps ending at the first
+snap. `joints` pairs each fighter bone ID with its Y offset from the load
+position. `loaded` is the joint-derived bottom before any lock restoration
+(NaN when no joint load was recorded); `desired` is the interpolation
+target. `before` and `after` are the actual bottom offsets for that step.
+`CAPTURE` records the throw anchor Y (`root`) before release and the collision
+root Y at each subsequent joint load in that dispatch. `detach-adjust` adds
+`offset * scale` to the anchor; `anchor` means the other fighter detaches.
+`initial` is XRotN translation Y at binding, `saves` counts animation updates
+to the saved translation, and `saved` is the stored value (restored only on
+detach). `local`, `world` and `dirty` list
+the skeleton root, TransN, XRotN and HipN in order. Dirty world matrices are
+not authoritative; the trace never forces a matrix update.
+
+Only compare vertex Y for the same batch. Undrawn ticks have batch
+`0xffffffff` and NaN render fields. Projected Y is also NaN behind the
+camera. The trace observes CPU submission, not display scanout. It buffers
+512 ticks and flushes at `PACE` boundaries and completion.
+
+For a separate Spy Cloak comparison, use `-StadiumCloak` with `control`,
+`solo`, `refract` or `combined` instead of `-StadiumBenchmark`. Each writes its own
+`build-vita\native\stadium-cloak-<variant>` directory. All use seed
+`09219a62`, ignore the normal mode and seed files, and log to
+`ux0:data/MLVSM0001-cloak.txt` and `ux0:data/MLVSM0001-cloak.watch`.
+The control requires both fighters to qualify for early work. Solo lets
+the unaffected fighter qualify independently. Refract keeps the control's
+eligibility but uses precomputed displacement offsets. Combined also
+prepares eligible refraction vertices before the fence. The cloak fixtures
+keep the original ground loop for comparison with earlier runs. Require `BENCH START
+stadium-cloak <variant>`, `CLOAK P2 active sim=240`, `CLOAK P2 refracted`
+and `CLOAK DONE` with a positive `refracted_frames` count. The test calls
+the game's Spy Cloak pickup routine for player 2 and stops at the first
+presentation at or after simulation frame 720. Compare these runs only
+with each other, not with the normal short or full benchmark.
+
+`BENCH WATCH create_rc=... start_rc=...` logs the thread ID or create
+error and the separate start result in hexadecimal (`skipped` if not run).
+`BENCH WATCH ready` confirms the first sample was written and closed.
+`BENCH WATCH external-only reason=...` means the measurement continues
+without an internal timeout. Enforce the timeout externally and ignore
+any stale `.watch` file if this launch never reported ready.
+The main log includes `BENCH DRAW` checkpoints at 60-tick intervals
+from 540 through 900. The watchdog logs `BENCH WATCH` once a second.
+It reports `NATIVE FAIL BENCH stall` after 60 seconds without a first
+presentation or 15 seconds without another, and `NATIVE FAIL BENCH timeout`
+at 15 minutes overall. Keep an external timeout for system-wide hangs.
+`phase` is the last checkpoint, not necessarily the cause. `sim` is the
+last draw's simulation frame, `tick` tracks update and draw entry, and
+`rng` samples the seed at update entry. With `thread_rc=0`, `status` bit
+`0x8` indicates a wait; compare `wait`, `id` and the low 32 bits of main
+thread runtime (`run_lo`) across samples. Priorities are hexadecimal;
+lower numbers have higher priority. For a nonzero `proc`, subtract the runtime
+`anchor` and add the matching ELF's `benchmark_watch` address to locate
+the active callback. Account for the Thumb bit when resolving addresses.
+
+### Manual tracing
+
+Add `-TraceMatch` to the manual build to log `PLAY` process time in microseconds,
+simulation frames, scheduler ticks, presents, pause state, timer seconds and
+frames, and process counts, plus `COMBAT` fighter state and `RESULTS enter`. A changing
+tick or presentation count alone does not mean combat continued after TIME.
+`MATCH RNG` records the pre-match seed in hex. To repeat it in a disposable
+trace profile, write the value as exactly four little-endian bytes to
+`ux0:data/MLVSM0001.seed`. The ordinary build never reads this file. Compare
+`COMBAT` held item IDs and simulation frames before treating two runs as the
+same sequence. `ITEM HIT` logs speed-dependent hits and any damage over 500
+before the original assertion.
+
+For a disposable Stadium trace only, add `-StadiumBurst` to
+`-ManualVsHardware -TraceMatch`. Output goes under `stadium-burst\manual-vs`.
+At Ready, the first advancing simulation frame, and simulation frame 240,
+six consecutive presents per window attempt to queue
+`ux0:data/pNNNNN-sNNNNN.rgba` (present and simulation IDs). Each file contains
+two 960x544 RGBA images: completed scanout, then the world before HUD composition.
+The low-priority writer owns three slots; a full queue drops the new pair.
+`BURST` reports IDs and acquisition and copy times from the writer, then
+drops and write failures at teardown. Use a fresh profile per run. Display synchronization and copying
+can change flicker or timing; measure FPS without capture.
+
+### Manual stage rendering
+
+The normal `-ManualVsHardware` build selects indexed ground, rigid culling
+and vertex-color fog on Peach's Castle, Kongo Jungle, Jungle Japes, Great
+Bay, Brinstar, Green Greens, Big Blue, Fourside, Icicle Mountain and Flat
+Zone. Brinstar Depths, Rainbow Cruise, Corneria, Mute City, Final Destination
+and Venom also use the lit fog pass. Venom permits frame overlap with its
+indexed geometry. Other stages retain the default settings. The manual
+build embeds the fog programs and does not read benchmark tune files.
+
+### Stage performance trials
+
+`-StadiumFast 480` measures presented frames. Use `480-check` separately for
+images. Both targets accept a 960x544 world in the benchmark tune file.
+Keep the stage, seed, lineup, clocks and `skip=0` identical across runs.
+Divide total `PACE` frames by elapsed seconds, not simulation ticks. Report
+the slowest complete 120-frame window and flag matches that ended early.
+
+`cached` bit 64 indexes eligible ground meshes. With bit 32 their indices
+stay in mapped memory. The following `aux` bits control the trials:
+
+| Bit | Effect |
+| --- | --- |
+| 256 | Log `STAGE_AB` pool usage and cumulative batch counts; stop at ticks 1500 and 2100 for check captures. |
+| 512 | Combine opaque texture, vertex color and fog in one rigid draw. |
+| 1024 | Reject rigid batches wholly outside one camera side plane. |
+| 2048 | Log Venom ship transforms, collision roots and fighter contacts (`VE`). At ticks 1500 and 2100, check `air=0` before interpreting the floor index. |
+| 4096 | Allow indexed Venom to use the two frame banks with the normal pipeline flags. |
+| 8192 | Draw fog over eligible GPU-transformed geometry as a separate blended pass. |
+| 16384 | With 256 in check builds, present every simulation step for camera comparisons. Not a timing mode. |
+| 32768 | Export the five stage shaders with bits 512, 8192 and 65536 enabled. Run `python platforms\vita\native\match\stage_fog.py <log>` to regenerate `stage_fog.inc`. |
+| 65536 | Use the stage cutout shader for eligible materials, including Kongo Jungle foliage and translucent rainbow fades. |
+| 262144 | In `480-check`, freeze the camera at tick 1500 and take two samples 30 ticks apart. |
+| 524288 | With 262144, freeze at 2070 instead. |
+| 1048576 | Use the wide diagnostic camera in `480-check`. |
+| 2097152 | In `480-check` on Stadium, sample ticks 3900 and 4500. Check `SCREEN` for the actual monitor mode, active terrain, next terrain and phase. |
+| 4194304 | In `480-check`, shorten the fixed-camera interval to six ticks, or use 4499 and 4500 with Stadium bit 2097152. Include bit 256 to prevent skipping the second tick during readback. |
+| 8388608 | In `480-check` on Great Bay, sample the turtle's dive at phase timers 150 and 180. Include 256 for exact sampling and check `TURTLE` against `PIXELS`. |
+| 16777216 | With 8388608, sample the turtle's return instead of the dive. |
+| 33554432 | In `480-check`, hide the match HUD. With 1048576, use a closer, lower view of the waterline. |
+| 67108864 | In `480-check` on Big Blue, use with 256 and 16384 to replay indexed CPU ground batches at ticks 1500 and 2100. `BLUE` modes 0–3 are scalar, NEON, two-core scalar and two-core NEON. Mode 4 measures gameplay dispatch per large batch rather than one split per frame. Each times 41 passes after four warmups, including dispatch and join but not capture, comparison or GXM submission. Require zero `bad_batches` for byte and fog-visibility parity. Use a separate run without this bit for visual comparisons. |
+| 134217728 | In `480-check`, report all sampled update callbacks as `address:link:calls:us`. Relocate addresses using `manual_present_end` and `anchor`. Divide by `samples` for time per sampled tick, not per frame. Reject windows with dropped entries. |
+
+For an optional user-mode VitaDebugger trace, set `MELEE_VITA_PROFILER`
+to the checkout's `profiler` directory only while building `-StadiumFast
+480-check`. The build compiles the standalone core, without a kernel
+plugin or network sink. Remove the variable for ordinary builds. The
+65,536-event ring drains after the last capture to
+`ux0:data/MLVSM0001-bench.vprf`. Retrieve and move the file before
+another run; the writer refuses to overwrite it. Check `VPRF events`
+and `dropped` before interpreting the trace. IDs in `match_profile.h`
+identify frame markers and elapsed microseconds at operation completion,
+except `ProfilePixels`, which marks the simulation tick at capture start.
+`ProfileReady` measures the PCM thread waiting for a packet, not a device
+underrun count. Fence times are CPU waits, not GPU execution times.
+
+`STAGE_AB neon` counts indexed ground batches using SIMD; `split` counts
+the subset shared with the ground worker. `clear_vertices` counts vertices
+submitted through the rigid
+GXM path when the entire batch lies before the fog start. Batches that
+touch or cross the boundary keep their fog path. Replay bit 67108864
+disables this shortcut so the CPU benchmark sees the original workload.
+Compare `PROCS state` at matching simulation ticks, not presentation frames.
+
+Pool peaks exclude persistent mapped streams. Compare captures at the
+same simulation tick and check camera and fighter positions before
+attributing image differences to the renderer.
+
 ## Original scene port (not playable)
 
 Use Python 3.12+, VitaSDK, Git and the local source checkout. The build reads

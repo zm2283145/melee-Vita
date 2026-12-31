@@ -3,6 +3,9 @@ build-win/
 build-vita/
 dist/
 *.inc
+!platforms/vita/native/movie.inc
+!platforms/vita/native/dvd_io.inc
+!platforms/vita/native/match/ground_vertices.inc
 __pycache__/
 
 # Internal working notes stay local; only the screenshots are published.
@@ -43,4 +46,6 @@ steam_appid.txt
 !src/melee/mn/giga_bowser_csp_wh.inc
 # Vita-only pause prompt is a generated source texture.
 !src/melee/gm/vita_pause_exit_prompt.inc
+!platforms/vita/native/match/stage_fog.inc
+!platforms/vita/native/match/vortex.inc
 /build-ps5*/

@@ -27,8 +27,12 @@ static s32 transferred;
 #ifdef DIRECT_NOTICE
 extern int card_route;
 void card_log(const char* operation, int raw, int result);
+#ifdef VITA_MATCH_STORAGE
+#define CARD_FILE(name) "ux0:data/MLNAT0001-card/" name
+#else
 extern bool manual_profile;
 #define CARD_FILE(name) (manual_profile ? "ux0:data/MLNAT0001-test/" name : "ux0:data/MLNAT0001-card/" name)
+#endif
 #define payload CARD_FILE("game.bin")
 #define directory CARD_FILE("game.dir")
 static int publish, discovered, invalid;
@@ -457,7 +461,7 @@ static int transfer(CARDFileInfo* file, void* buf, int len, int off, CARDCallbac
         ++opens;
 #endif
         slots[i].fd = sceIoOpen(slots[i].path, SCE_O_RDWR, 0);
-        if (slots[i].fd < 0) return CARD_RESULT_IOERROR;
+        if (slots[i].fd < 0) return io_error("transfer open", slots[i].fd);
         slots[i].position = 0;
         slots[i].open = TRUE;
     }

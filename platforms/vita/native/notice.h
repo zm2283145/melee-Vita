@@ -7,6 +7,7 @@
 
 void notice_init(void);
 extern int card_route;
+static inline bool live_movie(void) { return card_route == 3; }
 extern bool live_css;
 extern bool css_stress;
 void live_title(void);
